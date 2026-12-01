@@ -1,0 +1,35 @@
+{
+  "upload_type": "software",
+  "title": "Curvexa: an open-source vector illustration and page-layout application",
+  "creators": [
+    {
+      "name": "Tiwari, Kishan"
+    }
+  ],
+  "description": "<p>Curvexa is a free, open-source vector illustration and page-layout application written in Rust for Windows, macOS and Linux. It draws and edits curves and shapes, applies live effects (blends, contours, envelopes, distortions, extrusions, lenses, transparency, shadows), lays out multi-page documents with professional text, traces bitmaps into vectors, opens CorelDRAW (.cdr) and CMX files, and exports print-ready PDF and PDF/X-4 with bleed, marks, overprint, trapping and imposition, as well as SVG, EPS, DXF, bitmap and cutting formats. A command-line tool shares the same engine. It works offline, with no account and no telemetry.</p><p>Website: <a href=\"https://curvexa.vercel.app\">https://curvexa.vercel.app</a></p>",
+  "keywords": [
+    "vector graphics",
+    "illustration",
+    "page layout",
+    "CorelDRAW files",
+    "PDF/X",
+    "prepress",
+    "bitmap tracing",
+    "research software",
+    "Rust"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/kishangeo/curvexa",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://curvexa.vercel.app",
+      "relation": "isDocumentedBy",
+      "scheme": "url"
+    }
+  ],
+  "language": "eng",
+  "license": "MIT"
+}

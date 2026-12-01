@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use Curvexa in your work, please cite it as below."
+type: software
+title: "Curvexa: an open-source vector illustration and page-layout application"
+authors:
+  - family-names: Tiwari
+    given-names: Kishan
+    email: kishantiwari@iitkgp.ac.in
+license: MIT
+version: 0.1.0
+date-released: 2026-12-01
+repository-code: "https://github.com/kishangeo/curvexa"
+url: "https://curvexa.vercel.app"
+keywords:
+  - vector graphics
+  - illustration
+  - page layout
+  - CorelDRAW files
+  - PDF/X
+  - prepress
+  - bitmap tracing
+  - research software
+  - Rust
