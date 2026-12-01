@@ -176,6 +176,9 @@ jobs:
           path: dist
           pattern: curvexa-*
           merge-multiple: true
+      # The Store package is unsigned (the Store signs it), so it is not for users: kept as a
+      # build artifact for Partner Center, left out of the release.
+      - run: rm -f dist/*.msix
       # A draft: nothing is public until it is checked and published by hand.
       - uses: softprops/action-gh-release@v2
         with:
