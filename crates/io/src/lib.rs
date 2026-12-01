@@ -1,0 +1,1109 @@
+//! Curvexa export: SVG (one page) and PDF (all pages, CMYK kept as DeviceCMYK).
+//! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
+
+pub mod cdr;
+pub mod cdr_write;
+pub mod cmx_write;
+pub mod dxf;
+pub mod emf;
+pub mod psd;
+pub mod vsdx;
+pub mod cgm;
+pub mod web;
+pub mod svg_import;
+pub mod text_import;
+pub mod pdf_import;
+pub mod pdf_secure;
+pub mod hpgl;
+pub mod press;
+pub mod pdf_fonts;
+pub mod ps;
+pub mod collect;
+
+use kurbo::{BezPath, PathEl, Shape as _};
+use curvexa_core::{Color, Document, Fill, gradient_line};
+use pdf_writer::types::FunctionShadingType;
+use pdf_writer::{Content, Finish, Name, Pdf, Ref};
+use std::fmt::Write as _;
+
+/// SVG `matrix(...)` for an affine transform.
+fn svg_matrix(a: kurbo::Affine) -> String {
+    let c = a.as_coeffs();
+    format!("matrix({} {} {} {} {} {})", c[0], c[1], c[2], c[3], c[4], c[5])
+}
+
+/// PNG -> (width, height, zlib RGB, zlib alpha or None if opaque).
+fn image_streams(png: &[u8]) -> Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)> {
+    use std::io::Write as _;
+    let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
+    let (mut rgb, mut alpha) = (Vec::with_capacity(pm.pixels().len() * 3), Vec::with_capacity(pm.pixels().len()));
+    for px in pm.pixels() {
+        let c = px.demultiply();
+        rgb.extend([c.red(), c.green(), c.blue()]);
+        alpha.push(c.alpha());
+    }
+    let zip = |data: &[u8]| {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).ok()?;
+        e.finish().ok()
+    };
+    let alpha = if alpha.iter().all(|&a| a == 255) { None } else { Some(zip(&alpha)?) };
+    Some((pm.width(), pm.height(), zip(&rgb)?, alpha))
+}
+
+/// As [`image_streams`], resampled to `fit` pixels and/or stored as JPEG (`jpeg` quality, 0 = no):
+/// (width, height, data, whether JPEG, zlib alpha).
+fn image_streams_with(png: &[u8], fit: Option<(u32, u32)>, jpeg: u8) -> Option<(u32, u32, Vec<u8>, bool, Option<Vec<u8>>)> {
+    use std::io::Write as _;
+    if fit.is_none() && jpeg == 0 {
+        let (w, h, rgb, a) = image_streams(png)?;
+        return Some((w, h, rgb, false, a));
+    }
+    let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
+    let mut img = image::RgbaImage::new(pm.width(), pm.height());
+    for (px, out) in pm.pixels().iter().zip(img.pixels_mut()) {
+        let c = px.demultiply();
+        *out = image::Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    if let Some((w, h)) = fit {
+        img = image::imageops::resize(&img, w.max(1), h.max(1), image::imageops::FilterType::Triangle);
+    }
+    let (w, h) = img.dimensions();
+    let rgb: Vec<u8> = img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let alpha: Vec<u8> = img.pixels().map(|p| p[3]).collect();
+    let zip = |data: &[u8]| {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).ok()?;
+        e.finish().ok()
+    };
+    let alpha = if alpha.iter().all(|&a| a == 255) { None } else { Some(zip(&alpha)?) };
+    if jpeg > 0 {
+        let mut out = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, jpeg.min(100)).encode(&rgb, w, h, image::ExtendedColorType::Rgb8).ok()?;
+        return Some((w, h, out, true, alpha));
+    }
+    Some((w, h, zip(&rgb)?, false, alpha))
+}
+
+/// A PNG's pixel size, from its header.
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    let w = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
+    let h = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
+    Some((w, h))
+}
+
+fn hex(c: Color) -> String {
+    let [r, g, b] = c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn css_blend(b: curvexa_core::Blend) -> &'static str {
+    use curvexa_core::Blend as B;
+    match b {
+        B::Normal => "normal",
+        B::Multiply => "multiply",
+        B::Screen => "screen",
+        B::Overlay => "overlay",
+        B::Darken => "darken",
+        B::Lighten => "lighten",
+        B::ColorDodge => "color-dodge",
+        B::ColorBurn => "color-burn",
+        B::HardLight => "hard-light",
+        B::SoftLight => "soft-light",
+        B::Difference => "difference",
+        B::Exclusion => "exclusion",
+        B::Hue => "hue",
+        B::Saturation => "saturation",
+        B::Color => "color",
+        B::Luminosity => "luminosity",
+        // No CSS equivalents for CorelDRAW's own modes: the nearest.
+        B::Add => "plus-lighter",
+        B::Subtract | B::Texturize => "multiply",
+    }
+}
+
+fn pdf_blend(b: curvexa_core::Blend) -> pdf_writer::types::BlendMode {
+    use curvexa_core::Blend as B;
+    use pdf_writer::types::BlendMode as P;
+    match b {
+        B::Normal => P::Normal,
+        B::Multiply => P::Multiply,
+        B::Screen => P::Screen,
+        B::Overlay => P::Overlay,
+        B::Darken => P::Darken,
+        B::Lighten => P::Lighten,
+        B::ColorDodge => P::ColorDodge,
+        B::ColorBurn => P::ColorBurn,
+        B::HardLight => P::HardLight,
+        B::SoftLight => P::SoftLight,
+        B::Difference => P::Difference,
+        B::Exclusion => P::Exclusion,
+        B::Hue => P::Hue,
+        B::Saturation => P::Saturation,
+        B::Color => P::Color,
+        B::Luminosity => P::Luminosity,
+        // PDF has none of CorelDRAW's own modes: the nearest.
+        B::Add => P::Screen,
+        B::Subtract | B::Texturize => P::Multiply,
+    }
+}
+
+/// Shadow resolution in exports.
+const SHADOW_DPI: f64 = 300.0;
+
+/// The pieces to export from a page, as (layer index, piece): lenses worked
+/// out and shadow pieces turned into images.
+// Limitation: shadows export as 300-dpi images; an SVG feDropShadow would stay vector and scale freely.
+pub(crate) fn export_pieces(page: &curvexa_core::Page) -> Vec<(usize, curvexa_core::Shape)> {
+    page.drawn()
+        .into_iter()
+        .filter_map(|(i, l)| if l.shadow.is_some() { curvexa_render::shadow_as_image(&l, SHADOW_DPI).map(|s| (i, s)) } else { Some((i, l)) })
+        .collect()
+}
+
+/// SVG presentation attributes for an outline.
+fn svg_stroke(st: &curvexa_core::Stroke) -> String {
+    use curvexa_core::{Cap, Join};
+    // Hairline (0) becomes the thinnest line the viewer draws.
+    let width = if st.width > 0.0 { st.width.to_string() } else { "1\" vector-effect=\"non-scaling-stroke".into() };
+    let mut a = format!(" stroke=\"{}\" stroke-width=\"{width}\"", hex(st.color));
+    let dash = st.dash_lengths();
+    if !dash.is_empty() {
+        let list: Vec<String> = dash.iter().map(|d| d.to_string()).collect();
+        a.push_str(&format!(" stroke-dasharray=\"{}\"", list.join(" ")));
+    }
+    match st.cap {
+        Cap::Butt => {}
+        Cap::Round => a.push_str(" stroke-linecap=\"round\""),
+        Cap::Square => a.push_str(" stroke-linecap=\"square\""),
+    }
+    match st.join {
+        Join::Miter => {}
+        Join::Round => a.push_str(" stroke-linejoin=\"round\""),
+        Join::Bevel => a.push_str(" stroke-linejoin=\"bevel\""),
+    }
+    a
+}
+
+/// SVG for one page. Colours are written as sRGB (SVG has no CMYK).
+pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
+    let composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;
+    let pg = &composed;
+    let (w, h) = (pg.width, pg.height);
+    let mut s = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}pt\" height=\"{h}pt\" viewBox=\"0 0 {w} {h}\">\n"
+    );
+    let (mut clip_n, mut grad_n) = (0, 0);
+    // Pieces of one object share its id; only the first carries id="s<id>" (ids must be unique).
+    let mut named = std::collections::HashSet::new();
+    let pieces = export_pieces(pg);
+    for (li, layer) in pg.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+        let name = layer.name.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+        writeln!(s, "<g id=\"{name}\">").unwrap();
+        for shape in pieces.iter().filter(|p| p.0 == li).map(|p| &p.1) {
+            // PowerClip contents: one nested clip group per frame they sit inside.
+            let mut close = String::new();
+            for (path, even_odd) in &shape.clip {
+                clip_n += 1;
+                let rule = if *even_odd { " clip-rule=\"evenodd\"" } else { "" };
+                writeln!(s, "<clipPath id=\"c{clip_n}\"><path d=\"{}\"{rule}/></clipPath><g clip-path=\"url(#c{clip_n})\">", path.to_svg()).unwrap();
+                close.push_str("</g>");
+            }
+            // Pattern or texture transparency: a mask of the pieces' colours (their lightness).
+            if let Some(mp) = &shape.mask_pieces {
+                grad_n += 1;
+                let body: String = mp
+                    .iter()
+                    .filter_map(|p| match &p.fill {
+                        Fill::Solid(c) => Some(format!("<path d=\"{}\" fill=\"{}\"/>", p.to_path().to_svg(), hex(*c))),
+                        _ => None,
+                    })
+                    .collect();
+                writeln!(s, "<defs><mask id=\"pm{grad_n}\" maskUnits=\"userSpaceOnUse\">{body}</mask></defs><g mask=\"url(#pm{grad_n})\">").unwrap();
+                close.insert_str(0, "</g>");
+            }
+            let id_attr = if named.insert(shape.id) { format!(" id=\"s{}\"", shape.id) } else { String::new() };
+            if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD.encode(png);
+                let opacity = if shape.opacity < 1.0 { format!(" opacity=\"{}\"", shape.opacity) } else { String::new() };
+                writeln!(
+                    s,
+                    "<image{id_attr} width=\"{w}\" height=\"{h}\" preserveAspectRatio=\"none\" transform=\"{}\"{opacity} href=\"data:image/png;base64,{data}\"/>",
+                    svg_matrix(shape.transform)
+                )
+                .unwrap();
+                s.push_str(&close);
+                continue;
+            }
+            let path = shape.to_path();
+            let fill = match &shape.fill {
+                Fill::None => "none".to_string(),
+                Fill::Solid(c) => hex(*c),
+                Fill::Pattern(p) => hex(p.average()),
+                Fill::Texture(t) => hex(t.average()),
+                Fill::Mesh(m) => hex(m.average()),
+                Fill::Fountain(f) => {
+                    grad_n += 1;
+                    let b = path.bounding_box();
+                    let stops: String = f.render_stops().iter().map(|st| format!("<stop offset=\"{}\" stop-color=\"{}\"/>", st.pos, hex(st.color))).collect();
+                    if f.kind == curvexa_core::fountain::Kind::Radial {
+                        let c = f.centre(b);
+                        writeln!(s, "<radialGradient id=\"f{grad_n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">{stops}</radialGradient>", c.x, c.y, f.radius(b)).unwrap();
+                    } else {
+                        let (a, e) = gradient_line(b, f.angle);
+                        writeln!(s, "<linearGradient id=\"f{grad_n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>", a.x, a.y, e.x, e.y).unwrap();
+                    }
+                    format!("url(#f{grad_n})")
+                }
+                Fill::Linear { start, end, angle } => {
+                    grad_n += 1;
+                    let (a, b) = gradient_line(path.bounding_box(), *angle);
+                    writeln!(
+                        s,
+                        "<linearGradient id=\"g{grad_n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>",
+                        a.x, a.y, b.x, b.y, hex(*start), hex(*end)
+                    )
+                    .unwrap();
+                    format!("url(#g{grad_n})")
+                }
+            };
+            let mut extra = if shape.opacity < 1.0 { format!(" opacity=\"{}\"", shape.opacity) } else { String::new() };
+        if let Some(f) = &shape.fade {
+            // Fountain transparency: a mask painted with a white-to-clear gradient.
+            let (a, b) = f.ends(shape.bbox());
+            grad_n += 1;
+            let n = grad_n;
+            let grad = if f.radial {
+                format!("<radialGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">", a.x, a.y, (b - a).hypot())
+            } else {
+                format!("<linearGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">", a.x, a.y, b.x, b.y)
+            };
+            let end = if f.radial { "</radialGradient>" } else { "</linearGradient>" };
+            let bb = shape.bbox().inflate(1.0, 1.0);
+            writeln!(s, "<defs>{grad}<stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"{}\"/><stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"{}\"/>{end}<mask id=\"fm{n}\" maskUnits=\"userSpaceOnUse\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"url(#fg{n})\"/></mask></defs>", f.start, f.end, bb.x0, bb.y0, bb.width(), bb.height()).unwrap();
+            extra.push_str(&format!(" mask=\"url(#fm{n})\""));
+        }
+            if shape.even_odd {
+                extra.push_str(" fill-rule=\"evenodd\"");
+            }
+            if !shape.blend.is_normal() {
+                extra.push_str(&format!(" style=\"mix-blend-mode:{}\"", css_blend(shape.blend)));
+            }
+            let area = curvexa_core::outline::closed_only(&path);
+            match &shape.stroke {
+                None => {
+                    writeln!(s, "<path{id_attr} d=\"{}\" fill=\"{fill}\"{extra}/>", area.to_svg()).unwrap();
+                }
+                Some(st) => {
+                    let (line, heads) = curvexa_core::outline::arrows(&path, st);
+                    let attrs = svg_stroke(st);
+                    if area == path && heads.is_empty() {
+                        writeln!(s, "<path{id_attr} d=\"{}\" fill=\"{fill}\"{attrs}{extra}/>", path.to_svg()).unwrap();
+                    } else {
+                        // Open parts or arrowheads: the fill, the line and the heads separately.
+                        writeln!(s, "<g{id_attr}{extra}>").unwrap();
+                        if fill != "none" && !area.elements().is_empty() {
+                            writeln!(s, "<path d=\"{}\" fill=\"{fill}\"/>", area.to_svg()).unwrap();
+                        }
+                        writeln!(s, "<path d=\"{}\" fill=\"none\"{attrs}/>", line.to_svg()).unwrap();
+                        for h in heads {
+                            writeln!(s, "<path d=\"{}\" fill=\"{}\"/>", h.to_svg(), hex(st.color)).unwrap();
+                        }
+                        s.push_str("</g>\n");
+                    }
+                }
+            }
+            s.push_str(&close);
+        }
+        s.push_str("</g>\n");
+    }
+    // Hyperlinks: a clickable area over each linked object; alternative text as its title.
+    let esc = |u: &str| u.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    for h in hotspots(doc, page) {
+        let r = h.rect;
+        let title = h.alt.as_deref().map_or(String::new(), |a| format!("<title>{}</title>", esc(a)));
+        let area = format!("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#fff\" fill-opacity=\"0\"/>", r.x0, r.y0, r.width(), r.height());
+        match &h.url {
+            Some(url) => writeln!(s, "<a href=\"{}\"{}>{title}{area}</a>", esc(url), h.alt.as_deref().map_or(String::new(), |a| format!(" aria-label=\"{}\"", esc(a)))).unwrap(),
+            None => writeln!(s, "<g role=\"img\">{title}{area}</g>").unwrap(),
+        }
+    }
+    s.push_str("</svg>\n");
+    Ok(s)
+}
+
+/// Colour bookkeeping for a page: spot inks used (id -> process stand-in at
+/// full strength), and whether RGB is written through the sRGB profile
+/// (`CsRGB`, for PDF/X) instead of DeviceRGB.
+#[derive(Default)]
+struct Spots {
+    map: std::collections::BTreeMap<u32, [f64; 4]>,
+    icc_rgb: bool,
+}
+
+impl Spots {
+    fn insert(&mut self, ink: u32, cmyk: [f64; 4]) {
+        self.map.insert(ink, cmyk);
+    }
+}
+
+fn spot_space(ink: u32) -> String {
+    format!("Ink{ink}")
+}
+
+fn set_color(c: &mut Content, col: Color, fill: bool, spots: &mut Spots) {
+    if let Color::Spot { ink, tint, c: cc, m, y, k } = col {
+        // A Separation: the ink prints on its own plate, at the tint.
+        spots.insert(ink, [cc, m, y, k]);
+        let name = spot_space(ink);
+        let space = pdf_writer::types::ColorSpaceOperand::Named(Name(name.as_bytes()));
+        if fill {
+            c.set_fill_color_space(space).set_fill_color([tint as f32]);
+        } else {
+            c.set_stroke_color_space(space).set_stroke_color([tint as f32]);
+        }
+        return;
+    }
+    if let (Color::Rgb { r, g, b }, true) = (col, spots.icc_rgb) {
+        let space = pdf_writer::types::ColorSpaceOperand::Named(Name(b"CsRGB"));
+        let v = [r as f32, g as f32, b as f32];
+        if fill {
+            c.set_fill_color_space(space).set_fill_color(v);
+        } else {
+            c.set_stroke_color_space(space).set_stroke_color(v);
+        }
+        return;
+    }
+    match (col, fill) {
+        (Color::Rgb { r, g, b }, true) => c.set_fill_rgb(r as f32, g as f32, b as f32),
+        (Color::Rgb { r, g, b }, false) => c.set_stroke_rgb(r as f32, g as f32, b as f32),
+        (Color::Cmyk { c: cc, m, y, k }, true) => c.set_fill_cmyk(cc as f32, m as f32, y as f32, k as f32),
+        (Color::Cmyk { c: cc, m, y, k }, false) => c.set_stroke_cmyk(cc as f32, m as f32, y as f32, k as f32),
+        (Color::Spot { .. }, _) => unreachable!("handled above"),
+    };
+}
+
+fn write_path(c: &mut Content, path: &BezPath) {
+    let mut last = kurbo::Point::ORIGIN;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => c.move_to(p.x as f32, p.y as f32),
+            PathEl::LineTo(p) => c.line_to(p.x as f32, p.y as f32),
+            PathEl::QuadTo(q, p) => {
+                // Quadratic -> cubic.
+                let a = last + (q - last) * (2.0 / 3.0);
+                let b = p + (q - p) * (2.0 / 3.0);
+                c.cubic_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32, p.x as f32, p.y as f32)
+            }
+            PathEl::CurveTo(a, b, p) => c.cubic_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32, p.x as f32, p.y as f32),
+            PathEl::ClosePath => c.close_path(),
+        };
+        if let Some(p) = el.end_point() {
+            last = p;
+        }
+    }
+}
+
+/// Multi-page PDF. CMYK colours stay CMYK, so the file is usable for print.
+pub fn to_pdf(doc: &Document) -> Vec<u8> {
+    to_pdf_with(doc, &press::PressOptions::default())
+}
+
+/// PDF for print: `opts` adds bleed, printer marks, overprint of black and PDF/X-4.
+/// The object data field that makes an object a hyperlink.
+pub const URL_FIELD: &str = "URL";
+
+/// The object data field holding an object's alternative text (for web exports).
+pub const ALT_FIELD: &str = "Alt text";
+
+/// An object with a link or alternative text: where it is and what it says.
+pub struct Hotspot {
+    pub rect: kurbo::Rect,
+    /// The object's outline (page coordinates).
+    pub outline: kurbo::BezPath,
+    pub url: Option<String>,
+    pub alt: Option<String>,
+}
+
+/// Objects on `page` with a link (`URL`) or alternative text (`Alt text`).
+pub fn hotspots(doc: &Document, page: usize) -> Vec<Hotspot> {
+    let Some(pg) = doc.pages.get(page) else { return vec![] };
+    let field = |id, k: &str| doc.object_data.get(&id).and_then(|f| f.get(k)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    pg.layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes).filter(|s| !s.hidden).filter_map(|s| {
+        let (url, alt) = (field(s.id, URL_FIELD), field(s.id, ALT_FIELD));
+        (url.is_some() || alt.is_some()).then(|| Hotspot { rect: s.bbox(), outline: s.to_path(), url, alt })
+    }).collect()
+}
+
+/// Linked objects on `page`: their box and address (an object data field `URL`).
+pub fn links(doc: &Document, page: usize) -> Vec<(kurbo::Rect, String)> {
+    let Some(pg) = doc.pages.get(page) else { return vec![] };
+    pg.layers
+        .iter()
+        .filter(|l| l.visible)
+        .flat_map(|l| &l.shapes)
+        .filter(|s| !s.hidden)
+        .filter_map(|s| Some((s.bbox(), doc.object_data.get(&s.id)?.get(URL_FIELD)?.trim().to_string())))
+        .filter(|(_, u)| !u.is_empty())
+        .collect()
+}
+
+pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    let mut next = 1;
+    let mut alloc = || {
+        next += 1;
+        Ref::new(next)
+    };
+    // PDF/X-4: version 1.6, the output profile and, for RGB colours, the sRGB profile.
+    let (cmyk_icc, srgb_icc) = match &opts.pdfx {
+        Some(x) => {
+            pdf.set_version(1, 6);
+            let a = alloc();
+            pdf.icc_profile(a, &x.icc).n(4).alternate().device_cmyk();
+            let b = x.srgb.as_ref().map(|bytes| {
+                let id = alloc();
+                pdf.icc_profile(id, bytes).n(3).alternate().device_rgb();
+                id
+            });
+            (Some(a), b)
+        }
+        None => (None, None),
+    };
+    let reg = alloc(); // the Registration colour space object
+    {
+        let cs = pdf.indirect(reg).start::<pdf_writer::writers::ColorSpace>();
+        let mut sep = cs.separation(Name(b"All"));
+        sep.alternate_color_space().device_cmyk();
+        let mut f = sep.tint_exponential();
+        f.domain([0.0, 1.0]).range([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        f.c0([0.0; 4]).c1([1.0; 4]).n(1.0);
+        f.finish();
+        sep.finish();
+    }
+    let page_count = doc.pages.len();
+    let (catalog, tree) = (Ref::new(1), alloc());
+    let page_ids: Vec<Ref> = doc.pages.iter().map(|_| alloc()).collect();
+    if opts.pdfx.is_none() {
+        pdf.catalog(catalog).pages(tree);
+    }
+    pdf.pages(tree).kids(page_ids.iter().copied()).count(doc.pages.len() as i32);
+    // Link annotations, written once the pages are: (id, rect in PDF space, address).
+    let mut annots: Vec<(Ref, pdf_writer::Rect, String)> = vec![];
+    // Each distinct bitmap (by its shared bytes) is written once, however many tiles use it.
+    let mut embedded: std::collections::HashMap<*const u8, Ref> = std::collections::HashMap::new();
+    // Fonts of the text, embedded as subsets once every page is written.
+    let mut fonts = pdf_fonts::PdfFonts::default();
+
+    // Pages as drawn: with the master layers.
+    let composed: Vec<curvexa_core::Page> = (0..doc.pages.len()).map(|i| curvexa_core::library::composed(doc, i)).collect();
+    for (page_no, (pg, &page_id)) in composed.iter().zip(&page_ids).enumerate() {
+        let content_id = alloc();
+        let mut c = Content::new();
+        let (mut shadings, mut states, mut images) = (vec![], vec![], vec![]);
+        let mut spots = Spots { icc_rgb: srgb_icc.is_some(), ..Default::default() };
+        let boxes = press::Boxes::new(pg.width, pg.height, opts);
+        c.save_state();
+        // Page space is Y down; PDF is Y up. The page sits inside the slug margin.
+        c.transform([1.0, 0.0, 0.0, -1.0, boxes.slug as f32, (pg.height + boxes.slug) as f32]);
+        // Nothing prints past the bleed.
+        c.rect((-boxes.bleed) as f32, (-boxes.bleed) as f32, (pg.width + 2.0 * boxes.bleed) as f32, (pg.height + 2.0 * boxes.bleed) as f32);
+        c.clip_nonzero();
+        c.end_path();
+        // Overprint states, by (fill, outline).
+        let mut op_states: std::collections::BTreeMap<(bool, bool), String> = Default::default();
+        // Top-level text objects, and which of them go in as visible real text.
+        let mut pieces = export_pieces(pg);
+        if opts.trap > 0.0 {
+            press::trap(&mut pieces, opts.trap);
+        }
+        // Every text object as drawn, at any depth (inside groups and PowerClips too, already
+        // placed on the page and carrying their PowerClip's clip path).
+        let mut texts: Vec<curvexa_core::Shape> = vec![];
+        let mut page_fonts: Vec<(String, Ref)> = vec![];
+        for (_, shape) in pieces {
+            let path = shape.to_path();
+            let area = curvexa_core::outline::closed_only(&path);
+            // Limitation: alpha is applied to fill and outline separately; a transparency group would composite them together.
+            c.save_state();
+            for (clip, even_odd) in &shape.clip {
+                write_path(&mut c, clip);
+                if *even_odd { c.clip_even_odd() } else { c.clip_nonzero() };
+                c.end_path();
+            }
+            if shape.geometry.text_runs().is_some() {
+                // Plain text, with "text as fonts", is drawn as real text here, in its place in
+                // the stacking order and inside its clip; other text is drawn as outlines below
+                // and gets an invisible copy over it at the end.
+                if opts.text_as_fonts && pdf_fonts::plain_text(&shape) {
+                    if let Fill::Solid(col) = &shape.fill {
+                        set_color(&mut c, *col, true, &mut spots);
+                    }
+                    let (used, _) = fonts.write_text(&mut c, &shape, true, &mut alloc);
+                    for u in used {
+                        if !page_fonts.contains(&u) {
+                            page_fonts.push(u);
+                        }
+                    }
+                    c.restore_state();
+                    continue;
+                }
+                texts.push(shape.clone());
+            }
+            // Limitation: a fountain transparency goes to PDF as its average opacity; a soft mask would keep the fade.
+            let alpha = shape.opacity * shape.fade.map_or(1.0, |f| f.mean());
+            if alpha < 1.0 || !shape.blend.is_normal() {
+                let gs = alloc();
+                pdf.ext_graphics(gs)
+                    .non_stroking_alpha(alpha as f32)
+                    .stroking_alpha(alpha as f32)
+                    .blend_mode(pdf_blend(shape.blend));
+                let name = format!("GS{}", states.len());
+                c.set_parameters(Name(name.as_bytes()));
+                states.push((name, gs));
+            }
+            // Overprint: set on the object, or solid black when the press options ask for it.
+            let solid_black = |col: &Color| matches!(col.process(), Color::Cmyk { c, m, y, k } if c < 0.005 && m < 0.005 && y < 0.005 && k > 0.995);
+            let op_fill = shape.overprint_fill || (opts.overprint_black && matches!(&shape.fill, Fill::Solid(col) if solid_black(col)));
+            let op_line = shape.overprint_line || (opts.overprint_black && shape.stroke.as_ref().is_some_and(|st| solid_black(&st.color)));
+            if op_fill || op_line {
+                let n = op_states.len();
+                let name = op_states.entry((op_fill, op_line)).or_insert_with(|| format!("OP{n}")).clone();
+                if !states.iter().any(|(s, _): &(String, Ref)| *s == name) {
+                    let gs = alloc();
+                    pdf.ext_graphics(gs).overprint_fill(op_fill).overprint(op_line).overprint_mode(pdf_writer::types::OverprintMode::IgnoreZeroChannel);
+                    states.push((name.clone(), gs));
+                }
+                c.set_parameters(Name(name.as_bytes()));
+            }
+            if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
+                let known = embedded.get(&png.as_ptr()).copied();
+                let made = known.or_else(|| {
+                    // Finer than the limit as placed: fewer pixels.
+                    let fit = png_size(png).filter(|_| opts.max_dpi > 0.0).and_then(|(pw, ph)| {
+                        let k = shape.transform.determinant().abs().sqrt();
+                        let want = (*w * k / 72.0 * opts.max_dpi).round() as u32;
+                        (want > 0 && want < pw).then(|| (want, ((ph as f64) * want as f64 / pw as f64).round().max(1.0) as u32))
+                    });
+                    let (pw, ph, rgb, is_jpeg, alpha) = image_streams_with(png, fit, opts.jpeg_quality)?;
+                    let id = alloc();
+                    let mask = alpha.map(|a| {
+                        let mid = alloc();
+                        let mut m = pdf.image_xobject(mid, &a);
+                        m.filter(pdf_writer::Filter::FlateDecode);
+                        m.width(pw as i32).height(ph as i32).bits_per_component(8);
+                        m.color_space().device_gray();
+                        mid
+                    });
+                    let mut img = pdf.image_xobject(id, &rgb);
+                    img.filter(if is_jpeg { pdf_writer::Filter::DctDecode } else { pdf_writer::Filter::FlateDecode });
+                    img.width(pw as i32).height(ph as i32).bits_per_component(8);
+                    match srgb_icc {
+                        Some(icc) => img.color_space().icc_based(icc),
+                        None => img.color_space().device_rgb(),
+                    }
+                    if let Some(m) = mask {
+                        img.s_mask(m);
+                    }
+                    img.finish();
+                    embedded.insert(png.as_ptr(), id);
+                    Some(id)
+                });
+                if let Some(id) = made {
+                    // An image fills the unit square with its top row at y = 1; page space here is Y down.
+                    let m = (shape.transform * kurbo::Affine::new([*w, 0.0, 0.0, -*h, 0.0, *h])).as_coeffs();
+                    c.transform(m.map(|v| v as f32));
+                    let name = format!("Im{}", images.len());
+                    c.x_object(Name(name.as_bytes()));
+                    images.push((name, id));
+                }
+                c.restore_state();
+                continue;
+            }
+            match &shape.fill {
+                Fill::None => {}
+                Fill::Fountain(f) => {
+                    use curvexa_core::fountain::Kind;
+                    let b = path.bounding_box();
+                    let mut stops = f.render_stops();
+                    // The stitched function must cover 0..1: hold the end colours out to the ends.
+                    if stops.first().is_some_and(|st| st.pos > 0.0) {
+                        stops.insert(0, curvexa_core::fountain::Stop { pos: 0.0, ..stops[0] });
+                    }
+                    if stops.last().is_some_and(|st| st.pos < 1.0) {
+                        stops.push(curvexa_core::fountain::Stop { pos: 1.0, ..*stops.last().unwrap() });
+                    }
+                    // One spot ink throughout shades on its plate; all process colours in CMYK; else RGB.
+                    let one_ink = match stops.first().map(|s| s.color) {
+                        Some(Color::Spot { ink, .. }) if stops.iter().all(|s| matches!(s.color, Color::Spot { ink: i, .. } if i == ink)) => Some(ink),
+                        _ => None,
+                    };
+                    let cmyk = stops.iter().all(|st| matches!(st.color.process(), Color::Cmyk { .. }));
+                    let comps = |col: Color| -> Vec<f32> {
+                        match (one_ink, col.process()) {
+                            (Some(_), _) => vec![if let Color::Spot { tint, .. } = col { tint as f32 } else { 1.0 }],
+                            (None, Color::Cmyk { c, m, y, k }) if cmyk => vec![c as f32, m as f32, y as f32, k as f32],
+                            _ => col.to_rgb().map(|v| v as f32).to_vec(),
+                        }
+                    };
+                    let parts: Vec<Ref> = stops.windows(2).map(|_| alloc()).collect();
+                    for (w, &id) in stops.windows(2).zip(&parts) {
+                        pdf.exponential_function(id).domain([0.0, 1.0]).c0(comps(w[0].color)).c1(comps(w[1].color)).n(1.0);
+                    }
+                    let (sh, func) = (alloc(), alloc());
+                    {
+                        let mut st = pdf.stitching_function(func);
+                        st.domain([0.0, 1.0]).functions(parts.iter().copied());
+                        st.bounds(stops[1..stops.len() - 1].iter().map(|s| s.pos as f32));
+                        st.encode(parts.iter().flat_map(|_| [0.0f32, 1.0]));
+                    }
+                    let mut shading = pdf.function_shading(sh);
+                    if f.kind == Kind::Radial {
+                        let c = f.centre(b);
+                        shading.shading_type(FunctionShadingType::Radial);
+                        shading.coords([c.x, c.y, 0.0, c.x, c.y, f.radius(b)].map(|v| v as f32));
+                    } else {
+                        let (a, e) = gradient_line(b, f.angle);
+                        shading.shading_type(FunctionShadingType::Axial);
+                        shading.coords([a.x, a.y, e.x, e.y].map(|v| v as f32));
+                    }
+                    match one_ink {
+                        Some(ink) => {
+                            let ink_cmyk = doc.ink(ink).map_or([0.0, 0.0, 0.0, 1.0], |i| i.cmyk);
+                            let ink_name = doc.ink(ink).map_or(format!("Spot {ink}"), |i| i.name.clone());
+                            let mut sep = shading.color_space().separation(Name(ink_name.as_bytes()));
+                            sep.alternate_color_space().device_cmyk();
+                            let mut tf = sep.tint_exponential();
+                            tf.domain([0.0, 1.0]).range([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+                            tf.c0([0.0; 4]).c1(ink_cmyk.map(|v| v as f32)).n(1.0);
+                            tf.finish();
+                            sep.finish();
+                        }
+                        None if cmyk => shading.color_space().device_cmyk(),
+                        None => match srgb_icc {
+                            Some(icc) => shading.color_space().icc_based(icc),
+                            None => shading.color_space().device_rgb(),
+                        },
+                    }
+                    shading.function(func).extend([true, true]);
+                    shading.finish();
+                    let name = format!("Sh{}", shadings.len());
+                    c.save_state();
+                    write_path(&mut c, &area);
+                    if shape.even_odd { c.clip_even_odd() } else { c.clip_nonzero() };
+                    c.end_path();
+                    c.shading(Name(name.as_bytes()));
+                    c.restore_state();
+                    shadings.push((name, sh));
+                }
+                Fill::Solid(_) | Fill::Pattern(_) | Fill::Texture(_) | Fill::Mesh(_) => {
+                    let col = match &shape.fill {
+                        Fill::Mesh(m) => m.average(),
+                        Fill::Pattern(p) => p.average(),
+                        Fill::Texture(t) => t.average(),
+                        Fill::Solid(c) => *c,
+                        _ => unreachable!(),
+                    };
+                    let col = &col;
+                    set_color(&mut c, *col, true, &mut spots);
+                    write_path(&mut c, &area);
+                    if shape.even_odd { c.fill_even_odd() } else { c.fill_nonzero() };
+                }
+                Fill::Linear { start, end, angle } => {
+                    let (a, b) = gradient_line(path.bounding_box(), *angle);
+                    let (sh, func) = (alloc(), alloc());
+                    // Two tints of one spot ink shade on that ink's plate; otherwise both ends
+                    // must share one colour space, and mixed pairs fall back to RGB.
+                    // Limitation: a fountain between two different inks (or an ink and a process colour)
+                    // prints as process colour.
+                    let one_ink = match (start, end) {
+                        (Color::Spot { ink: i, tint: t0, c, m, y, k }, Color::Spot { ink: j, tint: t1, .. }) if i == j => Some((*i, *t0, *t1, [*c, *m, *y, *k])),
+                        _ => None,
+                    };
+                    if let Some((ink, t0, t1, stand_in)) = one_ink {
+                        pdf.exponential_function(func).domain([0.0, 1.0]).c0([t0 as f32]).c1([t1 as f32]).n(1.0);
+                        let cmyk = doc.ink(ink).map_or(stand_in, |i| i.cmyk);
+                        let ink_name = doc.ink(ink).map_or(format!("Spot {ink}"), |i| i.name.clone());
+                        let mut s = pdf.function_shading(sh);
+                        s.shading_type(FunctionShadingType::Axial);
+                        {
+                            let mut sep = s.color_space().separation(Name(ink_name.as_bytes()));
+                            sep.alternate_color_space().device_cmyk();
+                            let mut f = sep.tint_exponential();
+                            f.domain([0.0, 1.0]).range([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+                            f.c0([0.0; 4]).c1(cmyk.map(|v| v as f32)).n(1.0);
+                            f.finish();
+                            sep.finish();
+                        }
+                        s.coords([a.x, a.y, b.x, b.y].map(|v| v as f32)).function(func).extend([true, true]);
+                        s.finish();
+                    } else {
+                        let (cs_cmyk, c0, c1) = match (&start.process(), &end.process()) {
+                            (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => {
+                                (true, vec![*c, *m, *y, *k], vec![*c2, *m2, *y2, *k2])
+                            }
+                            _ => (false, start.to_rgb().to_vec(), end.to_rgb().to_vec()),
+                        };
+                        pdf.exponential_function(func)
+                            .domain([0.0, 1.0])
+                            .c0(c0.iter().map(|&v| v as f32))
+                            .c1(c1.iter().map(|&v| v as f32))
+                            .n(1.0);
+                        let mut s = pdf.function_shading(sh);
+                        s.shading_type(FunctionShadingType::Axial);
+                        match (cs_cmyk, srgb_icc) {
+                            (true, _) => s.color_space().device_cmyk(),
+                            (false, Some(icc)) => s.color_space().icc_based(icc),
+                            (false, None) => s.color_space().device_rgb(),
+                        }
+                        s.coords([a.x, a.y, b.x, b.y].map(|v| v as f32)).function(func).extend([true, true]);
+                        s.finish();
+                    }
+                    let name = format!("Sh{}", shadings.len());
+                    c.save_state();
+                    write_path(&mut c, &area);
+                    if shape.even_odd { c.clip_even_odd() } else { c.clip_nonzero() };
+                    c.end_path();
+                    c.shading(Name(name.as_bytes()));
+                    c.restore_state();
+                    shadings.push((name, sh));
+                }
+            }
+            if let Some(st) = &shape.stroke {
+                use pdf_writer::types::{LineCapStyle, LineJoinStyle};
+                let (line, heads) = curvexa_core::outline::arrows(&path, st);
+                set_color(&mut c, st.color, false, &mut spots);
+                c.set_line_width(st.width as f32);
+                c.set_line_cap(match st.cap {
+                    curvexa_core::Cap::Butt => LineCapStyle::ButtCap,
+                    curvexa_core::Cap::Round => LineCapStyle::RoundCap,
+                    curvexa_core::Cap::Square => LineCapStyle::ProjectingSquareCap,
+                });
+                c.set_line_join(match st.join {
+                    curvexa_core::Join::Miter => LineJoinStyle::MiterJoin,
+                    curvexa_core::Join::Round => LineJoinStyle::RoundJoin,
+                    curvexa_core::Join::Bevel => LineJoinStyle::BevelJoin,
+                });
+                c.set_dash_pattern(st.dash_lengths().iter().map(|&d| d as f32), 0.0);
+                write_path(&mut c, &line);
+                c.stroke();
+                if !heads.is_empty() {
+                    set_color(&mut c, st.color, true, &mut spots);
+                    for h in &heads {
+                        write_path(&mut c, h);
+                    }
+                    c.fill_nonzero();
+                }
+            }
+            c.restore_state();
+        }
+        // Text drawn as outlines gets an invisible copy in its own (embedded, subset) font over
+        // it, so the PDF can be searched and copied from.
+        for s in &texts {
+            c.save_state();
+            let (used, _) = fonts.write_text(&mut c, s, false, &mut alloc);
+            c.restore_state();
+            for u in used {
+                if !page_fonts.contains(&u) {
+                    page_fonts.push(u);
+                }
+            }
+        }
+        c.restore_state();
+        if opts.marks {
+            press::marks(&mut c, &boxes, pg, doc, opts, page_no, page_count);
+        }
+        pdf.stream(content_id, &c.finish());
+        let mut page = pdf.page(page_id);
+        page.media_box(boxes.media());
+        page.trim_box(boxes.trim());
+        page.bleed_box(boxes.bleed_box());
+        page.parent(tree);
+        page.contents(content_id);
+        let mine: Vec<Ref> = links(doc, page_no)
+            .into_iter()
+            .map(|(r, url)| {
+                let id = alloc();
+                let (s, h) = (boxes.slug as f32, (pg.height + boxes.slug) as f32);
+                annots.push((id, pdf_writer::Rect::new(s + r.x0 as f32, h - r.y1 as f32, s + r.x1 as f32, h - r.y0 as f32), url));
+                id
+            })
+            .collect();
+        if !mine.is_empty() {
+            page.annotations(mine);
+        }
+        let mut res = page.resources();
+        if !page_fonts.is_empty() {
+            let mut dict = res.fonts();
+            for (name, id) in &page_fonts {
+                dict.pair(Name(name.as_bytes()), *id);
+            }
+        }
+        let mut dict = res.shadings();
+        for (name, id) in &shadings {
+            dict.pair(Name(name.as_bytes()), *id);
+        }
+        dict.finish();
+        let mut gs = res.ext_g_states();
+        for (name, id) in &states {
+            gs.pair(Name(name.as_bytes()), *id);
+        }
+        gs.finish();
+        let mut xo = res.x_objects();
+        for (name, id) in &images {
+            xo.pair(Name(name.as_bytes()), *id);
+        }
+        xo.finish();
+        let mut spaces = res.color_spaces();
+        spaces.pair(Name(b"CsAll"), reg);
+        if let Some(icc) = srgb_icc {
+            spaces.insert(Name(b"CsRGB")).start::<pdf_writer::writers::ColorSpace>().icc_based(icc);
+        }
+        for (&ink, &stand_in) in &spots.map {
+            let cmyk = doc.ink(ink).map_or(stand_in, |i| i.cmyk);
+            let ink_name = doc.ink(ink).map_or(format!("Spot {ink}"), |i| i.name.clone());
+            let key = spot_space(ink);
+            let mut sep = spaces.insert(Name(key.as_bytes())).start::<pdf_writer::writers::ColorSpace>().separation(Name(ink_name.as_bytes()));
+            sep.alternate_color_space().device_cmyk();
+            let mut f = sep.tint_exponential();
+            f.domain([0.0, 1.0]).range([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+            f.c0([0.0; 4]).c1(cmyk.map(|v| v as f32)).n(1.0);
+            f.finish();
+            sep.finish();
+        }
+    }
+    if let (Some(x), Some(icc)) = (&opts.pdfx, cmyk_icc) {
+        press::pdfx_catalog(&mut pdf, catalog, tree, x, icc, &opts.title, &mut alloc);
+    }
+    fonts.finish(&mut pdf);
+    for (id, rect, url) in annots {
+        let mut a = pdf.annotation(id);
+        a.subtype(pdf_writer::types::AnnotationType::Link).rect(rect).border(0.0, 0.0, 0.0, None);
+        a.action().action_type(pdf_writer::types::ActionType::Uri).uri(pdf_writer::Str(url.as_bytes()));
+    }
+    // Document properties.
+    if !doc.info.is_empty() {
+        let id = alloc();
+        let mut info = pdf.document_info(id);
+        for (k, v) in &doc.info {
+            let t = pdf_writer::TextStr(v);
+            match k.as_str() {
+                "Title" => drop(info.title(t)),
+                "Author" => drop(info.author(t)),
+                "Subject" => drop(info.subject(t)),
+                "Keywords" => drop(info.keywords(t)),
+                _ => {}
+            }
+        }
+        info.creator(pdf_writer::TextStr("Curvexa"));
+    }
+    pdf.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_tiles_embed_one_image() {
+        use curvexa_core::texture::{Kind, Texture};
+        let mut doc = Document::new(300.0, 300.0);
+        let mut big = curvexa_core::Shape::new(curvexa_core::Geometry::Rect { w: 280.0, h: 280.0, radius: 0.0 }, kurbo::Affine::IDENTITY);
+        big.fill = Fill::Texture(Texture { kind: Kind::Wood, a: Color::BLACK, b: Color::cmyk(0.0, 0.0, 0.0, 0.0), scale: 5.0, seed: 2, angle: 15.0, softness: 0.0, detail: 5 });
+        doc.pages[0].layers[0].shapes.push(big);
+        let pdf = String::from_utf8_lossy(&to_pdf(&doc)).into_owned();
+        assert!(pdf.matches(" Do
+").count() > 20, "many tiles drawn");
+        assert_eq!(pdf.matches("/Subtype /Image").count(), 1, "one image embedded");
+    }
+
+    #[test]
+    fn links_and_properties_reach_pdf_and_svg() {
+        let mut e = curvexa_core::Engine::new(curvexa_core::sample());
+        e.apply(curvexa_core::Command::SetObjectData { id: 1, key: URL_FIELD.into(), value: Some("https://example.org/a?b=1&c=2".into()) }).unwrap();
+        e.apply(curvexa_core::Command::SetDocInfo { key: "Title".into(), value: "Chondrite map".into() }).unwrap();
+        let pdf = String::from_utf8_lossy(&to_pdf(&e.doc)).into_owned();
+        assert!(pdf.contains("/Subtype /Link") && pdf.contains("/URI (https://example.org/a?b=1&c=2)"), "link annotation");
+        assert!(pdf.contains("/Title (Chondrite map)"));
+        let svg = to_svg(&e.doc, 0).unwrap();
+        assert!(svg.contains("<a href=\"https://example.org/a?b=1&amp;c=2\">"));
+        // Hidden objects do not export.
+        e.apply(curvexa_core::Command::SetHidden { id: 2, hidden: true }).unwrap();
+        assert!(!to_svg(&e.doc, 0).unwrap().contains("id=\"s2\""));
+        // Every id in the SVG is used once only.
+        let svg = to_svg(&e.doc, 0).unwrap();
+        let ids: Vec<&str> = svg.split(" id=\"").skip(1).map(|t| t.split('"').next().unwrap()).collect();
+        let mut uniq = ids.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "{ids:?}");
+    }
+
+    #[test]
+    fn exports_sample() {
+        let doc = curvexa_core::sample();
+        let svg = to_svg(&doc, 0).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 4);
+        assert!(svg.contains("linearGradient") && svg.contains("fill=\"#00ffff\""));
+
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(pdf.starts_with(b"%PDF-") && text.contains("/ShadingType 2") && text.contains("/Count 1"));
+        // PowerClip: the star inside the rectangle is clipped in both formats.
+        let mut e = curvexa_core::Engine::new(doc.clone());
+        e.apply(curvexa_core::Command::PlaceInside { frame: 1, contents: vec![3] }).unwrap();
+        let clipped_svg = to_svg(&e.doc, 0).unwrap();
+        assert!(clipped_svg.contains("<clipPath id=\"c1\">") && clipped_svg.contains("clip-path=\"url(#c1)\""));
+        let clipped_pdf = String::from_utf8_lossy(&to_pdf(&e.doc)).into_owned();
+        assert!(clipped_pdf.contains("W\nn") || clipped_pdf.contains("W*\nn"), "no clip operator in PDF");
+        // Outline features reach both formats: a dashed, round-capped open line with an end arrow.
+        let mut line = kurbo::BezPath::new();
+        line.move_to((10.0, 10.0));
+        line.line_to((90.0, 10.0));
+        let mut shape = curvexa_core::Shape::new(curvexa_core::Geometry::Path(line), kurbo::Affine::IDENTITY);
+        let st = shape.stroke.as_mut().unwrap();
+        (st.dash, st.cap, st.end_arrow) = (vec![4.0, 2.0], curvexa_core::Cap::Round, Some(curvexa_core::Arrow::standard(0.5)));
+        let mut e = curvexa_core::Engine::new(curvexa_core::Document::new(100.0, 20.0));
+        e.apply(curvexa_core::Command::AddShape { page: 0, layer: 0, shape }).unwrap();
+        let out_svg = to_svg(&e.doc, 0).unwrap();
+        assert!(out_svg.contains("stroke-dasharray=\"2 1\"") && out_svg.contains("stroke-linecap=\"round\""), "{out_svg}");
+        assert_eq!(out_svg.matches("<path ").count(), 2, "line and arrowhead: {out_svg}");
+        let out_pdf = String::from_utf8_lossy(&to_pdf(&e.doc)).into_owned();
+        assert!(out_pdf.contains("[2 1] 0 d") && out_pdf.contains("1 J"), "dash and round cap in PDF");
+        // Spot colours become Separation inks with their names and CMYK stand-ins.
+        let mut e = curvexa_core::Engine::new(doc.clone());
+        let ink = e.apply(curvexa_core::Command::AddInk { name: "PANTONE 286 C".into(), cmyk: [1.0, 0.75, 0.0, 0.0] }).unwrap()[0] as u32;
+        let blue = e.doc.ink(ink).unwrap().at(0.4);
+        e.apply(curvexa_core::Command::SetFill { id: 2, fill: Fill::Solid(blue) }).unwrap();
+        let spot_pdf = String::from_utf8_lossy(&to_pdf(&e.doc)).into_owned();
+        assert!(spot_pdf.contains("/Separation /PANTONE#20286#20C /DeviceCMYK"), "separation named after the ink");
+        assert!(spot_pdf.contains("/Ink1 cs") && spot_pdf.contains("0.4 scn"), "filled with the ink at 40%");
+        // A fountain between two tints of the ink shades on its plate.
+        let fountain = Fill::Linear { start: e.doc.ink(ink).unwrap().at(1.0), end: e.doc.ink(ink).unwrap().at(0.1), angle: 0.0 };
+        let mut e2 = curvexa_core::Engine::new(e.doc.clone());
+        e2.apply(curvexa_core::Command::SetFill { id: 1, fill: fountain }).unwrap();
+        let fountain_pdf = String::from_utf8_lossy(&to_pdf(&e2.doc)).into_owned();
+        assert!(fountain_pdf.contains("/ShadingType 2") && fountain_pdf.matches("/Separation /PANTONE#20286#20C").count() >= 2, "inline separation in the shading");
+        // Screen and SVG show the CMYK stand-in at the tint.
+        assert!(to_svg(&e.doc, 0).unwrap().contains(&hex(blue.process())));
+        // The ellipse is 80% opaque.
+        assert!(svg.contains("opacity=\"0.8\"") && text.contains("/ca 0.8"));
+    }
+}
+
+/// Drawing files `load` reads, by extension.
+pub const LOADABLE: [&str; 13] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "vsdx", "psd", "dxf", "svg"];
+
+/// Opens any drawing Curvexa reads as a document, with notes on what was
+/// approximated (the reader's summary and first warnings).
+pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
+    let lower = path.extension().map_or(String::new(), |e| e.to_string_lossy().to_ascii_lowercase());
+    let bytes = || std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+    Ok(match lower.as_str() {
+        "cdr" | "cmx" => {
+            let (doc, report) = cdr::import(&bytes()?)?;
+            let mut notes = vec![report.summary()];
+            notes.extend(report.warnings.iter().take(10).map(|w| format!("  reader: {w}")));
+            (doc, notes)
+        }
+        "emf" | "wmf" => emf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        "cgm" => cgm::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        "pdf" | "ai" => pdf_import::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        "vsdx" => vsdx::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        "psd" => (psd::import(&bytes()?)?, vec![]),
+        "dxf" => dxf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        "svg" => svg_import::import(&String::from_utf8_lossy(&bytes()?)).map(|(d, r)| (d, vec![r.summary()]))?,
+        _ => (read_cvx(&bytes()?)?, vec![]),
+    })
+}
+
+/// A Curvexa drawing file: a ZIP holding the document as compact JSON
+/// (`document.json`), deflated; much smaller than the JSON alone, where
+/// embedded bitmaps are base64.
+pub fn save_cvx(doc: &Document) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        z.start_file("document.json", opts).expect("zip in memory");
+        z.write_all(doc.to_json().as_bytes()).expect("zip in memory");
+        z.finish().expect("zip in memory");
+    }
+    out.into_inner()
+}
+
+/// Reads a .cvx file: the ZIP container, or the plain JSON earlier versions wrote.
+pub fn read_cvx(bytes: &[u8]) -> Result<Document, String> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        use std::io::Read as _;
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a Curvexa file: {e}"))?;
+        let mut s = String::new();
+        z.by_name("document.json").map_err(|e| format!("not a Curvexa file: {e}"))?.read_to_string(&mut s).map_err(|e| e.to_string())?;
+        return Document::from_json(&s);
+    }
+    Document::from_json(&String::from_utf8_lossy(bytes))
+}
+
+#[cfg(test)]
+mod font_tests {
+    use curvexa_core::{Color, Command, Document, Engine, Fill, Geometry, Shape};
+
+    #[test]
+    fn text_goes_in_as_an_embedded_subset_font() {
+        let mut e = Engine::new(Document::new(300.0, 200.0));
+        let mut s = Shape::new(
+            Geometry::Text { text: "Meteorites and shock".into(), font: "Arial".into(), size: 24.0, spans: vec![], align: curvexa_core::text::Align::Left, wrap: None, para: Default::default() },
+            kurbo::Affine::translate((20.0, 60.0)),
+        );
+        (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+        e.apply(Command::AddShape { page: 0, layer: 0, shape: s }).unwrap();
+        if curvexa_core::text::glyphs_para(&[curvexa_core::text::TextSpan { text: "M".into(), ..Default::default() }], "Arial", 24.0, 28.0, curvexa_core::text::Align::Left, &Default::default()).is_empty() {
+            return; // no fonts on this machine
+        }
+        let outlines = super::to_pdf(&e.doc);
+        let o = super::press::PressOptions { text_as_fonts: true, ..Default::default() };
+        let fonts = super::to_pdf_with(&e.doc, &o);
+        for pdf in [&outlines, &fonts] {
+            let t = String::from_utf8_lossy(pdf);
+            for need in ["/Type0", "/Identity-H", "/ToUnicode", "/CIDFontType2", "/FontFile2"] {
+                assert!(t.contains(need), "missing {need}");
+            }
+        }
+        // Real text replaces the outlines: no glyph curves left in the page.
+        assert!(fonts.len() < outlines.len(), "{} vs {}", fonts.len(), outlines.len());
+        let doc = lopdf::Document::load_mem(&fonts).unwrap();
+        let text = doc.extract_text(&[1]).unwrap();
+        assert!(text.contains("Meteorites and shock"), "{text:?}");
+
+        // Text inside a group is found too, in both modes.
+        let mut label = Shape::new(
+            Geometry::Text { text: "Grouped label".into(), font: "Arial".into(), size: 14.0, spans: vec![], align: curvexa_core::text::Align::Left, wrap: None, para: Default::default() },
+            kurbo::Affine::translate((30.0, 150.0)),
+        );
+        (label.fill, label.stroke) = (Fill::Solid(Color::BLACK), None);
+        let id = e.apply(Command::AddShape { page: 0, layer: 0, shape: label }).unwrap()[0];
+        let dot = e.apply(Command::AddShape { page: 0, layer: 0, shape: Shape::new(Geometry::Ellipse { rx: 3.0, ry: 3.0 }, kurbo::Affine::translate((20.0, 150.0))) }).unwrap()[0];
+        e.apply(Command::Group { ids: vec![id, dot] }).unwrap();
+        for pdf in [super::to_pdf(&e.doc), super::to_pdf_with(&e.doc, &o)] {
+            let doc = lopdf::Document::load_mem(&pdf).unwrap();
+            let text = doc.extract_text(&[1]).unwrap();
+            assert!(text.contains("Grouped label"), "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cvx_tests {
+    #[test]
+    fn compressed_files_round_trip_and_old_files_still_open() {
+        let doc = curvexa_core::sample();
+        let packed = super::save_cvx(&doc);
+        assert!(packed.starts_with(b"PK"));
+        assert!(packed.len() < doc.to_json().len() / 2, "{} vs {}", packed.len(), doc.to_json().len());
+        assert_eq!(super::read_cvx(&packed).unwrap(), doc);
+        assert_eq!(super::read_cvx(doc.to_json().as_bytes()).unwrap(), doc);
+    }
+}
+

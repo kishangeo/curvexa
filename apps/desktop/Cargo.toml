@@ -1,0 +1,75 @@
+[package]
+name = "curvexa"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = "0.37.0"
+kurbo = "0.13.1"
+curvexa-core = { version = "0.1.0", path = "../../crates/core" }
+curvexa-io = { version = "0.1.0", path = "../../crates/io" }
+curvexa-render = { version = "0.1.0", path = "../../crates/render" }
+curvexa-trace = { version = "0.1.0", path = "../../crates/trace" }
+curvexa-script = { version = "0.1.0", path = "../../crates/script" }
+rfd = "0.18.0"
+tiny-skia = "0.12.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+# Windows' own spell checker (Text > Spell Check), so no dictionaries are shipped.
+windows = { version = "0.62", features = ["Win32_Globalization", "Win32_System_Com", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
+
+# Installers, built with cargo-packager (`cargo packager --release` in apps/desktop):
+# an NSIS setup .exe on Windows, a .app and .dmg on macOS, a .deb and AppImage on Linux.
+# The Microsoft Store package (MSIX) is built by packaging/msix/build-msix.ps1.
+[package.metadata.packager]
+product-name = "Curvexa"
+identifier = "com.kishantiwari.curvexa"
+description = "Open-source vector illustration and page layout, compatible with CorelDRAW files"
+publisher = "Kishan Tiwari"
+authors = ["Kishan Tiwari <kishantiwari@iitkgp.ac.in>"]
+copyright = "Copyright (c) 2026 Kishan Tiwari"
+category = "GraphicsAndDesign"
+# No license-file: it would make the .dmg and the Windows installer ask the user to
+# accept a licence, which the MIT licence does not require.
+out-dir = "../../target/packages"
+before-packaging-command = "cargo build --release -p curvexa"
+binaries-dir = "../../target/release"
+binaries = [{ path = "curvexa", main = true }]
+icons = ["../../packaging/icons/32x32.png", "../../packaging/icons/128x128.png", "../../packaging/icons/256x256.png", "../../packaging/icons/512x512.png", "../../packaging/icons/curvexa.icns", "../../assets/curvexa.ico"]
+
+# Only Curvexa's own files: an installer must not take .cdr or .cmx away from CorelDRAW
+# (Curvexa still opens them with File > Open, Open With or drag and drop).
+[[package.metadata.packager.file-associations]]
+extensions = ["cvx"]
+mime-type = "application/x-curvexa"
+name = "Curvexa.Drawing"
+description = "Curvexa drawing"
+role = "editor"
+
+[package.metadata.packager.nsis]
+# cargo-packager's template with a fix: the uninstaller removes the .cvx link.
+template = "../../packaging/nsis/installer.nsi"
+installer-icon = "../../assets/curvexa.ico"
+# For the current user only: no administrator rights, nothing written machine-wide.
+installer-mode = "currentUser"
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+# libxkbcommon-x11-0: winit loads it at start on X11 (without it Curvexa exits at once).
+depends = ["libgtk-3-0", "libxkbcommon0", "libxkbcommon-x11-0", "libgl1", "libwayland-client0"]
+section = "graphics"
+
+# Libraries Curvexa loads at run time (not linked, so not found automatically) go inside
+# the AppImage, so it starts on systems that lack them.
+[package.metadata.packager.appimage]
+libs = ["libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]
+

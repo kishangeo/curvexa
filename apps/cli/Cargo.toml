@@ -1,0 +1,14 @@
+[package]
+name = "curvexa-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+kurbo = "0.13.1"
+curvexa-core = { version = "0.1.0", path = "../../crates/core" }
+curvexa-io = { version = "0.1.0", path = "../../crates/io" }
+curvexa-render = { version = "0.1.0", path = "../../crates/render" }
+curvexa-trace = { version = "0.1.0", path = "../../crates/trace" }
+curvexa-script = { version = "0.1.0", path = "../../crates/script" }

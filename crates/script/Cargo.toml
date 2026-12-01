@@ -1,0 +1,15 @@
+[package]
+name = "curvexa-script"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Scripting (Rhai), macro recording and plugins for Curvexa"
+
+[dependencies]
+curvexa-core = { version = "0.1.0", path = "../core" }
+kurbo = "0.13.1"
+rhai = "1"
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
+native-tls = "0.2"

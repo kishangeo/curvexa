@@ -1,0 +1,11 @@
+[package]
+name = "curvexa-render"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+kurbo = "0.13.1"
+curvexa-core = { version = "0.1.0", path = "../core" }
+tiny-skia = "0.12.0"

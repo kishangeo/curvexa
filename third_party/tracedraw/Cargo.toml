@@ -1,0 +1,46 @@
+# Curvexa: a copy of TraceDraw (rev baf2175b, MIT OR Apache-2.0) trimmed to the crates its
+# CorelDRAW reader needs, with a patch: named spot colours (PANTONE etc.) in version 13+ fills.
+[workspace]
+resolver = "2"
+# Patched copies of dependencies, not workspace members (vendor/README.md).
+members = ["crates/core", "crates/cdr-format", "crates/cdr"]
+
+[workspace.package]
+version = "0.53.0"
+edition = "2021"
+authors = ["TraceDraw members and contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tracedraw/tracedraw"
+homepage = "https://github.com/tracedraw/tracedraw"
+rust-version = "1.89"
+
+[workspace.dependencies]
+tracedraw-core = { path = "crates/core" }
+tracedraw-cdr-format = { path = "crates/cdr-format" }
+tracedraw-cdr = { path = "crates/cdr" }
+tracedraw-io = { path = "crates/io" }
+tracedraw-text = { path = "crates/text" }
+tracedraw-render = { path = "crates/render" }
+tracedraw-vba = { path = "crates/vba" }
+tracedraw-vba-project = { path = "crates/vba-project" }
+tracedraw-tracecut = { path = "crates/tracecut" }
+
+kurbo = { version = "0.13", features = ["serde"] }
+tiny-skia = "0.12"
+fontdb = "0.24"
+ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
+rustybuzz = "0.20"
+unicode-general-category = "1.1"
+serde = { version = "1", features = ["derive"] }
+# `unbounded_depth` lets the `.tdraw` reader lift the JSON reader's
+# 128-level nesting limit (see `Document::from_json`).
+serde_json = { version = "1", features = ["unbounded_depth"] }
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.36"
+rfd = "0.17"
+

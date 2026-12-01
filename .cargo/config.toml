@@ -1,0 +1,8 @@
+# Windows GNU builds: link with the MinGW runtime that ships with Rust, so a system
+# MinGW without libgcc_eh (TDM-GCC, for example) cannot break the link.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]
+
+[env]
+# rustc needs a bigger stack for the patched TraceDraw copy (third_party) built as a local crate.
+RUST_MIN_STACK = "67108864"

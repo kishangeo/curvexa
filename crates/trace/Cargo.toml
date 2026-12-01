@@ -1,0 +1,22 @@
+[package]
+name = "curvexa-trace"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Bitmap tracing (outline and centreline) and bitmap tools for Curvexa"
+
+[dependencies]
+curvexa-core = { version = "0.1.0", path = "../core" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff", "tga", "ico", "pnm"] }
+kurbo = "0.13.1"
+# 8-bit (indexed) PNG export; already in the tree through image.
+png = "0.18"
+# JPEG 2000 import (pure Rust, MIT OR Apache-2.0).
+hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std"] }
+visioncortex = "0.8.8"
+vtracer = "0.6"
+
+[dev-dependencies]
+curvexa-render = { version = "0.1.0", path = "../render" }
+tiny-skia = "0.12.0"

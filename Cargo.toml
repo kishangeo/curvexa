@@ -1,0 +1,33 @@
+[workspace]
+# A patched copy of TraceDraw's CorelDRAW reader lives in third_party (its own workspace).
+exclude = ["third_party"]
+resolver = "3"
+members = ["crates/core", "crates/render", "crates/io", "crates/trace", "crates/script", "apps/cli", "apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Kishan Tiwari <kishantiwari@iitkgp.ac.in>"]
+license = "MIT"
+
+# TraceDraw's reader with Curvexa's patch for named spot colours (third_party/tracedraw).
+[patch."https://github.com/tracedraw/tracedraw"]
+tracedraw-cdr = { path = "third_party/tracedraw/crates/cdr" }
+tracedraw-core = { path = "third_party/tracedraw/crates/core" }
+tracedraw-cdr-format = { path = "third_party/tracedraw/crates/cdr-format" }
+
+# Incremental builds ran rustc out of memory on the large TraceDraw copy.
+[profile.dev]
+incremental = false
+# Line tables only: full debug info made the debug build tens of gigabytes.
+debug = "line-tables-only"
+
+# The TraceDraw copy: no debug info and light optimisation (rustc can overflow its stack
+# building it with full debug info; imports are faster too).
+[profile.dev.package.tracedraw-core]
+debug = false
+opt-level = 1
+
+[profile.dev.package.tracedraw-cdr]
+debug = false
+opt-level = 1

@@ -1,0 +1,580 @@
+//! Files and pages: bitmap export with options, SVG and text import,
+//! duplicate page, page background, page orientation, document properties,
+//! hyperlinks, templates, automatic backup and recovery, and new windows.
+//! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
+
+use crate::App;
+use curvexa_core::{Color, Command, Fill, Geometry, Shape};
+use curvexa_trace::bitmap::{self, Bitmap};
+use eframe::egui::{self, DragValue};
+use kurbo::{Affine, Rect};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub struct BitmapExport {
+    format: &'static str,
+    dpi: f64,
+    transparent: bool,
+    quality: u8,
+    selection: bool,
+    /// Also an HTML page showing the picture, with hotspots on linked objects.
+    html: bool,
+    /// PNG and GIF: at most this many colours (0 = full colour), dithered or not.
+    colours: u32,
+    dither: bool,
+}
+
+/// CorelDRAW 2018's bitmap export presets (Custom Data\Export): name, format, colours (0 = full), dither, JPEG quality.
+const EXPORT_PRESETS: &[(&str, &str, u32, bool, u8)] = &[
+    ("PNG 24-bit", "png", 0, false, 90),
+    ("PNG 8-bit 256 dithered", "png", 256, true, 90),
+    ("PNG 8-bit 256 no dither", "png", 256, false, 90),
+    ("PNG 8-bit 128 dithered", "png", 128, true, 90),
+    ("PNG 8-bit 128 no dither", "png", 128, false, 90),
+    ("PNG 8-bit 64 dithered", "png", 64, true, 90),
+    ("PNG 8-bit 64 no dither", "png", 64, false, 90),
+    ("GIF 256 dithered", "gif", 256, true, 90),
+    ("GIF 256 no dither", "gif", 256, false, 90),
+    ("GIF 128 dithered", "gif", 128, true, 90),
+    ("GIF 128 no dither", "gif", 128, false, 90),
+    ("GIF 64 dithered", "gif", 64, true, 90),
+    ("GIF 64 no dither", "gif", 64, false, 90),
+    ("High quality JPEG", "jpg", 0, false, 80),
+    ("Medium quality JPEG", "jpg", 0, false, 50),
+    ("Low quality JPEG", "jpg", 0, false, 20),
+];
+
+pub struct FilesState {
+    pub export: Option<BitmapExport>,
+    pub info: bool,
+    pub background: Option<Color>,
+    /// The Hyperlink window: address and alternative text.
+    pub link: Option<(String, String)>,
+    /// New from Template: the templates found.
+    pub templates: Option<Vec<PathBuf>>,
+    pub template_name: Option<String>,
+    last_backup: Option<Instant>,
+    /// An unsaved drawing left behind by a crash, offered back once.
+    pub recover: Option<PathBuf>,
+    checked: bool,
+}
+
+impl Default for FilesState {
+    fn default() -> Self {
+        FilesState { export: None, info: false, background: None, link: None, templates: None, template_name: None, last_backup: None, recover: None, checked: false }
+    }
+}
+
+fn app_dir(sub: &str) -> Option<PathBuf> {
+    Some(curvexa_core::dirs::config()?.join(sub))
+}
+
+/// Where this window's automatic backup of unsaved work goes (one per running window).
+pub fn backup_file() -> Option<PathBuf> {
+    app_dir(&format!("autosave-{}.cvx", std::process::id()))
+}
+
+/// A backup another window left behind. A running window refreshes its own every
+/// `autosave_secs`, so one not touched for three intervals (at least 3 minutes) is orphaned.
+fn orphaned_backup(autosave_secs: u64) -> Option<PathBuf> {
+    let stale = Duration::from_secs((autosave_secs * 3).max(180));
+    let dir = app_dir("")?;
+    let mine = backup_file()?;
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.starts_with("autosave-") && name.ends_with(".cvx") && *p != mine && p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > stale))
+    })
+}
+
+/// The field that marks a page-background rectangle.
+const BACKGROUND_FIELD: &str = "Page background";
+
+impl App {
+    pub fn files_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("New Window").on_hover_text("Another Curvexa window, for another drawing").clicked() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
+        if ui.button("New from Template...").clicked() {
+            let found = app_dir("templates").and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cvx")).collect()).unwrap_or_default();
+            self.files.templates = Some(found);
+        }
+        if ui.button("Save as Template...").clicked() {
+            self.files.template_name = Some(String::new());
+        }
+        if ui.button("Document Properties...").clicked() {
+            self.files.info = true;
+        }
+        ui.separator();
+        if ui.button("Export Bitmap (JPEG, PNG, TIFF, BMP, GIF, WebP)...").clicked() {
+            self.files.export = Some(BitmapExport { format: "png", dpi: 300.0, transparent: false, quality: 90, selection: !self.sel.is_empty(), html: false, colours: 0, dither: true });
+        }
+    }
+
+    pub fn layout_menu_more2(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Page Number Settings...").on_hover_text("The first page's number and the numbering style used by page-number fields").clicked() {
+            self.extras.numbering = Some(self.engine.doc.page_numbering);
+        }
+        if ui.button("Duplicate Page").on_hover_text("A copy of this page and its layers, after it").clicked() {
+            self.duplicate_page();
+        }
+        if ui.button("Switch Page Orientation").clicked() {
+            let p = &self.engine.doc.pages[self.page];
+            let (width, height) = (p.height, p.width);
+            self.apply(Command::SetPageSize { page: self.page, width, height });
+            self.fit = true;
+        }
+        if ui.button("Page Background...").clicked() {
+            self.files.background = Some(Color::cmyk(0.0, 0.0, 0.1, 0.0));
+        }
+    }
+
+    pub fn object_link_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add_enabled(self.sel.len() == 1, egui::Button::new("Hyperlink and Alt Text...")).on_hover_text("A web address (clickable in exported PDF, SVG and HTML) and alternative text describing the object").clicked() {
+            let data = self.engine.doc.object_data.get(&self.sel[0]);
+            let cur = data.and_then(|f| f.get(curvexa_io::URL_FIELD)).cloned().unwrap_or_else(|| "https://".into());
+            let alt = data.and_then(|f| f.get(curvexa_io::ALT_FIELD)).cloned().unwrap_or_default();
+            self.files.link = Some((cur, alt));
+        }
+    }
+
+    fn duplicate_page(&mut self) {
+        let doc = &self.engine.doc;
+        let src = doc.pages[self.page].clone();
+        let new = doc.pages.len();
+        let mut cmds = vec![Command::AddPage { width: src.width, height: src.height }];
+        for (li, l) in src.layers.iter().enumerate() {
+            if li > 0 {
+                cmds.push(Command::AddLayer { page: new, name: l.name.clone() });
+            }
+            cmds.push(Command::SetLayer { page: new, layer: li, visible: l.visible, locked: false });
+            cmds.extend(l.shapes.iter().map(|s| Command::AddShape { page: new, layer: li, shape: s.clone() }));
+            if l.locked {
+                cmds.push(Command::SetLayer { page: new, layer: li, visible: l.visible, locked: true });
+            }
+        }
+        cmds.push(Command::SetGuides { page: new, guides: src.guides.clone() });
+        if !src.name.is_empty() {
+            cmds.push(Command::RenamePage { page: new, name: format!("{} copy", src.name) });
+        }
+        self.apply(Command::Batch(cmds));
+        self.page = new;
+        self.sel.clear();
+    }
+
+    /// The pixels of the page (or the selection) at `dpi`, and the area they cover.
+    fn render_area(&self, dpi: f64, selection: bool, transparent: bool) -> Option<(Bitmap, Rect)> {
+        let doc = &self.engine.doc;
+        let pg = &doc.pages[self.page];
+        let (shapes, area): (Vec<Shape>, Rect) = if selection {
+            (self.sel.iter().filter_map(|&id| doc.find(id)).cloned().collect(), doc.bbox_of(&self.sel)?)
+        } else {
+            (pg.layers.iter().filter(|l| l.visible).flat_map(|l| l.shapes.iter().cloned()).collect(), Rect::new(0.0, 0.0, pg.width, pg.height))
+        };
+        let k = dpi / 72.0;
+        let (w, h) = ((area.width() * k).ceil() as u32, (area.height() * k).ceil() as u32);
+        if w == 0 || h == 0 || w as u64 * h as u64 > 200_000_000 {
+            return None;
+        }
+        let pm = crate::bitmaps_ui::rasterise(shapes, Affine::scale(k) * Affine::translate(-area.origin().to_vec2()), w, h, !transparent)?;
+        Some((Bitmap::decode(&pm.encode_png().ok()?).ok()?, area))
+    }
+
+    fn numbering_window(&mut self, ctx: &egui::Context) {
+        let Some(mut n) = self.extras.numbering.take() else { return };
+        let (mut open, mut ok) = (true, false);
+        egui::Window::new("Page Number Settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Start with");
+                ui.add(DragValue::new(&mut n.start).range(1..=9999));
+            });
+            egui::ComboBox::from_label("Style").selected_text(curvexa_core::edit::NUMBER_STYLES[n.style as usize]).show_ui(ui, |ui| {
+                for (i, s) in curvexa_core::edit::NUMBER_STYLES.iter().enumerate() {
+                    ui.selectable_value(&mut n.style, i as u8, *s);
+                }
+            });
+            ui.weak("Applies to page-number fields (Layout > Insert Page Number).");
+            ok = ui.button("OK").clicked();
+        });
+        if ok {
+            self.apply(Command::SetPageNumbering { numbering: n });
+        } else if open {
+            self.extras.numbering = Some(n);
+        }
+    }
+
+    /// File > Export For Office: the selection (or the page) as a 300 dpi PNG with a clear background.
+    pub fn export_for_office(&mut self) {
+        let Some((b, _)) = self.render_area(300.0, !self.sel.is_empty(), true) else {
+            self.status = "Nothing to export".into();
+            return;
+        };
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("drawing".into(), |s| s.to_string_lossy().into_owned());
+        let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(format!("{name}.png")).save_file() else { return };
+        self.status = match std::fs::write(&p, b.png()) {
+            Ok(()) => format!("Exported {} for Office ({} x {} px, 300 dpi)", p.display(), b.w, b.h),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+
+    /// File > Send To: the drawing as a PDF in the user's Desktop or Documents folder.
+    pub fn send_to(&mut self, folder: &str) {
+        let Some(dir) = curvexa_core::dirs::user(folder) else {
+            self.status = "Cannot find your user folder".into();
+            return;
+        };
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |s| s.to_string_lossy().into_owned());
+        // A name not yet taken there.
+        let mut p = dir.join(format!("{name}.pdf"));
+        let mut n = 2;
+        while p.exists() {
+            p = dir.join(format!("{name} ({n}).pdf"));
+            n += 1;
+        }
+        self.status = match std::fs::write(&p, curvexa_io::to_pdf(&self.engine.doc)) {
+            Ok(()) => format!("Sent to {}", p.display()),
+            Err(e) => format!("Could not write {}: {e}", p.display()),
+        };
+    }
+
+    pub fn files_windows(&mut self, ctx: &egui::Context) {
+        self.numbering_window(ctx);
+        self.backup_tick(ctx);
+        self.export_window(ctx);
+        self.info_window(ctx);
+        self.background_window(ctx);
+        self.link_window(ctx);
+        self.template_windows(ctx);
+        self.recover_window(ctx);
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        let Some(mut e) = self.files.export.take() else { return };
+        let (mut open, mut go) = (true, false);
+        egui::Window::new("Export Bitmap").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.menu_button("Presets", |ui| {
+                for &(name, f, n, d, q) in EXPORT_PRESETS {
+                    if ui.button(name).clicked() {
+                        (e.format, e.colours, e.dither, e.quality) = (f, n, d, q);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                for f in ["png", "jpg", "tif", "bmp", "gif", "webp", "tga", "ico"] {
+                    ui.selectable_value(&mut e.format, f, f.to_uppercase());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Resolution");
+                ui.add(DragValue::new(&mut e.dpi).range(10.0..=2400.0).suffix(" dpi"));
+                for d in [72.0, 150.0, 300.0, 600.0] {
+                    if ui.small_button(format!("{d}")).clicked() {
+                        e.dpi = d;
+                    }
+                }
+            });
+            ui.add_enabled(e.format != "jpg", egui::Checkbox::new(&mut e.transparent, "Transparent background"));
+            if e.format == "jpg" {
+                ui.add(egui::Slider::new(&mut e.quality, 10..=100).text("JPEG quality"));
+            }
+            if matches!(e.format, "png" | "gif") {
+                ui.horizontal(|ui| {
+                    let mut eight = e.colours > 0 || e.format == "gif";
+                    ui.add_enabled(e.format == "png", egui::Checkbox::new(&mut eight, "8-bit (paletted)"));
+                    if eight && e.colours == 0 {
+                        e.colours = 256;
+                    } else if !eight {
+                        e.colours = 0;
+                    }
+                    if e.colours > 0 {
+                        ui.add(DragValue::new(&mut e.colours).range(2..=256).suffix(" colours"));
+                        ui.checkbox(&mut e.dither, "Dither");
+                    }
+                });
+            }
+            ui.add_enabled(!self.sel.is_empty(), egui::Checkbox::new(&mut e.selection, "Selected objects only"));
+            ui.checkbox(&mut e.html, "Also an HTML page with hotspots").on_hover_text("A web page showing the picture, where linked objects are clickable (with their alternative text)");
+            go = ui.button("Export...").clicked();
+        });
+        if go {
+            match self.render_area(e.dpi, e.selection && !self.sel.is_empty(), e.transparent && e.format != "jpg") {
+                Some((b, area)) => {
+                    if let Some(p) = rfd::FileDialog::new().add_filter(e.format.to_uppercase(), &[e.format]).set_file_name(format!("export.{}", e.format)).save_file() {
+                        let bytes = match (e.format, e.colours) {
+                            ("png", n) if n > 0 => bitmap::encode_indexed_png(&b, n, e.dither),
+                            ("gif", n) if n > 0 => bitmap::encode(&bitmap::reduced(&b, n, e.dither), "gif", 90),
+                            _ => bitmap::encode(&b, e.format, e.quality),
+                        };
+                        match bytes.and_then(|bytes| std::fs::write(&p, bytes).map_err(|x| x.to_string())) {
+                            Ok(()) => {
+                                self.status = format!("Exported {} ({} × {} px)", p.display(), b.w, b.h);
+                                if e.html {
+                                    let img = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                                    let html = curvexa_io::web::image_map_html(&self.engine.doc, self.page, &img, area, e.dpi / 72.0);
+                                    let hp = p.with_extension("html");
+                                    match std::fs::write(&hp, html) {
+                                        Ok(()) => self.status.push_str(&format!(" and {}", hp.display())),
+                                        Err(x) => self.status = format!("HTML page not written: {x}"),
+                                    }
+                                }
+                            }
+                            Err(x) => self.status = format!("Export failed: {x}"),
+                        }
+                    }
+                    open = false;
+                }
+                None => self.status = "Nothing to export, or too large at that resolution".into(),
+            }
+        }
+        if open {
+            self.files.export = Some(e);
+        }
+    }
+
+    fn info_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.files.info;
+        let mut cmds = vec![];
+        egui::Window::new("Document Properties").open(&mut open).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("info").show(ui, |ui| {
+                for key in ["Title", "Subject", "Author", "Keywords", "Notes"] {
+                    ui.label(key);
+                    let old = self.engine.doc.info.get(key).cloned().unwrap_or_default();
+                    let mut v = old.clone();
+                    let r = if key == "Notes" { ui.add(egui::TextEdit::multiline(&mut v).desired_rows(3)) } else { ui.text_edit_singleline(&mut v) };
+                    if r.lost_focus() && v != old {
+                        cmds.push(Command::SetDocInfo { key: key.into(), value: v });
+                    }
+                    ui.end_row();
+                }
+            });
+            let doc = &self.engine.doc;
+            let objects: usize = doc.shapes().count();
+            ui.weak(format!("{} pages, {objects} objects, {} spot inks; written into exported PDFs.", doc.pages.len(), doc.inks.len()));
+        });
+        if !cmds.is_empty() {
+            self.apply(Command::Batch(cmds));
+        }
+        self.files.info = open;
+    }
+
+    fn background_window(&mut self, ctx: &egui::Context) {
+        let Some(mut c) = self.files.background.take() else { return };
+        let (mut open, mut set, mut clear) = (true, false, false);
+        egui::Window::new("Page Background").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            crate::edit_ui::cmyk_edit(ui, &mut c);
+            ui.weak("A locked rectangle the size of the page, behind everything. It prints and exports.");
+            ui.horizontal(|ui| {
+                set = ui.button("Set").clicked();
+                clear = ui.button("No Background").clicked();
+            });
+        });
+        if set || clear {
+            let doc = &self.engine.doc;
+            let pg = &doc.pages[self.page];
+            let old: Vec<u64> = pg.layers.iter().flat_map(|l| &l.shapes).filter(|s| doc.object_data.get(&s.id).is_some_and(|f| f.contains_key(BACKGROUND_FIELD))).map(|s| s.id).collect();
+            let mut cmds: Vec<Command> = old.iter().map(|&id| Command::DeleteShape { id }).collect();
+            if set {
+                let mut s = Shape::new(Geometry::Rect { w: pg.width, h: pg.height, radius: 0.0 }, Affine::IDENTITY);
+                (s.fill, s.stroke, s.locked) = (Fill::Solid(c), None, true);
+                cmds.push(Command::AddShape { page: self.page, layer: 0, shape: s });
+            }
+            let made = self.apply(Command::Batch(cmds));
+            if let Some(&id) = made.last() {
+                let _ = self.engine.amend(Command::Batch(vec![Command::Restack { id, page: self.page, layer: 0, index: 0 }, Command::SetObjectData { id, key: BACKGROUND_FIELD.into(), value: Some("yes".into()) }]));
+            }
+            open = false;
+        }
+        if open {
+            self.files.background = Some(c);
+        }
+    }
+
+    fn link_window(&mut self, ctx: &egui::Context) {
+        let Some((mut url, mut alt)) = self.files.link.take() else { return };
+        let (mut open, mut ok) = (true, false);
+        egui::Window::new("Hyperlink and Alt Text").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label("Address");
+            ui.text_edit_singleline(&mut url);
+            ui.weak("Leave it empty to remove the link.");
+            ui.label("Alternative text");
+            ui.text_edit_singleline(&mut alt).on_hover_text("Read out by screen readers and shown as a tooltip in SVG and HTML");
+            ok = ui.button("OK").clicked();
+        });
+        if ok {
+            if let Some(&id) = self.sel.first() {
+                let u = url.trim().to_string();
+                let value = (!u.is_empty() && u != "https://").then_some(u);
+                let a = alt.trim().to_string();
+                self.apply(Command::Batch(vec![
+                    Command::SetObjectData { id, key: curvexa_io::URL_FIELD.into(), value },
+                    Command::SetObjectData { id, key: curvexa_io::ALT_FIELD.into(), value: (!a.is_empty()).then_some(a) },
+                ]));
+            }
+        } else if open {
+            self.files.link = Some((url, alt));
+        }
+    }
+
+    fn template_windows(&mut self, ctx: &egui::Context) {
+        if let Some(list) = self.files.templates.take() {
+            let mut open = true;
+            let mut pick = None;
+            egui::Window::new("New from Template").open(&mut open).resizable(false).show(ctx, |ui| {
+                if list.is_empty() {
+                    ui.weak("No templates yet: use File > Save as Template.");
+                }
+                for p in &list {
+                    if ui.button(p.file_stem().map_or("?".into(), |s| s.to_string_lossy().into_owned())).clicked() {
+                        pick = Some(p.clone());
+                    }
+                }
+                if ui.small_button("Open the templates folder").clicked() {
+                    if let Some(d) = app_dir("templates") {
+                        let _ = std::fs::create_dir_all(&d);
+                        curvexa_core::dirs::reveal(&d);
+                    }
+                }
+            });
+            if let Some(p) = pick {
+                match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::read_cvx(&b)) {
+                    Ok(doc) if self.confirm_discard() => self.reset(doc, None),
+                    Ok(_) => {}
+                    Err(e) => self.status = e,
+                }
+            } else if open {
+                self.files.templates = Some(list);
+            }
+        }
+        if let Some(mut name) = self.files.template_name.take() {
+            let (mut open, mut ok) = (true, false);
+            egui::Window::new("Save as Template").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut name);
+                });
+                ok = ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save")).clicked();
+            });
+            if ok {
+                let safe: String = name.trim().chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+                let r = app_dir("templates").ok_or("no settings folder".to_string()).and_then(|d| {
+                    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                    std::fs::write(d.join(format!("{safe}.cvx")), curvexa_io::save_cvx(&self.engine.doc)).map_err(|e| e.to_string())
+                });
+                self.status = match r {
+                    Ok(()) => format!("Template {safe} saved"),
+                    Err(e) => e,
+                };
+            } else if open {
+                self.files.template_name = Some(name);
+            }
+        }
+    }
+
+    /// Keeps the backup of unsaved work current, and offers back a lost one.
+    fn backup_tick(&mut self, ctx: &egui::Context) {
+        if !self.files.checked {
+            self.files.checked = true;
+            self.files.recover = orphaned_backup(self.autosave_secs);
+        }
+        // Every minute: the drawing written when it has unsaved changes, else the backup kept fresh.
+        let due = self.files.last_backup.is_none_or(|t| t.elapsed() >= Duration::from_secs(self.autosave_secs));
+        if due {
+            self.files.last_backup = Some(Instant::now());
+            if let Some(p) = backup_file() {
+                if self.dirty() {
+                    // Compressing a large drawing takes a moment: done on a worker thread.
+                    let doc = self.engine.doc.clone();
+                    std::thread::spawn(move || {
+                        let _ = std::fs::create_dir_all(p.parent().unwrap());
+                        let tmp = p.with_extension("tmp");
+                        if std::fs::write(&tmp, curvexa_io::save_cvx(&doc)).is_ok() {
+                            let _ = std::fs::rename(&tmp, &p);
+                        }
+                    });
+                } else if let Ok(f) = std::fs::File::options().append(true).open(&p) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(self.autosave_secs));
+    }
+
+    /// The drawing counts as changed (so closing asks to save it).
+    fn mark_unsaved(&mut self) {
+        self.saved = 0;
+    }
+
+    fn recover_window(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.files.recover.clone() else { return };
+        let (mut open, mut take, mut drop_it) = (true, false, false);
+        egui::Window::new("Recover Unsaved Work").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label("Curvexa did not close normally last time. A backup of the drawing you were working on was kept.");
+            ui.horizontal(|ui| {
+                take = ui.button("Open the Backup").clicked();
+                drop_it = ui.button("Discard It").clicked();
+            });
+        });
+        if take {
+            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::read_cvx(&b)) {
+                Ok(doc) => {
+                    self.reset(doc, None);
+                    // Unsaved: compare with an empty document so it counts as changed.
+                    self.mark_unsaved();
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        if take || drop_it || !open {
+            let _ = std::fs::remove_file(&p);
+            self.files.recover = None;
+        }
+    }
+}
+
+/// Removes the backup (on a normal close, or once saved).
+pub fn clear_backup() {
+    if let Some(p) = backup_file() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MM;
+    use curvexa_core::Stroke;
+
+    #[test]
+    fn duplicate_page_copies_layers_and_objects() {
+        let mut app = App::default();
+        app.apply(Command::AddLayer { page: 0, name: "Notes".into() });
+        let mut s = Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radius: 0.0 }, Affine::IDENTITY);
+        s.stroke = Some(Stroke::solid(Color::BLACK, 1.0));
+        app.apply(Command::AddShape { page: 0, layer: 1, shape: s });
+        app.duplicate_page();
+        let d = &app.engine.doc;
+        assert_eq!(d.pages.len(), 2);
+        assert_eq!(d.pages[1].layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer 1", "Notes"]);
+        assert_eq!(d.pages[1].layers[1].shapes.len(), 1);
+        assert_ne!(d.pages[1].layers[1].shapes[0].id, d.pages[0].layers[1].shapes[0].id);
+        assert_eq!(app.page, 1);
+    }
+
+    #[test]
+    fn bitmap_export_area() {
+        let mut app = App::default();
+        let mut s = Shape::new(Geometry::Rect { w: 72.0, h: 72.0, radius: 0.0 }, Affine::translate((72.0, 72.0)));
+        s.fill = Fill::Solid(Color::BLACK);
+        s.stroke = None;
+        let id = app.apply(Command::AddShape { page: 0, layer: 0, shape: s })[0];
+        app.sel = vec![id];
+        let (b, area) = app.render_area(100.0, true, true).unwrap();
+        assert_eq!((b.w, b.h), (100, 100));
+        assert_eq!(area, Rect::new(72.0, 72.0, 144.0, 144.0));
+        let (page, _) = app.render_area(72.0, false, false).unwrap();
+        assert_eq!((page.w, page.h), (596, 842), "A4 at 72 dpi");
+        assert_eq!(page.rgba[3], 255, "white background");
+        let _ = MM;
+    }
+}

@@ -1,0 +1,184 @@
+# Builds and tests Curvexa on Windows, macOS and Linux, and on a version tag (v0.1.0)
+# publishes the installers as a GitHub release, under fixed names the website links to.
+# Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    # Website and documentation changes need no new builds.
+    paths-ignore: ["website/**", "vercel.json", "**.md", "packaging/store/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RUST_MIN_STACK: "67108864"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64 }
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: macos-15-intel, name: macos-x64 }
+          - { os: ubuntu-22.04, name: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Linux libraries (windowing, GTK file dialogs, fonts for the tests)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 libfuse2 fonts-dejavu-core
+
+      - name: Test
+        run: cargo test --release --workspace
+
+      - name: cargo-packager
+        run: cargo install cargo-packager --locked
+
+      - name: Installers
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            Windows) cargo packager --release --formats nsis ;;
+            # GitHub's Mac machines sometimes cannot eject the new disk image ("Resource busy"): retry once.
+            macOS)   cargo packager --release --formats app,dmg || { sleep 20; cargo packager --release --formats app,dmg; } ;;
+            Linux)   cargo packager --release --formats deb,appimage ;;
+          esac
+
+      - name: MSIX (Microsoft Store upload)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/msix/build-msix.ps1 -NoBuild
+
+      # Fixed names, so https://github.com/<owner>/<repo>/releases/latest/download/<name> always works.
+      - name: Name the downloads
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd target/packages
+          case "${{ matrix.name }}" in
+            windows-x64) cp *-setup.exe ../../dist/Curvexa-Windows-x64-setup.exe
+                         cp ../msix/*.msix ../../dist/Curvexa-Windows-x64-store.msix ;;
+            macos-arm64) cp *.dmg ../../dist/Curvexa-macOS-AppleSilicon.dmg ;;
+            macos-x64)   cp *.dmg ../../dist/Curvexa-macOS-Intel.dmg ;;
+            linux-x64)   cp *.AppImage ../../dist/Curvexa-Linux-x86_64.AppImage
+                         cp *.deb ../../dist/Curvexa-Linux-amd64.deb ;;
+          esac
+          ls -la ../../dist
+
+      # Launch checks: each installer is installed (or opened) the way a user would, the
+      # app opens a demo drawing and saves a screenshot of its window (CURVEXA_SHOT), and
+      # the job fails if no screenshot appears. The screenshots are kept as an artifact.
+      - name: Launch check (Linux AppImage and .deb)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+          mkdir -p shots
+          # Without the system's libxkbcommon-x11, so the AppImage must start on its bundled copy.
+          sudo dpkg -r --force-depends libxkbcommon-x11-0
+          chmod +x dist/Curvexa-Linux-x86_64.AppImage
+          CURVEXA_SHOT=$PWD/shots/linux-appimage.png CURVEXA_SHOT_SIZE=1366x768 timeout 180 \
+            xvfb-run -a -s "-screen 0 1920x1080x24" dist/Curvexa-Linux-x86_64.AppImage --appimage-extract-and-run "$PWD/packaging/store/demo/poster.cvx"
+          # The .deb must pull the library back in through its dependencies.
+          sudo apt-get install -y ./dist/Curvexa-Linux-amd64.deb
+          CURVEXA_SHOT=$PWD/shots/linux-deb.png CURVEXA_SHOT_SIZE=1366x768 timeout 180 \
+            xvfb-run -a -s "-screen 0 1920x1080x24" curvexa "$PWD/packaging/store/demo/package.cvx"
+          sudo apt-get remove -y curvexa
+          test -s shots/linux-appimage.png && test -s shots/linux-deb.png
+
+      - name: Launch check (macOS .dmg)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p shots
+          hdiutil attach -nobrowse -mountpoint /tmp/curvexa-dmg dist/*.dmg
+          ls /tmp/curvexa-dmg
+          cp -R /tmp/curvexa-dmg/*.app /tmp/
+          hdiutil detach /tmp/curvexa-dmg
+          app=$(ls -d /tmp/*.app | head -1)
+          bin=$(find "$app/Contents/MacOS" -type f -perm -u+x | head -1)
+          echo "running $bin"
+          CURVEXA_SHOT=$PWD/shots/${{ matrix.name }}.png CURVEXA_SHOT_SIZE=1366x768 "$bin" "$PWD/packaging/store/demo/poster.cvx" &
+          pid=$!
+          for i in $(seq 1 90); do [ -s shots/${{ matrix.name }}.png ] && break; sleep 2; done
+          kill $pid 2>/dev/null || true
+          test -s shots/${{ matrix.name }}.png
+
+      - name: Launch check (Windows installer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          # Silent install, as a user would get it (per user, in %LOCALAPPDATA%\Curvexa).
+          Start-Process dist\Curvexa-Windows-x64-setup.exe -ArgumentList "/S" -Wait
+          $entry = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object DisplayName -eq "Curvexa"
+          if (-not $entry) { throw "the installer registered no uninstaller" }
+          $dir = $entry.InstallLocation.Trim('"')
+          Get-ChildItem $dir
+          $exe = Join-Path $dir "curvexa.exe"
+          if (-not (Test-Path $exe)) { throw "the installer did not put curvexa.exe in $dir" }
+          # It links .cvx files to Curvexa, and leaves CorelDRAW's .cdr alone.
+          if ((Get-ItemProperty "HKCU:\Software\Classes\.cvx")."(default)" -ne "Curvexa.Drawing") { throw ".cvx is not linked to Curvexa" }
+          if ((Get-ItemProperty "HKCU:\Software\Classes\.cdr" -ErrorAction SilentlyContinue)."(default)" -eq "Curvexa.Drawing") { throw "the installer took over .cdr" }
+          # The runner has no graphics driver, only Windows' OpenGL 1.1; Mesa's software OpenGL
+          # stands in for one, as a user's graphics driver would.
+          Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z" -OutFile mesa.7z
+          7z e mesa.7z "x64\*.dll" "-o$dir" -y | Out-Null
+          Get-ChildItem $dir -Filter *.dll | ForEach-Object { $_.Name }
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $env:CURVEXA_SHOT = "$PWD\shots\windows.png"
+          $env:CURVEXA_SHOT_SIZE = "1366x768"
+          $p = Start-Process $exe -ArgumentList "`"$PWD\packaging\store\demo\poster.cvx`"" -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "Curvexa did not finish its screenshot" }
+          "exit code: $($p.ExitCode)"; Get-Content err.txt, out.txt -ErrorAction SilentlyContinue
+          if (-not (Test-Path shots\windows.png)) { throw "no screenshot: Curvexa did not start" }
+          # The uninstaller removes the app and its .cvx link again.
+          Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 5
+          if (Test-Path $exe) { throw "the uninstaller left curvexa.exe" }
+          if (Test-Path "HKCU:\Software\Classes\Curvexa.Drawing") { throw "the uninstaller left the .cvx link" }
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: screenshots-${{ matrix.name }}
+          path: shots/*
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: curvexa-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          pattern: curvexa-*
+          merge-multiple: true
+      # A draft: nothing is public until it is checked and published by hand.
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          draft: true
+          generate_release_notes: true
