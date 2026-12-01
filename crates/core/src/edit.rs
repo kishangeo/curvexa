@@ -202,9 +202,11 @@ pub fn erase(s: &Shape, area: &BezPath) -> Option<Shape> {
     if !path.bounding_box().overlaps(area.bounding_box()) {
         return None;
     }
+    // Even-odd holes untangled first, so the non-zero cut keeps them as holes.
+    let path = outline::closed_only(&crate::shaping::untangled(s));
     let cut = boolean(&path, area, crate::BoolOp::Difference).ok()?;
     let mut out = s.clone();
-    (out.geometry, out.transform) = (Geometry::Path(cut), Affine::IDENTITY);
+    (out.geometry, out.transform, out.even_odd) = (Geometry::Path(cut), Affine::IDENTITY, false);
     Some(out)
 }
 
@@ -269,6 +271,22 @@ pub struct Query {
     pub outline: Option<Color>,
     /// Text containing this (case-insensitive).
     pub text: Option<String>,
+}
+
+/// The distinct colours used anywhere in objects `ids` (fills, outlines, fountain stops,
+/// group contents) that print the same as `like`: what Replace Colour maps.
+pub fn close_colours(doc: &Document, ids: &[ShapeId], like: Color) -> Vec<Color> {
+    let seen = std::cell::RefCell::new(Vec::<Color>::new());
+    for s in ids.iter().filter_map(|&id| doc.find(id)) {
+        crate::map_shape_colors(s, |c| {
+            let mut v = seen.borrow_mut();
+            if same_color(c, like) && !v.contains(&c) {
+                v.push(c);
+            }
+            None
+        });
+    }
+    seen.into_inner()
 }
 
 /// Two colours print the same (to within half a percent per ink).
@@ -361,6 +379,7 @@ pub fn preset_matches(i: usize, s: &Shape) -> bool {
     let fill_colours: Vec<Color> = match &s.fill {
         Fill::Solid(c) => vec![*c],
         Fill::Fountain(f) => f.stops.iter().map(|st| st.color).collect(),
+        Fill::Linear { start, end, .. } => vec![*start, *end],
         _ => vec![],
     };
     let line = s.stroke.as_ref();
@@ -372,7 +391,7 @@ pub fn preset_matches(i: usize, s: &Shape) -> bool {
         4 => fill_colours.iter().any(is_rgb) || line.is_some_and(|l| is_rgb(&l.color)),
         5 => line.is_some_and(|l| l.width > 0.0 && l.width < 0.25),
         6 => matches!(s.geometry, Geometry::Image { .. }),
-        7 => s.opacity < 1.0 || s.fade.is_some(),
+        7 => s.opacity < 1.0 || s.fade.is_some() || s.mask.is_some(),
         _ => false,
     }
 }
@@ -567,10 +586,12 @@ pub fn update_fields(doc: &mut Document) {
         }
     }
     doc.page_fields = fields;
-    let alive: std::collections::HashSet<ShapeId> = doc.shapes().map(|s| s.id).collect();
-    for st in &mut doc.styles {
-        st.members.retain(|id| alive.contains(id));
+    // Members may sit inside groups or on master layers (styles are applied there too).
+    let mut styles = std::mem::take(&mut doc.styles);
+    for st in &mut styles {
+        st.members.retain(|id| doc.find_deep(*id).is_some());
     }
+    doc.styles = styles;
     // Object data of objects anywhere (inside groups too) stays; that of deleted ones goes.
     if !doc.object_data.is_empty() {
         let in_master = |id: ShapeId| doc.master.iter().flat_map(|l| &l.shapes).any(|s| s.id == id);
@@ -1411,5 +1432,26 @@ mod erase_open_tests {
         assert!((segs[0].as_line().unwrap().p1.x - 40.0).abs() < 1e-3);
         assert!((segs[1].as_line().unwrap().p0.x - 60.0).abs() < 1e-3);
         assert!(erase_open(&p, &kurbo::Rect::new(0.0, 50.0, 10.0, 60.0).to_path(0.1)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod even_odd_tests {
+    use super::*;
+    use kurbo::Shape as _;
+
+    #[test]
+    fn erasing_an_even_odd_ring_keeps_its_hole() {
+        // Two squares wound the same way: a ring under even-odd, a solid square under non-zero.
+        let mut p = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1);
+        kurbo::Rect::new(30.0, 30.0, 70.0, 70.0).to_path(0.1).iter().for_each(|e| p.push(e));
+        let mut s = Shape::new(Geometry::Path(p), Affine::IDENTITY);
+        (s.fill, s.even_odd) = (crate::Fill::Solid(crate::Color::BLACK), true);
+        // Erase a strip off the right edge, nowhere near the hole.
+        let strip = kurbo::Rect::new(90.0, -10.0, 110.0, 110.0).to_path(0.1);
+        let out = erase(&s, &strip).unwrap();
+        assert!(!out.even_odd);
+        assert!(!out.hit(kurbo::Point::new(50.0, 50.0), 0.1), "the hole stays empty");
+        assert!(out.hit(kurbo::Point::new(10.0, 50.0), 0.1));
     }
 }

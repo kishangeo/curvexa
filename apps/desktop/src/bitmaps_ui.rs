@@ -60,6 +60,8 @@ pub struct BitmapDialogs {
     kernel: Option<([f64; 25], f64, f64)>,
     /// Straighten: angle, crop, and the preview made for them.
     straighten: Option<(f64, bool, Option<((f64, bool), egui::TextureHandle)>)>,
+    /// The bitmap (first selected) and document revision the previews were made from.
+    source: Option<(Option<curvexa_core::ShapeId>, u64)>,
 }
 
 /// Screen RGB bytes of a colour.
@@ -430,11 +432,38 @@ impl App {
     }
 
     pub fn bitmap_dialogs_ui(&mut self, ctx: &egui::Context) {
+        // Another bitmap selected, or the drawing changed (Apply, Undo): every preview is
+        // made again from the bitmap as it is now.
+        let source = (self.selected_images().first().map(|s| s.id), self.engine.rev());
+        if self.bitmap_dialogs.source != Some(source) {
+            self.bitmap_dialogs.source = Some(source);
+            self.clear_bitmap_previews();
+        }
         self.trace_ui(ctx);
         self.adjust_ui(ctx);
         self.gallery_ui(ctx);
         self.tone_ui(ctx);
         self.lab_ui(ctx);
+    }
+
+    /// Drops every bitmap dialog's cached preview (they are made again on the next frame).
+    fn clear_bitmap_previews(&mut self) {
+        let d = &mut self.bitmap_dialogs;
+        if let Some(a) = &mut d.adjust {
+            (a.before, a.shown) = (None, None);
+        }
+        if let Some(g) = &mut d.gallery {
+            (g.before, g.shown) = (None, None);
+        }
+        if let Some((_, shown)) = &mut d.lab {
+            *shown = None;
+        }
+        if let Some((_, _, shown)) = &mut d.straighten {
+            *shown = None;
+        }
+        if let Some((_, _, tex)) = &mut d.mesh {
+            *tex = None;
+        }
     }
 
     fn gallery_ui(&mut self, ctx: &egui::Context) {

@@ -306,6 +306,11 @@ impl App {
                 return;
             }
         }
+        // The Shape Builder's highlight goes when the pointer leaves the canvas (for menus and
+        // dockers), unless a drag is under way.
+        if self.tool == Tool::ShapeBuilder && !resp.hovered() && !matches!(self.drag, Drag::Freehand(_)) {
+            self.shaping.builder_hint.1.clear();
+        }
         if let Some(p) = self.cursor {
             self.handle_tool(ui, &resp, rect, p);
             // Object hints: the data of the object under a resting pointer.
@@ -708,8 +713,8 @@ impl App {
             return;
         }
         if let Drag::Stop { id, index } = self.drag {
-            if let (Some(t), Some(Fill::Fountain(f))) = (self.vector_t(id, p), self.engine.base().find(id).map(|s| &s.fill)) {
-                let mut f = f.clone();
+            if let (Some(t), Some(f)) = (self.vector_t(id, p), self.engine.base().find(id).and_then(|s| s.fill.as_fountain())) {
+                let mut f = Box::new(f.into_owned());
                 // Between its neighbours, so the stops stay in order.
                 let lo = f.stops[index - 1].pos + 1e-3;
                 let hi = f.stops[index + 1].pos - 1e-3;
@@ -1167,11 +1172,11 @@ impl App {
     }
 
     /// The selected object's fountain fill and its arrow (start, end), with the Interactive Fill tool.
-    fn fill_vector(&self) -> Option<(ShapeId, &curvexa_core::fountain::Fountain, Point, Point)> {
+    fn fill_vector(&self) -> Option<(ShapeId, std::borrow::Cow<'_, curvexa_core::fountain::Fountain>, Point, Point)> {
         let ([id], Tool::InteractiveFill) = (self.sel.as_slice(), self.tool) else { return None };
         let shape = self.engine.doc.find(*id)?;
-        let Fill::Fountain(f) = &shape.fill else { return None };
-        let (a, z) = fill_ends(f, shape.bbox());
+        let f = shape.fill.as_fountain()?;
+        let (a, z) = fill_ends(&f, shape.bbox());
         Some((*id, f, a, z))
     }
 
@@ -1205,7 +1210,7 @@ impl App {
     /// Palette click with a stop picked on the Interactive Fill arrow: that stop takes `col`.
     pub fn color_fill_stop(&mut self, col: Color) -> bool {
         let (Some(i), Some((id, f, _, _))) = (self.picked_stop(), self.fill_vector()) else { return false };
-        let mut f = f.clone();
+        let mut f = f.into_owned();
         f.stops[i].color = col;
         self.apply(Command::SetFill { id, fill: Fill::Fountain(Box::new(f)) });
         true
@@ -1214,23 +1219,26 @@ impl App {
     /// Where `p` falls along object `id`'s fill arrow (0 start, 1 end).
     fn vector_t(&self, id: ShapeId, p: Point) -> Option<f64> {
         let shape = self.engine.base().find(id)?;
-        let Fill::Fountain(f) = &shape.fill else { return None };
-        let (a, z) = fill_ends(f, shape.bbox());
+        let f = shape.fill.as_fountain()?;
+        let (a, z) = fill_ends(&f, shape.bbox());
         let d = z - a;
-        Some(from_line(f, (p - a).dot(d) / d.hypot2().max(1e-12)))
+        Some(from_line(&f, (p - a).dot(d) / d.hypot2().max(1e-12)))
     }
 
     /// The middle colour stop under `p` (the end stops are the arrow's ends).
     fn stop_at(&self, p: Point, tol: f64) -> Option<(ShapeId, usize)> {
         let (id, f, a, z) = self.fill_vector()?;
         let r = tol.max(5.0 / self.zoom);
-        (1..f.stops.len().saturating_sub(1)).find(|&i| (a + (z - a) * to_line(f, f.stops[i].pos) - p).hypot() <= r).map(|i| (id, i))
+        (1..f.stops.len().saturating_sub(1)).find(|&i| (a + (z - a) * to_line(&f, f.stops[i].pos) - p).hypot() <= r).map(|i| (id, i))
     }
 
-    /// Adds a stop on the arrow at `p` (`add`), or removes the middle stop there.
-    fn stop_edit(&self, p: Point, tol: f64, add: bool) -> Option<Command> {
+    /// Adds a stop on the arrow at `p` (`add`), or removes the middle stop there. The picked
+    /// stop follows: a new stop is picked; after a removal the pick keeps pointing at the
+    /// same colour (or is dropped if that was the one removed).
+    fn stop_edit(&mut self, p: Point, tol: f64, add: bool) -> Option<Command> {
         let (id, f, a, z) = self.fill_vector()?;
-        let mut f = f.clone();
+        let mut f = f.into_owned();
+        let picked = self.picked_stop();
         if add {
             let d = z - a;
             let along = ((p - a).dot(d) / d.hypot2().max(1e-12)).clamp(0.0, 1.0);
@@ -1240,9 +1248,15 @@ impl App {
             }
             let at = f.stops.iter().position(|s| s.pos > t).unwrap_or(f.stops.len());
             f.stops.insert(at, curvexa_core::fountain::Stop { pos: t, color: f.color(t) });
+            self.fill_stop = Some((id, at));
         } else {
             let (_, i) = self.stop_at(p, tol)?;
             f.stops.remove(i);
+            self.fill_stop = match picked {
+                Some(k) if k == i => None,
+                Some(k) if k > i => Some((id, k - 1)),
+                other => other.map(|k| (id, k)),
+            };
         }
         Some(Command::SetFill { id, fill: Fill::Fountain(Box::new(f)) })
     }
@@ -1254,7 +1268,10 @@ impl App {
         let shape = self.engine.doc.find(*id)?;
         let ((a, z), radial) = match (self.tool, &shape.fill, &shape.fade) {
             (Tool::Transparency, _, Some(f)) => (fade_ends(f, shape.bbox()), f.radial),
-            (Tool::InteractiveFill, Fill::Fountain(f), _) => (fill_ends(f, shape.bbox()), f.kind != curvexa_core::fountain::Kind::Linear),
+            (Tool::InteractiveFill, fill, _) if fill.as_fountain().is_some() => {
+                let f = fill.as_fountain().unwrap();
+                (fill_ends(&f, shape.bbox()), f.kind != curvexa_core::fountain::Kind::Linear)
+            }
             _ => return None,
         };
         let r = tol.max(5.0 / self.zoom);
@@ -1285,9 +1302,9 @@ impl App {
                 (fade.angle, fade.radial) = (angle, fade.radial || ctrl);
                 Some(Command::SetFade { id, fade: Some(fade) })
             }
-            Tool::InteractiveFill if matches!(shape.fill, Fill::Fountain(_)) => {
-                let Fill::Fountain(f) = &shape.fill else { unreachable!() };
-                let mut f = f.clone();
+            // An existing fountain (or Linear) fill keeps its colours; only the direction changes.
+            Tool::InteractiveFill if shape.fill.as_fountain().is_some() => {
+                let mut f = Box::new(shape.fill.as_fountain().unwrap().into_owned());
                 f.angle = angle;
                 if ctrl {
                     f.kind = curvexa_core::fountain::Kind::Radial;
@@ -1371,10 +1388,11 @@ impl App {
                 images.push(id);
                 continue;
             }
-            match curvexa_core::shaping::crop(&s.to_path(), r) {
+            // Even-odd holes untangled first, so cropping keeps them as holes.
+            match curvexa_core::shaping::crop(&curvexa_core::shaping::untangled(s), r) {
                 Some(path) => {
                     let mut new = s.clone();
-                    (new.geometry, new.transform) = (Geometry::Path(path), Affine::IDENTITY);
+                    (new.geometry, new.transform, new.even_odd) = (Geometry::Path(path), Affine::IDENTITY, false);
                     cmds.push(Command::DeleteShape { id });
                     if let Some((page, layer)) = self.locate(id) {
                         cmds.push(Command::AddShape { page, layer, shape: new });
@@ -1408,7 +1426,7 @@ impl App {
             if matches!(s.geometry, Geometry::Image { .. } | Geometry::Group(_) | Geometry::Clip { .. }) {
                 continue;
             }
-            let path = s.to_path();
+            let path = curvexa_core::shaping::untangled(s);
             // Open curves are split where the line crosses them; closed shapes are cut in two.
             let open = !path.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath));
             let halves: Vec<BezPath> = if open {
@@ -1422,7 +1440,7 @@ impl App {
             cmds.push(Command::DeleteShape { id });
             for half in halves {
                 let mut piece = s.clone();
-                (piece.geometry, piece.transform) = (Geometry::Path(half), Affine::IDENTITY);
+                (piece.geometry, piece.transform, piece.even_odd) = (Geometry::Path(half), Affine::IDENTITY, false);
                 cmds.push(Command::AddShape { page, layer, shape: piece });
             }
             cut += 1;
@@ -1581,9 +1599,10 @@ impl App {
             if let Some(shape) = self.engine.doc.find(*id) {
                 let ends = match (&shape.fill, &shape.fade) {
                     (_, Some(f)) if self.tool == Tool::Transparency => Some((fade_ends(f, shape.bbox()), Color32::WHITE, Color32::BLACK)),
-                    (Fill::Fountain(f), _) if self.tool == Tool::InteractiveFill => {
+                    (fill, _) if self.tool == Tool::InteractiveFill && fill.as_fountain().is_some() => {
+                        let f = fill.as_fountain().unwrap();
                         let c = |i: usize| f.stops.get(i).map_or(Color32::GRAY, |s| crate::color32(s.color));
-                        Some((fill_ends(f, shape.bbox()), c(0), c(f.stops.len() - 1)))
+                        Some((fill_ends(&f, shape.bbox()), c(0), c(f.stops.len() - 1)))
                     }
                     _ => None,
                 };
@@ -1591,17 +1610,17 @@ impl App {
                     let (a, z) = (pos(view * a), pos(view * z));
                     let blue = Color32::from_rgb(0x3D, 0x7F, 0xE0);
                     painter.line_segment([a, z], EStroke::new(1.5, blue));
-                    if let (Tool::InteractiveFill, Fill::Fountain(f)) = (self.tool, &shape.fill) {
+                    if let (Tool::InteractiveFill, Some(f)) = (self.tool, shape.fill.as_fountain()) {
                         for st in &f.stops[1..f.stops.len().saturating_sub(1)] {
-                            let q = a + (z - a) * to_line(f, st.pos) as f32;
+                            let q = a + (z - a) * to_line(&f, st.pos) as f32;
                             let r = ERect::from_center_size(q, egui::vec2(7.0, 7.0));
                             painter.rect_filled(r, 1.0, crate::color32(st.color));
                             painter.rect_stroke(r, 1.0, EStroke::new(1.0, blue), egui::StrokeKind::Outside);
                         }
                     }
-                    if let (Tool::InteractiveFill, Fill::Fountain(f), Some(i)) = (self.tool, &shape.fill, self.picked_stop()) {
+                    if let (Tool::InteractiveFill, Some(f), Some(i)) = (self.tool, shape.fill.as_fountain(), self.picked_stop()) {
                         // The end stops are the end squares; the middle ones sit along the arrow.
-                        let q = if i == 0 { a } else if i + 1 == f.stops.len() { z } else { a + (z - a) * to_line(f, f.stops[i].pos) as f32 };
+                        let q = if i == 0 { a } else if i + 1 == f.stops.len() { z } else { a + (z - a) * to_line(&f, f.stops[i].pos) as f32 };
                         painter.circle_stroke(q, 8.0, EStroke::new(2.0, Color32::from_rgb(0xFF, 0xB0, 0x20)));
                     }
                     for (p, c) in [(a, c0), (z, c1)] {
@@ -2238,6 +2257,7 @@ mod tests {
         app.apply(cmd);
         let stops = |app: &App| match &app.engine.doc.find(a).unwrap().fill { Fill::Fountain(f) => f.stops.iter().map(|s| s.pos).collect::<Vec<_>>(), _ => vec![] };
         assert_eq!(stops(&app).len(), 3);
+        assert_eq!(app.picked_stop(), Some(1), "a new stop is picked");
         assert!((stops(&app)[1] - 0.5).abs() < 1e-9);
         drag(&mut app, Tool::InteractiveFill, (75.0, 75.0), (90.0, 75.0), false);
         assert!((stops(&app)[1] - 0.8).abs() < 1e-9, "{:?}", stops(&app));
@@ -2255,9 +2275,20 @@ mod tests {
         let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
         assert!(app.color_fill_stop(red));
         assert!(matches!(&app.engine.doc.find(a).unwrap().fill, Fill::Fountain(f) if f.stops[1].color == red));
+        app.fill_stop = Some((a, 2));
         let cmd = app.stop_edit(Point::new(90.0, 75.0), 1.0, false).unwrap();
         app.apply(cmd);
         assert_eq!(stops(&app).len(), 2);
+        assert_eq!(app.picked_stop(), Some(1), "the picked end stop keeps its colour after a removal");
+        // A Linear fill (as in older drawings) gets the arrow, and editing it keeps its colours.
+        let blue = Color::cmyk(1.0, 1.0, 0.0, 0.0);
+        app.apply(Command::SetFill { id: a, fill: Fill::Linear { start: blue, end: Color::BLACK, angle: 0.0 } });
+        assert!(app.fill_vector().is_some());
+        app.click(Point::new(50.0, 75.0), 1.0, false);
+        assert_eq!(app.picked_stop(), Some(0));
+        let cmd = app.stop_edit(Point::new(75.0, 75.0), 1.0, true).unwrap();
+        app.apply(cmd);
+        assert!(matches!(&app.engine.doc.find(a).unwrap().fill, Fill::Fountain(f) if f.stops.len() == 3 && f.stops[0].color == blue));
         // Dragging the fade's end square (right edge of the box, at x 100) turns it round the other end.
         app.sel = vec![a];
         drag(&mut app, Tool::Transparency, (100.0, 75.0), (50.0, 25.0), false);

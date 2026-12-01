@@ -546,7 +546,8 @@ impl App {
 
     /// Object hints: the text to show for the object under the pointer.
     pub fn hint_at(&self, p: kurbo::Point) -> Option<String> {
-        if !self.extras.hints {
+        // No object data, nothing to show: skip the hit test (it runs on every hover frame).
+        if !self.extras.hints || self.engine.doc.object_data.is_empty() {
             return None;
         }
         let id = self.engine.doc.pages[self.page].hit(p, 2.0 / self.zoom)?;

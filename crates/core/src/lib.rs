@@ -555,6 +555,14 @@ pub fn boolean(a: &BezPath, b: &BezPath, op: BoolOp) -> Result<BezPath, String> 
     Ok(res.contours().flat_map(|c| c.path.iter()).collect())
 }
 
+/// The area `p` fills under the even-odd rule, as a path filled by the non-zero rule
+/// (overlaps cancel into holes; every other operation here reads paths as non-zero).
+pub fn untangle_even_odd(p: &BezPath) -> Result<BezPath, String> {
+    let p = close_subpaths(p);
+    let res = linesweeper::binary_op(&p, &BezPath::new(), linesweeper::FillRule::EvenOdd, linesweeper::BinaryOp::Union).map_err(|e| e.to_string())?;
+    Ok(res.contours().flat_map(|c| c.path.iter()).collect())
+}
+
 /// A shape's cached local path, with the geometry it was built from. Copies carry it
 /// along; it never makes two shapes unequal.
 #[derive(Default)]
@@ -877,23 +885,60 @@ impl Shape {
             return false;
         }
         match &self.geometry {
-            Geometry::Group(_) | Geometry::Clip { .. } | Geometry::Blend { .. } | Geometry::Contour { .. } | Geometry::Envelope { .. } | Geometry::Distort { .. } | Geometry::Extrude { .. } | Geometry::Media { .. } | Geometry::Dimension(_) | Geometry::Connector(_) | Geometry::Symmetry { .. } | Geometry::Perspective { .. } | Geometry::Revolve(_) => return self.leaves().iter().any(|l| l.hit(pt, tol)),
+            Geometry::Group(_) | Geometry::Clip { .. } | Geometry::Blend { .. } | Geometry::Contour { .. } | Geometry::Envelope { .. } | Geometry::Distort { .. } | Geometry::Extrude { .. } | Geometry::Media { .. } | Geometry::Dimension(_) | Geometry::Connector(_) | Geometry::Symmetry { .. } | Geometry::Perspective { .. } | Geometry::Revolve(_) => {
+                // The box first (cached), so effects far from the pointer are not expanded.
+                let reach = tol + self.widest_half_stroke() + EFFECT_MARGIN;
+                if !self.bbox().inflate(reach, reach).contains(pt) {
+                    return false;
+                }
+                // A drop shadow's piece is the whole object again (with its shadow): hitting it
+                // would expand the object forever. The object is hit through its own pieces.
+                return self.leaves().iter().filter(|l| l.shadow.is_none()).any(|l| l.hit(pt, tol));
+            }
             // Easier to grab than the glyph outlines.
             Geometry::Text { .. } | Geometry::Image { .. } => return self.bbox().inflate(tol, tol).contains(pt),
             _ => {}
         }
-        let path = self.to_path();
-        if !path.bounding_box().inflate(tol, tol).contains(pt) {
+        // A thick outline reaches half its width beyond the path: widen first, then test the box.
+        let tol = tol.max(self.stroke.as_ref().map_or(0.0, |s| s.width / 2.0));
+        if !self.bbox().inflate(tol, tol).contains(pt) {
             return false;
         }
+        let path = self.to_path();
         let w = outline::closed_only(&path).winding(pt);
         if self.fill != Fill::None && (if self.even_odd { w % 2 != 0 } else { w != 0 }) {
             return true;
         }
-        let tol = tol.max(self.stroke.as_ref().map_or(0.0, |s| s.width / 2.0));
         path.segments().any(|seg| seg.nearest(pt, 0.01).distance_sq <= tol * tol)
     }
+
+    /// Half the widest outline in this object or anything inside a group or PowerClip.
+    fn widest_half_stroke(&self) -> f64 {
+        let own = self.stroke.as_ref().map_or(0.0, |s| s.width / 2.0);
+        let kids = match &self.geometry {
+            Geometry::Group(children) => children.iter().map(Shape::widest_half_stroke).fold(0.0, f64::max),
+            Geometry::Clip { frame, contents } => contents.iter().map(Shape::widest_half_stroke).fold(frame.widest_half_stroke(), f64::max),
+            _ => 0.0,
+        };
+        own.max(kids)
+    }
 }
+
+impl Fill {
+    /// The fill as a fountain fill, if it is one: a `Linear` fill is the two-stop linear
+    /// fountain it draws as (same gradient line), so the Interactive Fill tool can edit it.
+    pub fn as_fountain(&self) -> Option<std::borrow::Cow<'_, fountain::Fountain>> {
+        match self {
+            Fill::Fountain(f) => Some(std::borrow::Cow::Borrowed(f)),
+            Fill::Linear { start, end, angle } => Some(std::borrow::Cow::Owned(fountain::Fountain::two(fountain::Kind::Linear, *start, *end, *angle))),
+            _ => None,
+        }
+    }
+}
+
+/// How far past an effect's outline its pieces may still reach (arrow heads, extrusion
+/// edges, artistic media strokes), for the quick box test in [`Shape::hit`].
+const EFFECT_MARGIN: f64 = 24.0;
 
 /// Moves one point of a path. `which` is 2 for the element's end point (the
 /// node) or 0/1 for its control points. Dragging a node carries its adjacent
@@ -2483,6 +2528,25 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, UNDO_LIMIT);
+    }
+
+    #[test]
+    fn shadowed_groups_and_thick_outlines_hit() {
+        let sq = |x: f64| {
+            let mut s = Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radius: 0.0 }, Affine::translate((x, 0.0)));
+            s.fill = Fill::Solid(Color::BLACK);
+            s
+        };
+        // A group with a drop shadow: hit-testing used to recurse until the stack overflowed.
+        let mut g = Shape::new(Geometry::Group(vec![sq(0.0), sq(20.0)]), Affine::IDENTITY);
+        g.shadow = Some(Shadow { dx: 2.0, dy: 2.0, blur: 1.0, color: Color::BLACK, opacity: 0.5, blend: Blend::Multiply });
+        assert!(g.hit(Point::new(5.0, 5.0), 0.5));
+        assert!(!g.hit(Point::new(15.0, 5.0), 0.5));
+        assert!(!g.hit(Point::new(500.0, 500.0), 0.5));
+        // A 20-wide outline is grabbed 9 units outside the path.
+        let mut line = Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radius: 0.0 }, Affine::IDENTITY);
+        line.stroke = Some(Stroke::solid(Color::BLACK, 20.0));
+        assert!(line.hit(Point::new(-9.0, 5.0), 0.5));
     }
 
     #[test]

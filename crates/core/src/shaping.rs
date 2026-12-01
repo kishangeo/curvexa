@@ -13,11 +13,30 @@ fn region(s: &Shape) -> Option<BezPath> {
     }
     if s.even_odd {
         // Even-odd holes stay holes under non-zero rules once untangled.
-        let r = boolean(&p, &BezPath::new(), BoolOp::Xor).ok()?;
+        let r = crate::untangle_even_odd(&p).ok()?;
         return (!r.is_empty()).then_some(r);
     }
     let r = boolean(&p, &BezPath::new(), BoolOp::Union).ok()?;
     (!r.is_empty()).then_some(r)
+}
+
+/// The shape's outline in page space, ready for boolean cutting: an even-odd shape's closed
+/// part is untangled into the same area under non-zero filling (holes stay holes), and any
+/// open parts follow unchanged. Results cut from it are drawn with `even_odd = false`.
+pub fn untangled(s: &Shape) -> BezPath {
+    let full = s.to_path();
+    if !s.even_odd {
+        return full;
+    }
+    let closed = outline::closed_only(&full);
+    let Some(mut out) = (!closed.is_empty()).then(|| region(s)).flatten() else { return full };
+    // Open subpaths (lines) keep their place after the untangled area.
+    for sub in crate::edit::subpaths(&full) {
+        if !sub.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath)) {
+            sub.iter().for_each(|e| out.push(e));
+        }
+    }
+    out
 }
 
 /// The solid shadow `s` casts when swept `by` (CorelDRAW's Block Shadow): the

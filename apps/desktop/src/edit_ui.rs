@@ -524,6 +524,7 @@ impl App {
         };
         let mut cmds = vec![];
         let mut gone = vec![];
+        let changed: Vec<curvexa_core::ShapeId> = built.changed.iter().map(|c| c.0).collect();
         for (id, left) in built.changed {
             match left {
                 Some(path) => {
@@ -541,7 +542,12 @@ impl App {
         if let Some(path) = built.merged {
             // The topmost object under the first point of the drag that is over one (a drag
             // may start on empty canvas), so the new object keeps a real fill and outline.
-            let top = track.iter().find_map(|&p| shapes.iter().rev().find(|s| kurbo::Shape::contains(&s.to_path(), p)));
+            // If a fast drag skipped over every object between its points, the topmost object
+            // the merge took area from gives the style instead.
+            let top = track
+                .iter()
+                .find_map(|&p| shapes.iter().rev().find(|s| kurbo::Shape::contains(&s.to_path(), p)))
+                .or_else(|| shapes.iter().rev().find(|s| changed.contains(&s.id)));
             let mut s = curvexa_core::Shape::new(Geometry::Path(path), kurbo::Affine::IDENTITY);
             if let Some(t) = top {
                 (s.fill, s.stroke) = (t.fill.clone(), t.stroke.clone());
@@ -754,7 +760,10 @@ impl App {
             let ids = edit::find(&self.engine.doc, scope, &q);
             f.found = ids.len();
             if let Some(from) = f.fill {
-                self.apply(Command::MapColors { ids, table: vec![(from, f.with_colour)] });
+                // Find matches colours to within half a percent; replacing matches exactly. So the
+                // table maps each actual colour of the matched objects that is close to `from`.
+                let table = edit::close_colours(&self.engine.doc, &ids, from).into_iter().map(|c| (c, f.with_colour)).collect();
+                self.apply(Command::MapColors { ids, table });
                 f.fill = Some(f.with_colour);
             }
         }
