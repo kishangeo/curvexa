@@ -109,7 +109,21 @@ fn areas_along(paths: &[(BezPath, kurbo::Rect)], points: &[Point]) -> Vec<(BezPa
 /// The Shape Builder's areas under the drag so far (`track`), or under the pointer when
 /// hovering (a one-point track), for highlighting before anything changes.
 pub fn builder_areas(shapes: &[Shape], track: &[Point]) -> Vec<BezPath> {
-    let paths: Vec<(BezPath, kurbo::Rect)> = shapes.iter().filter_map(region).map(|r| { let b = r.bounding_box(); (r, b) }).collect();
+    // Cheap boxes first: nothing to find where no object's box holds a point (hovering
+    // over empty canvas), and only objects whose boxes reach the ones hit can bound an area.
+    let boxes: Vec<kurbo::Rect> = shapes.iter().map(Shape::bbox).collect();
+    let hit: Vec<kurbo::Rect> = boxes.iter().copied().filter(|b| track.iter().any(|p| b.contains(*p))).collect();
+    let Some(reach) = hit.into_iter().reduce(|a, b| a.union(b)) else { return vec![] };
+    let paths: Vec<(BezPath, kurbo::Rect)> = shapes
+        .iter()
+        .zip(&boxes)
+        .filter(|(_, b)| b.overlaps(reach))
+        .filter_map(|(s, _)| region(s))
+        .map(|r| {
+            let b = r.bounding_box();
+            (r, b)
+        })
+        .collect();
     areas_along(&paths, track).into_iter().map(|a| a.0).collect()
 }
 

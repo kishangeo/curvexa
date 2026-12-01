@@ -825,11 +825,12 @@ impl Shape {
 
     /// Geometry whose path is quicker to build than to look up.
     fn cheap(g: &Geometry) -> bool {
-        matches!(g, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_))
+        matches!(g, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_) | Geometry::Image { .. })
     }
 
     /// The cached local path and its bounding box, rebuilt when the geometry has changed.
-    // Limitation: the check compares the whole geometry (deep for big groups); a revision number
+    // Limitation: the check compares the whole geometry (deep for big groups, and bitmap bytes
+    // inside them, compared with memcmp); a revision number
     // on Shape would make it O(1) if group-heavy pages show it.
     fn cached(&self) -> (std::sync::Arc<BezPath>, Rect) {
         let mut cache = self.path_cache.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -849,6 +850,7 @@ impl Shape {
         match &self.geometry {
             Geometry::Rect { w, h, .. } => Rect::new(0.0, 0.0, *w, *h).abs(),
             Geometry::Ellipse { rx, ry } => Rect::new(-rx.abs(), -ry.abs(), rx.abs(), ry.abs()),
+            Geometry::Image { w, h, .. } => Rect::new(0.0, 0.0, *w, *h).abs(),
             Geometry::Path(p) => p.bounding_box(),
             g if Self::cheap(g) => g.to_local_path().bounding_box(),
             _ => self.cached().1,

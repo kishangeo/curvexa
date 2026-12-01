@@ -474,12 +474,14 @@ impl App {
         }
     }
 
-    /// The objects the Shape Builder works on: the selection, or the active layer. Groups and
-    /// PowerClips are left alone: replacing one with a single curve would lose its other
-    /// pieces and their colours (ungroup first to build with them).
+    /// The objects the Shape Builder works on: the plain shapes and curves of the selection,
+    /// or of the active layer. Groups, PowerClips, bitmaps, text and effects are left alone
+    /// (convert them to curves, or ungroup, to build with them).
     fn builder_shapes(&self) -> Vec<curvexa_core::Shape> {
         let doc = &self.engine.doc;
-        let usable = |s: &curvexa_core::Shape| !s.locked && !s.hidden && !matches!(s.geometry, Geometry::Group(_) | Geometry::Clip { .. });
+        // Plain shapes and curves only (as the Eraser): bitmaps, text, dimensions and live
+        // effects would be flattened into a curve and lose what they are.
+        let usable = |s: &curvexa_core::Shape| !s.locked && !s.hidden && matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_));
         if self.sel.is_empty() {
             doc.pages[self.page].layers[self.layer].shapes.iter().filter(|s| usable(s)).cloned().collect()
         } else {
@@ -492,9 +494,10 @@ impl App {
     /// new area (or the drawing changed), as finding one takes boolean operations.
     pub fn builder_hover(&mut self, p: Point, dragging: bool) {
         use kurbo::Shape as _;
-        let rev = self.engine.rev();
-        if self.shaping.builder_hint.0 != rev {
-            self.shaping.builder_hint = (rev, vec![]);
+        // Found again when the drawing, page, layer or selection changes.
+        let key = (self.engine.rev(), self.page, self.layer, self.sel.clone());
+        if self.shaping.builder_hint.0 != key {
+            self.shaping.builder_hint = (key, vec![]);
         }
         if self.shaping.builder_hint.1.iter().any(|a| a.bounding_box().contains(p) && a.contains(p)) {
             return;
@@ -536,7 +539,9 @@ impl App {
             }
         }
         if let Some(path) = built.merged {
-            let top = track.first().and_then(|&p| shapes.iter().rev().find(|s| kurbo::Shape::contains(&s.to_path(), p)));
+            // The topmost object under the first point of the drag that is over one (a drag
+            // may start on empty canvas), so the new object keeps a real fill and outline.
+            let top = track.iter().find_map(|&p| shapes.iter().rev().find(|s| kurbo::Shape::contains(&s.to_path(), p)));
             let mut s = curvexa_core::Shape::new(Geometry::Path(path), kurbo::Affine::IDENTITY);
             if let Some(t) = top {
                 (s.fill, s.stroke) = (t.fill.clone(), t.stroke.clone());
@@ -1197,6 +1202,17 @@ mod tests {
         assert!(app.engine.doc.find(a).is_none());
         assert!(!app.sel.contains(&a));
         assert!(!app.engine.doc.find(b).unwrap().even_odd);
+        // Bitmaps and text on the layer are left alone when nothing is selected.
+        let img = app.apply(Command::AddShape { page: 0, layer: 0, shape: curvexa_core::Shape::new(Geometry::Image { w: 20.0, h: 20.0, png: std::sync::Arc::from(curvexa_trace::Bitmap { w: 2, h: 2, rgba: vec![255; 16] }.png()) }, kurbo::Affine::translate((200.0, 0.0))) })[0];
+        let over = sq(&mut app, 210.0);
+        app.sel.clear();
+        app.shaping.builder_erase = false;
+        app.build_shapes(&[Point::new(215.0, 10.0)]);
+        assert!(matches!(app.engine.doc.find(img).unwrap().geometry, Geometry::Image { .. }), "the bitmap stays a bitmap");
+        let _ = over;
+        // Hovering over empty canvas finds nothing.
+        app.builder_hover(Point::new(500.0, 500.0), false);
+        assert!(app.shaping.builder_hint.1.is_empty());
         // A group is left alone.
         let c = sq(&mut app, 100.0);
         let d = sq(&mut app, 110.0);

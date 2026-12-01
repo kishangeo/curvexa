@@ -10,13 +10,16 @@ use curvexa_core::{Color, Command, Fill, Geometry, Shape, ShapeId};
 use eframe::egui::{self, DragValue};
 use kurbo::{Affine, Point, Vec2};
 
+/// What the Shape Builder's highlight was found for: document revision, page, layer, selection.
+pub type BuilderKey = (u64, usize, usize, Vec<curvexa_core::ShapeId>);
+
 pub struct ShapingState {
     /// Shape Builder: erase the areas dragged across (also while Alt is held at the drag's start).
     pub builder_erase: bool,
     pub builder_alt: bool,
     /// The areas highlighted under the pointer or the drag so far, and the document revision
     /// they were found in.
-    pub builder_hint: (u64, Vec<kurbo::BezPath>),
+    pub builder_hint: (BuilderKey, Vec<kurbo::BezPath>),
     pub brush: Brush,
     pub brush_mm: f64,
     pub strength: f64,
@@ -45,7 +48,7 @@ impl Default for ShapingState {
         ShapingState {
             builder_erase: false,
             builder_alt: false,
-            builder_hint: (0, vec![]),
+            builder_hint: Default::default(),
             brush: Brush::Smear,
             brush_mm: 8.0,
             strength: 0.6,

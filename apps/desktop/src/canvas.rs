@@ -392,12 +392,17 @@ impl App {
             return;
         }
         if self.tool == Tool::ShapeBuilder {
-            if resp.drag_started() {
+            // Only the left button builds (the middle button pans).
+            let building = resp.dragged_by(PointerButton::Primary);
+            if resp.drag_started_by(PointerButton::Primary) {
                 self.shaping.builder_alt = ui.input(|i| i.modifiers.alt);
                 self.shaping.builder_hint.1.clear();
+                // From where the drag began, not where it passed the drag threshold.
+                let start = self.to_page(rect, origin);
+                self.builder_hover(start, true);
             }
-            if resp.hovered() || resp.dragged() {
-                self.builder_hover(p, resp.dragged());
+            if building || (resp.hovered() && !resp.dragged()) {
+                self.builder_hover(p, building);
             }
         }
         if self.tool == Tool::InteractiveFill && (resp.double_clicked() || resp.secondary_clicked()) {
@@ -1176,9 +1181,17 @@ impl App {
             self.fill_stop = Some(s);
             return true;
         }
-        let (Some((id, anchor)), Some((_, f, a, _))) = (self.grab_vector(p, tol), self.fill_vector()) else { return false };
-        // The end not held still is the one picked.
-        let index = if (anchor - a).hypot() < 1e-9 { f.stops.len() - 1 } else { 0 };
+        // The end squares, tested directly: a radial fill's centre square picks its first stop
+        // although it cannot be dragged.
+        let Some((id, f, a, z)) = self.fill_vector() else { return false };
+        let r = tol.max(5.0 / self.zoom);
+        let index = if (p - z).hypot() <= r {
+            f.stops.len() - 1
+        } else if (p - a).hypot() <= r {
+            0
+        } else {
+            return false;
+        };
         self.fill_stop = Some((id, index));
         true
     }
@@ -1587,7 +1600,8 @@ impl App {
                         }
                     }
                     if let (Tool::InteractiveFill, Fill::Fountain(f), Some(i)) = (self.tool, &shape.fill, self.picked_stop()) {
-                        let q = a + (z - a) * to_line(f, f.stops[i].pos) as f32;
+                        // The end stops are the end squares; the middle ones sit along the arrow.
+                        let q = if i == 0 { a } else if i + 1 == f.stops.len() { z } else { a + (z - a) * to_line(f, f.stops[i].pos) as f32 };
                         painter.circle_stroke(q, 8.0, EStroke::new(2.0, Color32::from_rgb(0xFF, 0xB0, 0x20)));
                     }
                     for (p, c) in [(a, c0), (z, c1)] {
@@ -1599,7 +1613,9 @@ impl App {
             }
         }
         if self.tool == Tool::ShapeBuilder {
-            let erase = self.shaping.builder_erase || (self.shaping.builder_alt && matches!(self.drag, Drag::Freehand(_)));
+            // Red to erase: the Erase mode, Alt held at the start of a drag, or Alt held now (hover).
+            let alt = if matches!(self.drag, Drag::Freehand(_)) { self.shaping.builder_alt } else { ui.input(|i| i.modifiers.alt) };
+            let erase = self.shaping.builder_erase || alt;
             let c = if erase { Color32::from_rgb(230, 70, 70) } else { Color32::from_rgb(0x3D, 0x7F, 0xE0) };
             for a in &self.shaping.builder_hint.1 {
                 let on = view * a.clone();
@@ -2226,6 +2242,11 @@ mod tests {
         drag(&mut app, Tool::InteractiveFill, (75.0, 75.0), (90.0, 75.0), false);
         assert!((stops(&app)[1] - 0.8).abs() < 1e-9, "{:?}", stops(&app));
         app.fill_stop = None;
+        // The start square picks the first stop, the end square the last.
+        app.click(Point::new(50.0, 75.0), 1.0, false);
+        assert_eq!(app.picked_stop(), Some(0));
+        app.click(Point::new(100.0, 75.0), 1.0, false);
+        assert_eq!(app.picked_stop(), Some(2));
         app.click(Point::new(90.0, 75.0), 1.0, false);
         assert_eq!(app.picked_stop(), Some(1));
         app.click(Point::new(75.0, 60.0), 1.0, false);
