@@ -50,6 +50,17 @@ jobs:
       - name: cargo-packager
         run: cargo install cargo-packager --locked
 
+      # The packager downloads its tools (NSIS, linuxdeploy) from GitHub on first use; kept in
+      # the build cache, later runs need no download (those downloads sometimes fail).
+      - name: Packager tools cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/.cargo-packager
+            ~/.cache/.cargo-packager
+            ~/Library/Caches/.cargo-packager
+          key: cargo-packager-tools-${{ matrix.name }}-0.11.8
+
       # cargo-packager saves the AppImage launcher (AppRun) executable for its owner only
       # (mode 764); the current appimagetool refuses an AppRun that is not executable by all.
       # Fetched here first with mode 755, the packager uses it as it is.
@@ -63,13 +74,20 @@ jobs:
       - name: Installers
         working-directory: apps/desktop
         shell: bash
+        # Up to three tries: the packager's tool downloads from GitHub, and the Mac machines'
+        # disk-image eject ("Resource busy"), sometimes fail for a moment.
         run: |
           case "${{ runner.os }}" in
-            Windows) cargo packager --release --formats nsis ;;
-            # GitHub's Mac machines sometimes cannot eject the new disk image ("Resource busy"): retry once.
-            macOS)   cargo packager --release --formats app,dmg || { sleep 20; cargo packager --release --formats app,dmg; } ;;
-            Linux)   cargo packager --release --formats deb,appimage ;;
+            Windows) formats=nsis ;;
+            macOS)   formats=app,dmg ;;
+            Linux)   formats=deb,appimage ;;
           esac
+          for try in 1 2 3; do
+            cargo packager --release --formats "$formats" && exit 0
+            echo "Packaging failed (try $try); retrying in 30 s"
+            sleep 30
+          done
+          exit 1
 
       - name: MSIX (Microsoft Store upload)
         if: runner.os == 'Windows'
