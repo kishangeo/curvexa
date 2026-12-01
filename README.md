@@ -4,6 +4,8 @@
 
 # Curvexa
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24713830.svg)](https://doi.org/10.5281/zenodo.24713830)
+
 Author: Kishan Tiwari ([kishantiwari@iitkgp.ac.in](mailto:kishantiwari@iitkgp.ac.in))
 
 A free, open-source vector illustration and page-layout application written in Rust, for Windows, macOS and Linux. Draw logos, posters, diagrams, packaging and multi-page documents; open the CorelDRAW (`.cdr`) and CMX files you already have; and send print-ready PDFs to press. It runs offline: no account, no ads, no tracking.

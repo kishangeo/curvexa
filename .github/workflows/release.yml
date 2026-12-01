@@ -8,7 +8,7 @@ on:
     branches: [main]
     tags: ["v*"]
     # Website and documentation changes need no new builds.
-    paths-ignore: ["website/**", "vercel.json", "**.md", "packaging/store/**"]
+    paths-ignore: ["website/**", "vercel.json", "**.md", "packaging/store/**", "CITATION.cff", ".zenodo.json"]
   pull_request:
   workflow_dispatch:
 
