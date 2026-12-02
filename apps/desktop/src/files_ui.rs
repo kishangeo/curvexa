@@ -106,8 +106,11 @@ impl App {
         if ui.button("Document Properties...").clicked() {
             self.files.info = true;
         }
-        ui.separator();
-        if ui.button("Export Bitmap (JPEG, PNG, TIFF, BMP, GIF, WebP)...").clicked() {
+    }
+
+    /// File > Export As > Bitmap: the export with size, colours and quality.
+    pub fn export_bitmap_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Bitmap (JPEG, PNG, TIFF, BMP, GIF, WebP)...").clicked() {
             self.files.export = Some(BitmapExport { format: "png", dpi: 300.0, transparent: false, quality: 90, selection: !self.sel.is_empty(), html: false, colours: 0, dither: true });
         }
     }
@@ -184,7 +187,7 @@ impl App {
     fn numbering_window(&mut self, ctx: &egui::Context) {
         let Some(mut n) = self.extras.numbering.take() else { return };
         let (mut open, mut ok) = (true, false);
-        egui::Window::new("Page Number Settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Page Number Settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Start with");
                 ui.add(DragValue::new(&mut n.start).range(1..=9999));
@@ -252,7 +255,7 @@ impl App {
     fn export_window(&mut self, ctx: &egui::Context) {
         let Some(mut e) = self.files.export.take() else { return };
         let (mut open, mut go) = (true, false);
-        egui::Window::new("Export Bitmap").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Export Bitmap").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.menu_button("Presets", |ui| {
                 for &(name, f, n, d, q) in EXPORT_PRESETS {
                     if ui.button(name).clicked() {
@@ -335,7 +338,7 @@ impl App {
     fn info_window(&mut self, ctx: &egui::Context) {
         let mut open = self.files.info;
         let mut cmds = vec![];
-        egui::Window::new("Document Properties").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Document Properties").open(&mut open).resizable(false).show(ctx, |ui| {
             egui::Grid::new("info").show(ui, |ui| {
                 for key in ["Title", "Subject", "Author", "Keywords", "Notes"] {
                     ui.label(key);
@@ -361,7 +364,7 @@ impl App {
     fn background_window(&mut self, ctx: &egui::Context) {
         let Some(mut c) = self.files.background.take() else { return };
         let (mut open, mut set, mut clear) = (true, false, false);
-        egui::Window::new("Page Background").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Page Background").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             crate::edit_ui::cmyk_edit(ui, &mut c);
             ui.weak("A locked rectangle the size of the page, behind everything. It prints and exports.");
             ui.horizontal(|ui| {
@@ -393,7 +396,7 @@ impl App {
     fn link_window(&mut self, ctx: &egui::Context) {
         let Some((mut url, mut alt)) = self.files.link.take() else { return };
         let (mut open, mut ok) = (true, false);
-        egui::Window::new("Hyperlink and Alt Text").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Hyperlink and Alt Text").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.label("Address");
             ui.text_edit_singleline(&mut url);
             ui.weak("Leave it empty to remove the link.");
@@ -420,7 +423,7 @@ impl App {
         if let Some(list) = self.files.templates.take() {
             let mut open = true;
             let mut pick = None;
-            egui::Window::new("New from Template").open(&mut open).resizable(false).show(ctx, |ui| {
+            crate::ui_style::window("New from Template").open(&mut open).resizable(false).show(ctx, |ui| {
                 if list.is_empty() {
                     ui.weak("No templates yet: use File > Save as Template.");
                 }
@@ -448,7 +451,7 @@ impl App {
         }
         if let Some(mut name) = self.files.template_name.take() {
             let (mut open, mut ok) = (true, false);
-            egui::Window::new("Save as Template").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            crate::ui_style::window("Save as Template").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Name");
                     ui.text_edit_singleline(&mut name);
@@ -488,9 +491,12 @@ impl App {
                     std::thread::spawn(move || {
                         let _ = std::fs::create_dir_all(p.parent().unwrap());
                         let tmp = p.with_extension("tmp");
-                        if std::fs::write(&tmp, curvexa_io::save_cvx(&doc)).is_ok() {
+                        // A backup still being written when the window closes must not come
+                        // back after the close removed it (that looked like a crash next time).
+                        if std::fs::write(&tmp, curvexa_io::save_cvx(&doc)).is_ok() && !CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
                             let _ = std::fs::rename(&tmp, &p);
                         }
+                        let _ = std::fs::remove_file(&tmp);
                     });
                 } else if let Ok(f) = std::fs::File::options().append(true).open(&p) {
                     let _ = f.set_modified(std::time::SystemTime::now());
@@ -508,12 +514,22 @@ impl App {
     fn recover_window(&mut self, ctx: &egui::Context) {
         let Some(p) = self.files.recover.clone() else { return };
         let (mut open, mut take, mut drop_it) = (true, false, false);
-        egui::Window::new("Recover Unsaved Work").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            ui.label("Curvexa did not close normally last time. A backup of the drawing you were working on was kept.");
+        let when = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| {
+            let m = d.as_secs() / 60;
+            if m < 60 { format!("{m} minutes ago") } else if m < 48 * 60 { format!("{} hours ago", m / 60) } else { format!("{} days ago", m / 1440) }
+        });
+        crate::ui_style::window("Recover Unsaved Work").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label("Curvexa did not close normally last time (it crashed, or the computer shut down), and a drawing had unsaved changes. A backup of it was kept.");
+            if let Some(w) = &when {
+                ui.weak(format!("Backup saved {w}."));
+            }
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 take = ui.button("Open the Backup").clicked();
-                drop_it = ui.button("Discard It").clicked();
+                drop_it = ui.button("Discard It").on_hover_text("Deletes the backup").clicked();
             });
+            ui.weak("Closing this window keeps the backup for next time.");
         });
         if take {
             match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::read_cvx(&b)) {
@@ -525,18 +541,31 @@ impl App {
                 Err(e) => self.status = e,
             }
         }
-        if take || drop_it || !open {
+        if take || drop_it {
             let _ = std::fs::remove_file(&p);
+        }
+        // Closed with x: the backup stays, and is offered again next time.
+        if take || drop_it || !open {
             self.files.recover = None;
         }
     }
 }
 
+/// Set when the window is closing normally: backups being written then are dropped.
+static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Removes the backup (on a normal close, or once saved).
 pub fn clear_backup() {
     if let Some(p) = backup_file() {
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("tmp"));
     }
+}
+
+/// A normal close: no backup may be written from now on, and the existing one goes.
+pub fn closing() {
+    CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
+    clear_backup();
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ impl App {
     pub fn cut_ui(&mut self, ctx: &egui::Context) {
         if let Some(mut dims) = self.cut.boxgen.take() {
             let (mut open, mut make) = (true, false);
-            egui::Window::new("Box Generator").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Box Generator").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.label("Reverse tuck-end carton, inside sizes:");
                 for (v, name) in dims.iter_mut().zip(["Width", "Depth", "Height"]) {
                     ui.horizontal(|ui| {
@@ -91,7 +91,7 @@ impl App {
         }
         if let Some((mut c, mut g, mut router)) = self.cut.output.take() {
             let (mut open, mut export) = (true, None);
-            egui::Window::new("Cutter Output").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Cutter Output").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 let mut only = c.only_ink.is_some();
                 if ui.checkbox(&mut only, "Only CutContour lines").changed() {
                     c.only_ink = only.then(|| CUT_CONTOUR.to_string());

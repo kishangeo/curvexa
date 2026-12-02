@@ -669,7 +669,7 @@ impl App {
     fn history_window(&mut self, ctx: &egui::Context) {
         let mut open = self.edit.history;
         let mut go = None;
-        egui::Window::new("Undo History").open(&mut open).default_width(220.0).show(ctx, |ui| {
+        crate::ui_style::window("Undo History").open(&mut open).default_width(220.0).show(ctx, |ui| {
             let (done, undone) = self.engine.history();
             let n = done.len();
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -703,7 +703,7 @@ impl App {
             Fill::Solid(c) => Some(c),
             _ => None,
         });
-        egui::Window::new("Find and Replace").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Find and Replace").open(&mut open).resizable(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Object type");
                 egui::ComboBox::from_id_salt("kind").selected_text(if f.kind.is_empty() { "Any" } else { &f.kind }).show_ui(ui, |ui| {
@@ -782,7 +782,7 @@ impl App {
         let mut cmds = vec![];
         let first = self.sel.first().and_then(|&id| self.engine.doc.find(id)).cloned();
         let mut select: Option<Vec<ShapeId>> = None;
-        egui::Window::new("Styles").open(&mut open).default_width(320.0).show(ctx, |ui| {
+        crate::ui_style::window("Styles").open(&mut open).default_width(320.0).show(ctx, |ui| {
             ui.heading("Object styles");
             ui.weak("Objects given a style change with it.");
             for st in &self.engine.doc.styles {
@@ -896,7 +896,7 @@ impl App {
         }
         let mut open = true;
         let mut chosen = None;
-        egui::Window::new("Paste Special").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Paste Special").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.label("Give the selection the copied object's:");
             for (label, p) in [
                 ("Fill", Props { fill: true, outline: false, effects: false }),
@@ -925,7 +925,7 @@ impl App {
             self.edit.palette_editor = false;
             return;
         };
-        egui::Window::new("Palette Editor").open(&mut open).default_width(360.0).show(ctx, |ui| {
+        crate::ui_style::window("Palette Editor").open(&mut open).default_width(360.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Palette name");
                 ui.text_edit_singleline(name);
@@ -965,7 +965,7 @@ impl App {
     fn page_dialogs(&mut self, ctx: &egui::Context) {
         if let Some((page, mut name)) = self.edit.rename.take() {
             let (mut open, mut ok) = (true, false);
-            egui::Window::new("Rename Page").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            crate::ui_style::window("Rename Page").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
                 ok = ui.button("OK").clicked() || r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -978,7 +978,7 @@ impl App {
         }
         if let Some((mut template, mut all)) = self.edit.page_number.take() {
             let (mut open, mut ok) = (true, false);
-            egui::Window::new("Insert Page Number").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            crate::ui_style::window("Insert Page Number").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Text");
                     ui.text_edit_singleline(&mut template);
@@ -1060,7 +1060,7 @@ impl App {
         };
         let mut action: Option<Result<String, &str>> = None; // Ok(replacement) or Err(what to do)
         let mut typed = d.typed.take().unwrap_or_else(|| m.suggestions.first().cloned().unwrap_or_else(|| m.word.clone()));
-        egui::Window::new("Spell Check").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Spell Check").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.weak(format!("{} of {} · {}", d.at + 1, d.items.len(), d.language));
             if let Some((before, after)) = &context {
                 ui.horizontal_wrapped(|ui| {
@@ -1133,7 +1133,7 @@ impl App {
 
     fn stats_window(&mut self, ctx: &egui::Context) {
         let mut open = self.edit.stats;
-        egui::Window::new("Text Statistics").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Text Statistics").open(&mut open).resizable(false).show(ctx, |ui| {
             let doc = &self.engine.doc;
             let ids = if self.sel.is_empty() { first_text(doc, &doc.shapes().map(|s| s.id).collect::<Vec<_>>()) } else { first_text(doc, &self.sel) };
             let mut fonts = std::collections::BTreeSet::new();

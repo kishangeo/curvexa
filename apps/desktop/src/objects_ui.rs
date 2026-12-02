@@ -252,7 +252,7 @@ impl App {
     pub fn objects_windows(&mut self, ctx: &egui::Context) {
         let Some((mut r, mut kind)) = self.objects.corners.take() else { return };
         let (mut open, mut go) = (true, false);
-        egui::Window::new("Fillet / Scallop / Chamfer").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Fillet / Scallop / Chamfer").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut kind, Corner::Fillet, "Fillet");
                 ui.selectable_value(&mut kind, Corner::Scallop, "Scallop");

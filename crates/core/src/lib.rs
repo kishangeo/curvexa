@@ -3112,6 +3112,12 @@ pub mod dirs {
         Some(home()?.join(folder))
     }
 
+    /// Opens a web address in the system's browser.
+    pub fn open_url(url: &str) {
+        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = std::process::Command::new(opener).arg(url).spawn();
+    }
+
     /// Shows a folder in the system's file manager.
     pub fn reveal(dir: &std::path::Path) {
         let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };

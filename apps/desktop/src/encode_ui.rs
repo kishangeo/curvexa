@@ -82,7 +82,7 @@ impl App {
             })
             .collect();
         let (mut open, mut apply) = (true, false);
-        egui::Window::new("Encode").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Encode").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.label("The text was really written in:");
             egui::ComboBox::from_id_salt("codepage").selected_text(PAGES[pick].1).width(260.0).show_ui(ui, |ui| {
                 for (i, (_, name)) in PAGES.iter().enumerate() {

@@ -182,7 +182,7 @@ impl App {
         let installed = self.text_tools.installed.get_or_insert_with(curvexa_core::text::families).clone();
         let used = curvexa_core::edit::fonts_used(&self.engine.doc);
         let mut swap = None;
-        egui::Window::new("Fonts Used").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Fonts Used").open(&mut open).resizable(false).show(ctx, |ui| {
             if used.is_empty() {
                 ui.weak("No text in this drawing.");
             }
@@ -227,7 +227,7 @@ impl App {
         let mut open = self.text_tools.para_window;
         let texts = self.selected_texts();
         let mut new: Option<Para> = None;
-        egui::Window::new("Paragraph Formatting").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Paragraph Formatting").open(&mut open).resizable(false).show(ctx, |ui| {
             let Some((_, first)) = texts.first() else {
                 ui.weak("Select text objects.");
                 return;
@@ -295,7 +295,7 @@ impl App {
         let Some((mut font, mut filter, mut page, mut cache)) = self.text_tools.glyphs.take() else { return };
         let mut open = true;
         let mut insert: Option<char> = None;
-        egui::Window::new("Insert Character").open(&mut open).default_size([460.0, 420.0]).show(ctx, |ui| {
+        crate::ui_style::window("Insert Character").open(&mut open).default_size([460.0, 420.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Font");
                 let before = font.clone();
@@ -352,7 +352,7 @@ impl App {
 
     fn quick_window(&mut self, ctx: &egui::Context) {
         let mut open = self.text_tools.quick_window;
-        egui::Window::new("QuickCorrect").open(&mut open).default_height(380.0).show(ctx, |ui| {
+        crate::ui_style::window("QuickCorrect").open(&mut open).default_height(380.0).show(ctx, |ui| {
             let t = &mut self.text_tools;
             ui.checkbox(&mut t.quick, "Correct as you type (also capitalises sentences and fixes TWo capitals)");
             let mut remove = None;

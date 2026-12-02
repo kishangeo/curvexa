@@ -23,12 +23,14 @@ pub struct Options {
     pub quick_correct: bool,
     /// Object data shown as hints under the pointer.
     pub hints: bool,
+    /// The mouse wheel zooms instead of scrolling (Ctrl+wheel then scrolls).
+    pub wheel_zooms: bool,
     pub font: String,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { nudge_mm: 2.54, duplicate_mm: 2.54, autosave_secs: 60, grid_mm: 5.0, snap_grid: false, snap_guides: true, snap_objects: true, smart_guides: true, quick_correct: true, hints: true, font: "Arial".into() }
+        Options { nudge_mm: 2.54, duplicate_mm: 2.54, autosave_secs: 60, grid_mm: 5.0, snap_grid: false, snap_guides: true, snap_objects: true, smart_guides: true, quick_correct: true, hints: true, wheel_zooms: false, font: "Arial".into() }
     }
 }
 
@@ -54,6 +56,7 @@ impl App {
             smart_guides: self.edit.smart_guides,
             quick_correct: self.text_tools.quick,
             hints: self.extras.hints,
+            wheel_zooms: self.wheel_zooms,
             font: self.font.clone(),
         }
     }
@@ -67,6 +70,7 @@ impl App {
         self.edit.smart_guides = o.smart_guides;
         self.text_tools.quick = o.quick_correct;
         self.extras.hints = o.hints;
+        self.wheel_zooms = o.wheel_zooms;
         if !o.font.trim().is_empty() {
             self.font = o.font.clone();
         }
@@ -80,7 +84,7 @@ impl App {
         let before = o.clone();
         let mut open = true;
         let mut save = false;
-        egui::Window::new("Options").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Options").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             let mm = |ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64| ui.add(DragValue::new(v).range(lo..=hi).speed(0.05).suffix(" mm"));
             ui.label(egui::RichText::new("Edit").strong());
             egui::Grid::new("opt_edit").num_columns(2).show(ui, |ui| {
@@ -109,6 +113,7 @@ impl App {
             ui.label(egui::RichText::new("Text and workspace").strong());
             ui.checkbox(&mut o.quick_correct, "QuickCorrect as you type");
             ui.checkbox(&mut o.hints, "Object data as hints under the pointer");
+            ui.checkbox(&mut o.wheel_zooms, "Mouse wheel zooms (as in CorelDRAW)").on_hover_text("Off: the wheel and touchpad scroll the page, Shift+wheel scrolls sideways, Ctrl+wheel or a pinch zooms. On: the wheel zooms about the pointer");
             ui.horizontal(|ui| {
                 ui.label("Save unsaved work for recovery every");
                 ui.add(DragValue::new(&mut o.autosave_secs).range(10..=3600).suffix(" s"));

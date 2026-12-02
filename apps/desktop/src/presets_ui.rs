@@ -204,7 +204,7 @@ impl App {
     pub fn presets_window(&mut self, ctx: &egui::Context) {
         let Some((mut name, preset)) = self.presets.saving.take() else { return };
         let (mut open, mut ok) = (true, false);
-        egui::Window::new("Save Preset").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Save Preset").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut name).request_focus();

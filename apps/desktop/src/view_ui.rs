@@ -34,6 +34,11 @@ pub enum Action {
     FullScreen,
     ViewManager,
     ZoomToPage,
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
+    ZoomToSelection,
+    Export,
     PixelView,
     ShapeTool,
     FreehandTool,
@@ -89,7 +94,7 @@ impl Binding {
     }
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 29] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 34] = [
     (Action::New, "New document", &["Ctrl+N"]),
     (Action::Open, "Open", &["Ctrl+O"]),
     (Action::Save, "Save", &["Ctrl+S"]),
@@ -112,6 +117,11 @@ pub const ACTIONS: [(Action, &str, &[&str]); 29] = [
     (Action::FullScreen, "Full-screen Preview", &["F9"]),
     (Action::ViewManager, "View Manager", &["Ctrl+F2"]),
     (Action::ZoomToPage, "Zoom to Page", &["Shift+F4"]),
+    (Action::ZoomIn, "Zoom In", &["Ctrl+Plus", "Ctrl+Equals"]),
+    (Action::ZoomOut, "Zoom Out", &["Ctrl+Minus"]),
+    (Action::ActualSize, "Actual Size (100%)", &["Ctrl+0"]),
+    (Action::ZoomToSelection, "Zoom to Selection", &["Shift+F2"]),
+    (Action::Export, "Export", &["Ctrl+E"]),
     (Action::PixelView, "Pixel View", &[]),
     (Action::ShapeTool, "Shape tool", &["F10"]),
     (Action::FreehandTool, "Freehand tool", &["F5"]),
@@ -295,6 +305,11 @@ impl App {
             Action::FullScreen => self.view.full = !self.view.full,
             Action::ViewManager => self.view.manager = !self.view.manager,
             Action::ZoomToPage => self.fit = true,
+            Action::ZoomIn => self.zoom_centre(1.25),
+            Action::ZoomOut => self.zoom_centre(0.8),
+            Action::ActualSize => self.zoom_centre(crate::canvas::ACTUAL_ZOOM / self.zoom),
+            Action::ZoomToSelection => self.zoom_to_selection(),
+            Action::Export => self.export_any(),
             Action::PixelView => self.view.pixel = !self.view.pixel,
             Action::ShapeTool => self.set_tool(Tool::Shape),
             Action::FreehandTool => self.set_tool(Tool::Freehand),
@@ -396,7 +411,7 @@ impl App {
     fn manager_window(&mut self, ctx: &egui::Context) {
         let mut open = self.view.manager;
         let mut go = None;
-        egui::Window::new("View Manager").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("View Manager").open(&mut open).resizable(false).show(ctx, |ui| {
             let mut remove = None;
             for (i, v) in self.view.views.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -450,7 +465,7 @@ impl App {
             }
         }
         let mut open = self.view.keys_window;
-        egui::Window::new("Keyboard Shortcuts").open(&mut open).default_height(420.0).show(ctx, |ui| {
+        crate::ui_style::window("Keyboard Shortcuts").open(&mut open).default_height(420.0).show(ctx, |ui| {
             let used: Vec<String> = self.view.keys.iter().flat_map(|(_, bs)| bs.iter().map(Binding::text)).collect();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("keys").striped(true).show(ui, |ui| {
@@ -479,7 +494,7 @@ impl App {
     fn workspace_window(&mut self, ctx: &egui::Context) {
         let mut open = self.view.workspace_window;
         let mut w = self.view.workspace.clone();
-        egui::Window::new("Customize Workspace").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        crate::ui_style::window("Customize Workspace").open(&mut open).default_width(300.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut w.name);
@@ -545,7 +560,7 @@ impl App {
     fn labels_window(&mut self, ctx: &egui::Context) {
         let Some(mut i) = self.view.labels else { return };
         let (mut open, mut size, mut sheet) = (true, false, false);
-        egui::Window::new("Labels").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Labels").open(&mut open).resizable(false).show(ctx, |ui| {
             for (k, l) in LABELS.iter().enumerate() {
                 ui.radio_value(&mut i, k, l.name);
             }

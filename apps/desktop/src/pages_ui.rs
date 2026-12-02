@@ -43,7 +43,7 @@ impl App {
         let mut open = true;
         let mut cmd = None;
         let mut go = None;
-        egui::Window::new("Page Sorter").open(&mut open).default_size([720.0, 480.0]).show(ctx, |ui| {
+        crate::ui_style::window("Page Sorter").open(&mut open).default_size([720.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Thumbnail size");
                 ui.add(egui::Slider::new(&mut self.sorter.size, 80.0..=320.0));

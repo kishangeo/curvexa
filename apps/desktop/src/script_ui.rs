@@ -44,7 +44,7 @@ impl App {
             }
         }
         let (mut open, mut ask, mut run) = (true, false, false);
-        egui::Window::new("AI Draw (Claude)").default_width(520.0).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("AI Draw (Claude)").default_width(520.0).open(&mut open).show(ctx, |ui| {
             ui.label("Describe what to draw. Claude writes a script; you check it, then run it (one undo step).");
             ui.add(egui::TextEdit::multiline(&mut a.description).desired_rows(3).desired_width(f32::INFINITY).hint_text("e.g. a 5 x 4 grid of circles shading from blue to green"));
             ui.horizontal(|ui| {
@@ -174,7 +174,7 @@ impl App {
     pub fn script_ui(&mut self, ctx: &egui::Context) {
         let Some(mut src) = self.scripting.editor.take() else { return };
         let (mut open, mut run) = (true, false);
-        egui::Window::new("Script Editor").default_size([560.0, 420.0]).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Script Editor").default_size([560.0, 420.0]).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 run = ui.button("▶ Run").on_hover_text("Ctrl+Enter. The whole run is one undo step").clicked();
                 if ui.button("Open...").clicked() {

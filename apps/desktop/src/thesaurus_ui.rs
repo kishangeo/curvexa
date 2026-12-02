@@ -48,7 +48,7 @@ impl App {
         }
         let mut open = true;
         let mut pick = None;
-        egui::Window::new("Thesaurus").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        crate::ui_style::window("Thesaurus").open(&mut open).default_width(300.0).show(ctx, |ui| {
             let t = &mut self.thesaurus;
             let mut go = false;
             ui.horizontal(|ui| {

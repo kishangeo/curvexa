@@ -261,7 +261,7 @@ impl App {
     pub fn prepress_dialogs(&mut self, ctx: &egui::Context) {
         if let Some(mut f) = self.dialogs.seps.take() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new("Export Separations").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Export Separations").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Resolution");
                     ui.add(DragValue::new(&mut f.dpi).range(36.0..=2400.0).suffix(" dpi"));
@@ -300,7 +300,7 @@ impl App {
         if let Some(mut f) = self.dialogs.impose.take() {
             use curvexa_core::impose::{Imposition, Layout, impose};
             let (mut open, mut go) = (true, false);
-            egui::Window::new("Impose").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Impose").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (i, name) in ["N-up", "Step and repeat", "Booklet (saddle stitch)"].iter().enumerate() {
                         ui.radio_value(&mut f.kind, i, *name);
@@ -356,7 +356,7 @@ impl App {
         if let Some((path, rows)) = self.dialogs.merge.take() {
             let (mut open, mut go) = (true, false);
             let wanted = curvexa_core::merge::placeholders(&self.engine.doc);
-            egui::Window::new("Print Merge").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Print Merge").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.label(format!("{}: {} record(s)", path.display(), rows.len().saturating_sub(1)));
                 let head = rows.first().cloned().unwrap_or_default();
                 ui.label(format!("Fields in the file: {}", head.join(", ")));

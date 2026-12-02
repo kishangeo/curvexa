@@ -543,3 +543,20 @@ impl App {
         let _ = Pos2::ZERO;
     }
 }
+
+/// The middle of the app window, updated every frame, where dialogs first open.
+static CENTRE: std::sync::Mutex<egui::Pos2> = std::sync::Mutex::new(egui::pos2(640.0, 400.0));
+
+/// Notes the middle of the app window (called once a frame).
+pub fn set_centre(p: egui::Pos2) {
+    if let Ok(mut c) = CENTRE.lock() {
+        *c = p;
+    }
+}
+
+/// A dialog window that first opens centred in the app window instead of in the top-left
+/// corner over the menus; after that it stays where the user moves it.
+pub fn window(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
+    let c = CENTRE.lock().map(|c| *c).unwrap_or(egui::pos2(640.0, 400.0));
+    egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER).default_pos(c)
+}

@@ -312,7 +312,7 @@ impl App {
     fn bevel_window(&mut self, ctx: &egui::Context) {
         let Some((mut width, mut angle, mut strength, mut emboss)) = self.extras.bevel.take() else { return };
         let (mut open, mut make) = (true, false);
-        egui::Window::new("Bevel").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Bevel").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut emboss, false, "Soft edge");
                 ui.selectable_value(&mut emboss, true, "Emboss");
@@ -357,7 +357,7 @@ impl App {
     fn grommet_window(&mut self, ctx: &egui::Context) {
         let Some((mut border, mut inset, mut spacing, mut dia, mut colour)) = self.extras.grommet.take() else { return };
         let (mut open, mut make) = (true, false);
-        egui::Window::new("Border and Grommet").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Border and Grommet").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             egui::Grid::new("grommet").show(ui, |ui| {
                 for (label, v) in [("Border width", &mut border), ("Grommets in from the edge", &mut inset), ("Grommets at most this far apart", &mut spacing), ("Grommet diameter", &mut dia)] {
                     ui.label(label);
@@ -388,7 +388,7 @@ impl App {
     fn points_window(&mut self, ctx: &egui::Context) {
         let Some(mut o) = self.extras.points.take() else { return };
         let (mut open, mut make) = (true, false);
-        egui::Window::new("Pointillizer").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Pointillizer").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Dots across");
                 ui.add(DragValue::new(&mut o.across).range(2..=400));
@@ -417,7 +417,7 @@ impl App {
     fn cocktail_window(&mut self, ctx: &egui::Context) {
         let Some((mut folder, mut across, mut tint)) = self.extras.cocktail.take() else { return };
         let (mut open, mut make) = (true, false);
-        egui::Window::new("PhotoCocktail").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("PhotoCocktail").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Tile Photos Folder...").clicked() {
                     folder = rfd::FileDialog::new().pick_folder().or(folder.clone());
@@ -458,7 +458,7 @@ impl App {
     fn validate_window(&mut self, ctx: &egui::Context) {
         let Some(list) = self.extras.validate.take() else { return };
         let mut open = true;
-        egui::Window::new("Validate Barcode").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Validate Barcode").open(&mut open).resizable(false).show(ctx, |ui| {
             for (ok, what) in &list {
                 ui.label(egui::RichText::new(format!("{} {what}", if *ok { "✔" } else { "✘" })).color(if *ok { egui::Color32::DARK_GREEN } else { egui::Color32::RED }));
             }
@@ -474,7 +474,7 @@ impl App {
     fn data_window(&mut self, ctx: &egui::Context) {
         let mut open = self.extras.data_window;
         let mut cmds = vec![];
-        egui::Window::new("Object Data Manager").open(&mut open).default_width(420.0).show(ctx, |ui| {
+        crate::ui_style::window("Object Data Manager").open(&mut open).default_width(420.0).show(ctx, |ui| {
             let doc = &self.engine.doc;
             // Every field name used in the document, Name first.
             let mut keys: Vec<String> = vec!["Name".into()];
@@ -559,7 +559,7 @@ impl App {
         let Some(mut w) = self.extras.fonts.take() else { return };
         let mut open = true;
         let mut apply_font = None;
-        egui::Window::new(if w.installed { "Font Manager" } else { "Font Playground" }).open(&mut open).default_size([560.0, 480.0]).show(ctx, |ui| {
+        crate::ui_style::window(if w.installed { "Font Manager" } else { "Font Playground" }).open(&mut open).default_size([560.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut w.installed, false, "Playground");
                 ui.selectable_value(&mut w.installed, true, "Installed fonts");

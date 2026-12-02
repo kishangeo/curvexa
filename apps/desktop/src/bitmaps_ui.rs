@@ -482,7 +482,7 @@ impl App {
             d.shown = show(ctx, "gallery_after", &filters::apply(&prev, kind, scaled)).map(|t| (d.pick, d.amount, t));
         }
         let (mut open, mut apply) = (true, false);
-        egui::Window::new("Filter Gallery").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Filter Gallery").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     ui.set_width(150.0);
@@ -530,7 +530,7 @@ impl App {
                 shown = show(ctx, "lab", &bitmap::lab(&prev, &s)).map(|t| (s, t));
             }
             let (mut open, mut apply) = (true, false);
-            egui::Window::new("Image Adjustment Lab").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            crate::ui_style::window("Image Adjustment Lab").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         for (name, v) in [("Temperature", &mut s.temperature), ("Tint", &mut s.tint), ("Saturation", &mut s.saturation), ("Brightness", &mut s.brightness), ("Contrast", &mut s.contrast), ("Highlights", &mut s.highlights), ("Shadows", &mut s.shadows), ("Mid-tones", &mut s.midtones)] {
@@ -559,7 +559,7 @@ impl App {
                 shown = show(ctx, "straighten", &bitmap::rotate(&prev, deg, crop)).map(|t| ((deg, crop), t));
             }
             let (mut open, mut apply) = (true, false);
-            egui::Window::new("Straighten Image").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            crate::ui_style::window("Straighten Image").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
                 ui.add(Slider::new(&mut deg, -45.0..=45.0).step_by(0.1).text("degrees"));
                 ui.checkbox(&mut crop, "Crop the empty corners away");
                 if let Some((_, t)) = &shown {
@@ -591,7 +591,7 @@ impl App {
     fn tone_ui(&mut self, ctx: &egui::Context) {
         if let Some(mut pts) = self.bitmap_dialogs.tone.take() {
             let (mut open, mut apply, mut crv) = (true, false, None::<std::path::PathBuf>);
-            egui::Window::new("Tone Curve").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Tone Curve").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 // The curve, drawn as it will map input (across) to output (up).
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(160.0), egui::Sense::hover());
                 let p = ui.painter();
@@ -641,7 +641,7 @@ impl App {
         }
         if let Some((canvas, mut file, mut amount)) = self.bitmap_dialogs.maps.take() {
             let (mut open, mut apply) = (true, false);
-            egui::Window::new(if canvas { "Canvas with Texture" } else { "Displace with Map" }).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window(if canvas { "Canvas with Texture" } else { "Displace with Map" }).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 let shown = file.as_ref().and_then(|f| f.file_stem()).map_or("(choose)".to_string(), |s| s.to_string_lossy().into_owned());
                 egui::ComboBox::from_id_salt("mapfile").selected_text(shown).show_ui(ui, |ui| {
                     for f in corel_files(if canvas { "Canvas" } else { "Displace" }, &["bmp"]) {
@@ -686,7 +686,7 @@ impl App {
                     tex = Some(ctx.load_texture("meshwarp", img, egui::TextureOptions::LINEAR));
                 }
             }
-            egui::Window::new("Mesh Warp").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Mesh Warp").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Grid");
                     let before = n;
@@ -740,7 +740,7 @@ impl App {
         }
         if let Some((mut k, mut div, mut off)) = self.bitmap_dialogs.kernel.take() {
             let (mut open, mut apply) = (true, false);
-            egui::Window::new("User Defined").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("User Defined").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (name, preset) in filters::KERNELS {
                         if ui.small_button(*name).clicked() {
@@ -773,7 +773,7 @@ impl App {
         }
         if let Some((mut dark, mut light)) = self.bitmap_dialogs.duotone.take() {
             let (mut open, mut apply) = (true, false);
-            egui::Window::new("Duotone").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            crate::ui_style::window("Duotone").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Dark ink");
                     crate::edit_ui::cmyk_edit(ui, &mut dark);
@@ -810,7 +810,7 @@ impl App {
             }
         }
         let (mut open, mut apply) = (true, false);
-        egui::Window::new("Adjust Bitmap").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Adjust Bitmap").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
             if let (Some(b), Some((_, _, a))) = (&d.before, &d.shown) {
                 ui.horizontal(|ui| {
                     for (t, label) in [(b, "Before"), (a, "After")] {
@@ -892,7 +892,7 @@ impl App {
             d.job = Some((d.o, rx));
         }
         let (mut open, mut ok, mut drop_colour) = (true, false, None);
-        egui::Window::new("Outline Trace").collapsible(false).resizable(true).default_width(760.0).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Outline Trace").collapsible(false).resizable(true).default_width(760.0).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Preset");
                 let name = outline::PRESETS.iter().find(|p| p.0 == d.preset).map_or("", |p| p.1);

@@ -287,7 +287,7 @@ impl App {
     pub fn shaping_windows(&mut self, ctx: &egui::Context) {
         let Some((mut angle, mut depth, mut colour)) = self.shaping.block.take() else { return };
         let (mut open, mut make) = (true, false);
-        egui::Window::new("Block Shadow").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Block Shadow").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Direction");
                 ui.add(DragValue::new(&mut angle).range(-360.0..=360.0).suffix("°"));

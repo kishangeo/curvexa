@@ -186,7 +186,7 @@ impl App {
     fn calendar_window(&mut self, ctx: &egui::Context) {
         let Some((mut year, mut month, mut per_page, mut monday, mut grid)) = self.extras.calendar.take() else { return };
         let (mut open, mut make) = (true, false);
-        egui::Window::new("Calendar Wizard").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Calendar Wizard").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             egui::Grid::new("cal").show(ui, |ui| {
                 ui.label("Year");
                 ui.add(DragValue::new(&mut year).range(1583..=9999));
@@ -241,7 +241,7 @@ impl App {
         let Some(mut cols) = self.extras.chart.take() else { return };
         let (mut open, mut make) = (true, false);
         let colours = self.palette_colours();
-        egui::Window::new("Colour Chart Creator").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("Colour Chart Creator").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.label(format!("{} colours from the current palette", colours.len()));
             ui.horizontal(|ui| {
                 ui.label("Swatches across");
@@ -263,7 +263,7 @@ impl App {
     fn converter_window(&mut self, ctx: &egui::Context) {
         let Some((mut from, mut to, mut fmt, mut dpi)) = self.extras.converter.take() else { return };
         let (mut open, mut go) = (true, false);
-        egui::Window::new("File Converter").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        crate::ui_style::window("File Converter").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             let pick = |ui: &mut egui::Ui, label: &str, dir: &mut Option<PathBuf>| {
                 ui.horizontal(|ui| {
                     if ui.button(label).clicked() {
@@ -322,7 +322,7 @@ impl App {
         }
         let mut open = true;
         let mut msg = None;
-        egui::Window::new("Project Timer").open(&mut open).resizable(true).default_width(380.0).show(ctx, |ui| {
+        crate::ui_style::window("Project Timer").open(&mut open).resizable(true).default_width(380.0).show(ctx, |ui| {
             let t = &mut self.extras.timer;
             egui::Grid::new("timer").show(ui, |ui| {
                 ui.label("Project");

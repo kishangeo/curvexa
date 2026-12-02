@@ -115,7 +115,7 @@ impl App {
         let mut open = true;
         let mut apply = false;
         let b = self.engine.doc.bbox_of(&self.sel);
-        egui::Window::new("Transformations").open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window("Transformations").open(&mut open).resizable(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (t, n) in [(TfTab::Position, "Position"), (TfTab::Rotate, "Rotate"), (TfTab::Scale, "Scale and Mirror"), (TfTab::Size, "Size"), (TfTab::Skew, "Skew")] {
                     if ui.selectable_value(&mut tab, t, n).clicked() {

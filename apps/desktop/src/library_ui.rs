@@ -139,7 +139,7 @@ impl App {
     fn symbols_window(&mut self, ctx: &egui::Context) {
         let mut open = self.library.symbols;
         let mut cmds = vec![];
-        egui::Window::new("Symbol Manager").open(&mut open).default_width(320.0).show(ctx, |ui| {
+        crate::ui_style::window("Symbol Manager").open(&mut open).default_width(320.0).show(ctx, |ui| {
             let doc = &self.engine.doc;
             if doc.symbols.is_empty() {
                 ui.weak("No symbols yet: select objects and use Object > Symbol > New Symbol.");
@@ -214,7 +214,7 @@ impl App {
         let Some(mut t) = self.table_of_selection() else { return };
         let before = t.clone();
         let mut open = true;
-        egui::Window::new("Table").default_width(420.0).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Table").default_width(420.0).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("{} rows × {} columns", t.rows.len(), t.cols.len()));
                 if ui.button("+ Row").clicked() {

@@ -241,7 +241,7 @@ impl App {
         use curvexa_core::barcode::{self, SYMBOLOGIES};
         let Some((mut kind, mut data)) = self.tech.code.take() else { return };
         let (mut open, mut insert) = (true, false);
-        egui::Window::new(if kind.is_some() { "Insert Barcode" } else { "Insert QR Code" }).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window(if kind.is_some() { "Insert Barcode" } else { "Insert QR Code" }).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
             if let Some(k) = &mut kind {
                 ComboBox::from_id_salt("barcode_kind").selected_text(SYMBOLOGIES[*k].1).show_ui(ui, |ui| {
                     for (i, (_, n, sample)) in SYMBOLOGIES.iter().enumerate() {

@@ -1,6 +1,10 @@
 //! Curvexa desktop editor: window, menus, toolbox, property bar, palette, dockers.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
+// A Windows app, not a console program: no console window opens beside it (release builds;
+// debug builds keep the console for their messages).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod canvas;
 mod text_edit;
 mod press_ui;
@@ -72,12 +76,28 @@ fn load_any(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), 
     Ok((doc, Some(p.to_path_buf()), String::new()))
 }
 
+/// What File > Export offers: (file type shown in the dialog, extension).
+const EXPORT_FORMATS: [(&str, &str); 11] = [
+    ("PDF document (all pages)", "pdf"),
+    ("PNG image (page, 300 dpi)", "png"),
+    ("SVG drawing (page)", "svg"),
+    ("CorelDRAW drawing", "cdr"),
+    ("Corel CMX exchange", "cmx"),
+    ("EPS (page)", "eps"),
+    ("Adobe Illustrator (PDF-compatible)", "ai"),
+    ("AutoCAD DXF (page)", "dxf"),
+    ("HPGL / PLT for cutters (page)", "plt"),
+    ("3D objects (OBJ)", "obj"),
+    ("Flash SWF (page)", "swf"),
+];
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: {
             // CURVEXA_SHOT_SIZE=WxH sets the window size (Store screenshots are at least 1366 x 768).
             let size = std::env::var("CURVEXA_SHOT_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?]))).unwrap_or([1280.0, 800.0]);
-            let v = egui::ViewportBuilder::default().with_inner_size(size).with_title("Curvexa");
+            // Opens maximized (a drawing app wants the room), except for screenshots of a set size.
+            let v = egui::ViewportBuilder::default().with_inner_size(size).with_title("Curvexa").with_maximized(std::env::var_os("CURVEXA_SHOT").is_none());
             // The Curvexa logo (assets/curvexa-logo.cvx, drawn in Curvexa) as the window icon.
             match eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/curvexa-256.png")) {
                 Ok(icon) => v.with_icon(icon),
@@ -189,8 +209,8 @@ pub struct App {
     ink_dialog: Option<(Option<u32>, String, [f64; 4])>,
     /// File > Export for Print, when open.
     press: Option<press_ui::PressDialog>,
-    /// Live preflight: when it last ran (seconds) and how many problems it found.
-    preflight_n: (f64, usize),
+    /// Live print check: when it last ran (seconds) and what it found.
+    preflight_n: (f64, Vec<curvexa_io::press::Issue>),
     /// A drawing being read on a worker thread.
     /// Quick Trace results from a worker thread: the traces and a status note.
     /// (traces, status note, keep the original bitmaps).
@@ -216,8 +236,16 @@ pub struct App {
     pub sorter: pages_ui::Sorter,
     /// The canvas's size on screen (for the Zoom tool's box).
     pub canvas_size: egui::Vec2,
+    /// The tool Space switches back to after it switched to the Pick tool.
+    pub prev_tool: Option<Tool>,
+    /// The status message last shown and when (seconds), so old messages fade.
+    status_seen: (String, f64),
+    /// The view right after the last Zoom to Page, to fit again when the window is resized.
+    pub fitted: Option<(f64, egui::Vec2)>,
     /// Arrow-key nudge and Duplicate's offset (points), autosave interval (s), the Options window.
     pub nudge: f64,
+    /// The mouse wheel zooms (CorelDRAW's habit) instead of scrolling the page.
+    pub wheel_zooms: bool,
     pub duplicate_offset: f64,
     pub autosave_secs: u64,
     pub options_open: bool,
@@ -278,7 +306,7 @@ impl Default for App {
             pivot_for: vec![],
             ink_dialog: None,
             press: None,
-            preflight_n: (-10.0, 0),
+            preflight_n: (-10.0, vec![]),
             opening: None,
             tracing: None,
             colour: Default::default(),
@@ -298,7 +326,11 @@ impl Default for App {
             files: Default::default(),
             sorter: Default::default(),
             canvas_size: egui::Vec2::new(800.0, 600.0),
+            prev_tool: None,
+            status_seen: (String::new(), 0.0),
+            fitted: None,
             nudge: NUDGE,
+            wheel_zooms: false,
             duplicate_offset: NUDGE,
             autosave_secs: 60,
             options_open: false,
@@ -1712,11 +1744,36 @@ impl App {
         }
     }
 
+    /// The drawing's name for exported files ("Untitled" before it is saved).
+    fn export_name(&self) -> String {
+        self.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |s| s.to_string_lossy().into_owned())
+    }
+
+    /// File > Export (Ctrl+E): one save dialog offering every format; the chosen file type
+    /// (or the extension typed) decides the format.
+    pub fn export_any(&mut self) {
+        let mut d = rfd::FileDialog::new().set_file_name(format!("{}.pdf", self.export_name()));
+        for (name, ext) in EXPORT_FORMATS {
+            d = d.add_filter(name, &[ext]);
+        }
+        let Some(p) = d.save_file() else { return };
+        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        match ext.as_str() {
+            "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" | "webp" => self.status = "For JPEG, TIFF, BMP, GIF or WebP use File > Export As > Bitmap..., which asks for size and quality".into(),
+            e if EXPORT_FORMATS.iter().any(|f| f.1 == e) => self.export_to(e, p),
+            _ => self.status = format!("Curvexa cannot export .{ext} files; choose a type from the list"),
+        }
+    }
+
     fn export(&mut self, ext: &str) {
-        let Some(p) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(format!("export.{ext}")).save_file()
+        let Some(p) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(format!("{}.{ext}", self.export_name())).save_file()
         else {
             return;
         };
+        self.export_to(ext, p);
+    }
+
+    fn export_to(&mut self, ext: &str, p: PathBuf) {
         let doc = &self.engine.doc;
         let res = match ext {
             // Limitation: fixed 300 dpi; add an export dialog with dpi and page range.
@@ -1826,7 +1883,19 @@ impl App {
         if pressed(cmd, Key::A) {
             self.sel = self.engine.doc.pages[self.page].inside(kurbo::Rect::new(-1e9, -1e9, 1e9, 1e9));
         }
-        if pressed(Modifiers::NONE, Key::Delete) && !self.delete_nodes() {
+        // Space: to the Pick tool, and back to the tool before (CorelDRAW's habit).
+        if self.text_edit.is_none() && pressed(Modifiers::NONE, Key::Space) {
+            if self.tool == Tool::Pick {
+                if let Some(t) = self.prev_tool.take() {
+                    self.set_tool(t);
+                }
+            } else {
+                self.prev_tool = Some(self.tool);
+                self.set_tool(Tool::Pick);
+            }
+        }
+        // Delete, or Backspace (the delete key on Mac keyboards).
+        if (pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace)) && !self.delete_nodes() {
             self.delete_selection();
         }
         for (key, what) in [(Key::Home, 0u8), (Key::End, 1), (Key::PageUp, 2), (Key::PageDown, 3)] {
@@ -1892,12 +1961,28 @@ impl App {
                 if ui.add_enabled(self.path.is_some() && self.dirty(), egui::Button::new("Revert")).on_hover_text("Back to the drawing as last saved (unsaved changes are lost)").clicked() {
                     self.revert();
                 }
+                ui.separator();
                 if ui.button("Import...  Ctrl+I").clicked() {
                     self.import_dialog();
                 }
-                if ui.button("Export For Office...").on_hover_text("A 300 dpi PNG with a clear background (the selection, or the page), as Word and PowerPoint place it best").clicked() {
-                    self.export_for_office();
+                if ui.button("Export...  Ctrl+E").on_hover_text("PDF, PNG, SVG, EPS, AI, DXF, CorelDRAW and more: pick the type in the save dialog").clicked() {
+                    self.export_any();
                 }
+                ui.menu_button("Export As", |ui| {
+                    for (label, ext) in [("PDF (all pages)...", "pdf"), ("PNG (page, 300 dpi)...", "png"), ("SVG (page)...", "svg"), ("CorelDRAW (X4 and later)...", "cdr"), ("Corel CMX (exchange)...", "cmx"), ("EPS (page)...", "eps"), ("Illustrator AI (PDF-compatible)...", "ai"), ("DXF (page, AutoCAD 2000)...", "dxf"), ("PLT / HPGL for cutters (page)...", "plt"), ("3D objects (OBJ)...", "obj"), ("Flash (SWF, page)...", "swf")] {
+                        if ui.button(label).clicked() {
+                            self.export(ext);
+                        }
+                    }
+                    ui.separator();
+                    self.export_bitmap_menu(ui);
+                    if ui.button("For Office (transparent PNG)...").on_hover_text("A 300 dpi PNG with a clear background (the selection, or the page), as Word and PowerPoint place it best").clicked() {
+                        self.export_for_office();
+                    }
+                    if ui.button("Web Rollover...").on_hover_text("Select the button's normal, pointer-over and pressed looks first").clicked() {
+                        self.export_rollover();
+                    }
+                });
                 ui.menu_button("Send To", |ui| {
                     for (label, folder) in [("Desktop (as PDF)", "Desktop"), ("Documents (as PDF)", "Documents")] {
                         if ui.button(label).clicked() {
@@ -1906,18 +1991,10 @@ impl App {
                     }
                 });
                 ui.separator();
-                for (label, ext) in [("Export PNG (page, 300 dpi)...", "png"), ("Export SVG (page)...", "svg"), ("Export PDF (all pages)...", "pdf"), ("Export CorelDRAW (X4 and later)...", "cdr"), ("Export Corel CMX (exchange)...", "cmx"), ("Export EPS (page)...", "eps"), ("Export Illustrator AI (PDF-compatible)...", "ai"), ("Export DXF (page, AutoCAD 2000)...", "dxf"), ("Export PLT / HPGL for cutters (page)...", "plt"), ("Export 3D objects (OBJ)...", "obj"), ("Export Flash (SWF, page)...", "swf")] {
-                    if ui.button(label).clicked() {
-                        self.export(ext);
-                    }
-                }
-                if ui.button("Export Web Rollover...").on_hover_text("Select the button's normal, pointer-over and pressed looks first").clicked() {
-                    self.export_rollover();
-                }
                 if ui.button("Export for Print (PDF/X-4)...").on_hover_text("Bleed, printer marks, overprint and a press profile, after a preflight check").clicked() {
                     self.press = Some(press_ui::PressDialog::new());
                 }
-                self.file_menu_prepress(ui);
+                ui.menu_button("Print and Prepress", |ui| self.file_menu_prepress(ui));
                 ui.separator();
                 self.files_menu(ui);
                 ui.separator();
@@ -1958,8 +2035,20 @@ impl App {
                     self.sorter.open = true;
                     ui.close();
                 }
-                if ui.button("Zoom to Page").clicked() {
+                if ui.button("Zoom In          Ctrl++").clicked() {
+                    self.zoom_centre(1.25);
+                }
+                if ui.button("Zoom Out         Ctrl+-").clicked() {
+                    self.zoom_centre(0.8);
+                }
+                if ui.button("Actual Size       Ctrl+0").clicked() {
+                    self.zoom_centre(crate::canvas::ACTUAL_ZOOM / self.zoom);
+                }
+                if ui.button("Zoom to Page      Shift+F4").clicked() {
                     self.fit = true;
+                }
+                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Zoom to Selection  Shift+F2")).clicked() {
+                    self.zoom_to_selection();
                 }
                 self.view_menu_prepress(ui);
                 ui.separator();
@@ -2266,6 +2355,23 @@ impl App {
             });
             ui.menu_button("Window", |ui| self.window_menu(ui));
             ui.menu_button("Help", |ui| {
+                if ui.button("Command Palette       Ctrl+Shift+P").on_hover_text("Find any command, tool or window by typing part of its name").clicked() {
+                    self.palette.open = true;
+                }
+                if ui.button("Keyboard Shortcuts...").clicked() {
+                    self.view.keys_window = true;
+                }
+                ui.separator();
+                for (label, url) in [
+                    ("Curvexa Website", "https://curvexa.vercel.app/"),
+                    ("Check for Updates", "https://github.com/kishangeo/curvexa/releases/latest"),
+                    ("Report a Problem", "https://github.com/kishangeo/curvexa/issues/new"),
+                ] {
+                    if ui.button(label).clicked() {
+                        curvexa_core::dirs::open_url(url);
+                    }
+                }
+                ui.separator();
                 if ui.button("About Curvexa").clicked() {
                     self.about = true;
                 }
@@ -2285,7 +2391,7 @@ impl App {
         });
         let id = logo.id();
         let mut open = true;
-        egui::Window::new("About Curvexa").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("About Curvexa").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.image((id, Vec2::new(128.0, 128.0)));
                 ui.heading("Curvexa");
@@ -2381,7 +2487,7 @@ impl App {
     fn ink_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some((editing, mut name, mut cmyk)) = self.ink_dialog.clone() else { return };
         let (mut add, mut close, mut delete) = (false, false, false);
-        egui::Window::new(if editing.is_some() { "Spot colour" } else { "New spot colour" }).collapsible(false).resizable(false).show(ctx, |ui| {
+        crate::ui_style::window(if editing.is_some() { "Spot colour" } else { "New spot colour" }).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut name).on_hover_text("e.g. PANTONE 286 C; the name the print shop's plates use");
@@ -2419,7 +2525,13 @@ impl App {
     }
 
     fn property_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        // One row that scrolls sideways when it is too long, instead of wrapping onto a second
+        // row: wrapping moved the canvas and palette down as soon as something was selected.
+        egui::ScrollArea::horizontal().id_salt("property_bar").auto_shrink([false, true]).show(ui, |ui| self.property_bar_row(ui));
+    }
+
+    fn property_bar_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
             self.tech_props(ui);
             self.edit_tool_props(ui);
             self.shaping_tool_props(ui);
@@ -3098,6 +3210,18 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // A message stays 8 seconds after it last changed, then makes way for the tool hints
+        // (the typing note stays while text is being typed).
+        let now = ui.input(|i| i.time);
+        if self.status != self.status_seen.0 {
+            self.status_seen = (self.status.clone(), now);
+        } else if !self.status.is_empty() && self.text_edit.is_none() && now - self.status_seen.1 > 8.0 {
+            self.status.clear();
+            self.status_seen.0.clear();
+        }
+        if !self.status.is_empty() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
         use ui_style::{LINE, MUTED, TEXT};
         let small = |t: String| egui::RichText::new(t).size(11.5).color(MUTED);
         let sep = |ui: &mut egui::Ui| {
@@ -3143,6 +3267,8 @@ impl App {
                     T::InteractiveFill => "Drag across the object \u{00B7} Ctrl: radial \u{00B7} Double-click the arrow: add a colour \u{00B7} Right-click a colour: remove",
                     T::Transparency => "Drag across the object \u{00B7} Ctrl: radial",
                     T::Zoom => "Click to zoom in \u{00B7} Right-click to zoom out \u{00B7} Drag a box",
+                    T::Text => "Click to type a line of text \u{00B7} Drag a box for paragraph text",
+                    T::Pan => "Drag to move the view \u{00B7} The wheel scrolls, Ctrl+wheel zooms",
                     _ => "",
                 };
                 if !hint.is_empty() {
@@ -3155,16 +3281,53 @@ impl App {
             let now = ui.input(|i| i.time);
             if now - self.preflight_n.0 > 1.0 {
                 let o = curvexa_io::press::PressOptions { bleed: self.engine.doc.bleed, ..Default::default() };
-                self.preflight_n = (now, curvexa_io::press::preflight(&self.engine.doc, &o).len());
+                self.preflight_n = (now, curvexa_io::press::preflight(&self.engine.doc, &o));
             }
             sep(ui);
-            let (n, c) = match self.preflight_n.1 {
-                0 => ("No issues".to_string(), Color32::from_rgb(0x3C, 0xB3, 0x71)),
-                1 => ("1 preflight issue".to_string(), Color32::from_rgb(0xE5, 0xA0, 0x2D)),
-                n => (format!("{n} preflight issues"), Color32::from_rgb(0xE5, 0xA0, 0x2D)),
+            // The print check: problems (errors, warnings) in amber or red; notes (objects off the
+            // page, on hidden layers ...) in grey, since they need no action. Hover lists them all.
+            use curvexa_io::press::Severity;
+            let issues = &self.preflight_n.1;
+            let count = |s: Severity| issues.iter().filter(|i| i.severity == s).count();
+            let (errors, warnings, notes) = (count(Severity::Error), count(Severity::Warning), issues.len() - count(Severity::Error) - count(Severity::Warning));
+            let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+            let (label, colour) = if errors > 0 {
+                (format!("Print check: {}", plural(errors + warnings, "problem")), Color32::from_rgb(0xE5, 0x48, 0x4D))
+            } else if warnings > 0 {
+                (format!("Print check: {}", plural(warnings, "warning")), Color32::from_rgb(0xE5, 0xA0, 0x2D))
+            } else if notes > 0 {
+                (format!("Print check: {}", plural(notes, "note")), MUTED)
+            } else {
+                ("Print check: OK".to_string(), Color32::from_rgb(0x3C, 0xB3, 0x71))
             };
-            if ui.add(egui::Button::new(egui::RichText::new(format!("\u{25CF} {n}")).size(11.5).color(c)).small().frame(false)).on_hover_text("Preflight: click to see the issues").clicked() {
-                self.press = Some(press_ui::PressDialog::new());
+            let details = if issues.is_empty() {
+                "Nothing that would stop this drawing printing well.".to_string()
+            } else {
+                let lines: Vec<String> = issues
+                    .iter()
+                    .map(|i| {
+                        let kind = match i.severity {
+                            Severity::Error => "Problem",
+                            Severity::Warning => "Warning",
+                            _ => "Note",
+                        };
+                        format!("{kind} (page {}): {}", i.page + 1, i.message)
+                    })
+                    .collect();
+                lines.join("\n") + "\n\nClick to select the objects concerned; File > Export for Print shows the full check."
+            };
+            let resp = ui.add(egui::Button::new(egui::RichText::new(format!("\u{25CF} {label}")).size(11.5).color(colour)).small().frame(false)).on_hover_text(details);
+            if resp.clicked() {
+                // The objects the first finding is about, on its page, selected to look at.
+                match issues.iter().find(|i| !i.ids.is_empty()) {
+                    Some(i) => {
+                        self.page = i.page;
+                        self.sel = i.ids.clone();
+                        self.status = i.message.clone();
+                    }
+                    None if !issues.is_empty() => self.press = Some(press_ui::PressDialog::new()),
+                    None => {}
+                }
             }
             // The selection's fill and outline, as CorelDRAW shows them at the right.
             if let Some((fill, stroke)) = chips {
@@ -3209,6 +3372,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        ui_style::set_centre(ctx.content_rect().center());
         screenshot_tick(&ctx);
         self.poll_open(&ctx);
         self.poll_trace(&ctx);
@@ -3242,7 +3406,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.confirm_discard() {
                 // A normal close: no recovery needed next time.
-                files_ui::clear_backup();
+                files_ui::closing();
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }

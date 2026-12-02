@@ -162,6 +162,9 @@ pub(crate) const ACCENT: Color32 = Color32::from_rgb(0, 120, 215);
 const GUIDE: Color32 = Color32::from_rgb(40, 40, 255);
 /// Ruler thickness in screen points.
 const RULER: f32 = 18.0;
+
+/// The zoom at which the page shows at its real size (points to screen pixels, 96 per inch).
+pub const ACTUAL_ZOOM: f64 = 96.0 / 72.0;
 /// Snap distance in screen points.
 pub const SNAP: f64 = 8.0;
 
@@ -264,6 +267,11 @@ impl App {
             ui.ctx().set_cursor_icon(icon);
         }
         let rect = resp.rect;
+        // A resized window (maximised, say) fits the page again, as long as the view is still the
+        // fitted one: once the user zooms or scrolls, their view is kept.
+        if rect.size() != self.canvas_size && self.fitted == Some((self.zoom, self.pan)) {
+            self.fit = true;
+        }
         self.canvas_size = rect.size();
         let page = &self.engine.doc.pages[self.page];
         if self.fit && rect.width() > 50.0 {
@@ -271,6 +279,7 @@ impl App {
             self.zoom = ((w - 60.0) / page.width).min((h - 60.0) / page.height).max(0.01);
             self.pan = egui::vec2(((w - page.width * self.zoom) / 2.0) as f32, ((h - page.height * self.zoom) / 2.0) as f32);
             self.fit = false;
+            self.fitted = Some((self.zoom, self.pan));
         }
 
         // Pen pressure, when the system reports it (pens arrive as touches with a force).
@@ -283,13 +292,25 @@ impl App {
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
         self.cursor = pointer.map(|p| self.to_page(rect, p));
         if let Some(hp) = resp.hover_pos() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-            if scroll != 0.0 {
-                // Zoom about the cursor.
-                let new = (self.zoom * (scroll as f64 * 0.0025).exp()).clamp(0.01, 256.0);
+            // Ctrl+wheel and touchpad pinches arrive as a zoom factor; plain wheel and two-finger
+            // touchpad movement as a scroll (Shift+wheel sideways).
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
+            let zoom_by = |app: &mut Self, factor: f64| {
+                // Zoom about the pointer.
+                let new = (app.zoom * factor).clamp(0.01, 256.0);
                 let rel = hp - rect.min;
-                self.pan = rel - (rel - self.pan) * (new / self.zoom) as f32;
-                self.zoom = new;
+                app.pan = rel - (rel - app.pan) * (new / app.zoom) as f32;
+                app.zoom = new;
+            };
+            if pinch != 1.0 {
+                zoom_by(self, pinch as f64);
+            }
+            if scroll != egui::Vec2::ZERO {
+                if self.wheel_zooms {
+                    zoom_by(self, (scroll.y as f64 * 0.0025).exp());
+                } else {
+                    self.pan += scroll;
+                }
             }
         }
         if resp.dragged_by(PointerButton::Middle) {
@@ -310,6 +331,22 @@ impl App {
         // dockers), unless a drag is under way.
         if self.tool == Tool::ShapeBuilder && !resp.hovered() && !matches!(self.drag, Drag::Freehand(_)) {
             self.shaping.builder_hint.1.clear();
+        }
+        // Right-click menu, for the tools that do not use the right button themselves (the pen
+        // tools finish a curve with it; Interactive Fill removes a colour stop).
+        let pen = matches!(self.tool, Tool::Bezier | Tool::Pen | Tool::Polyline | Tool::BSpline | Tool::InteractiveFill);
+        if !pen {
+            if resp.secondary_clicked() {
+                // The object under the pointer is what the menu acts on (unless it is already selected).
+                if let Some(p) = self.cursor {
+                    if let Some(id) = self.engine.doc.pages[self.page].hit(p, 4.0 / self.zoom) {
+                        if !self.sel.contains(&id) {
+                            self.sel = vec![id];
+                        }
+                    }
+                }
+            }
+            resp.context_menu(|ui| self.canvas_menu(ui));
         }
         if let Some(p) = self.cursor {
             self.handle_tool(ui, &resp, rect, p);
@@ -386,6 +423,55 @@ impl App {
         self.draw_text_edit(&painter, self.view(rect));
         self.node_overlay(&painter, self.view(rect));
         self.rulers(&painter, rect);
+        self.scrollbars(ui, rect);
+    }
+
+    /// Scroll bars along the bottom and right of the canvas. The scrollable extent is the page
+    /// with half a window of room round it (and whatever is in view); the thumb shows the window.
+    fn scrollbars(&mut self, ui: &egui::Ui, rect: ERect) {
+        const BAR: f32 = 10.0;
+        let page = &self.engine.doc.pages[self.page];
+        let origin = rect.min + self.pan;
+        let sheet = ERect::from_min_size(origin, egui::vec2((page.width * self.zoom) as f32, (page.height * self.zoom) as f32));
+        let view = ERect::from_min_max(rect.min + egui::vec2(RULER, RULER), rect.max - egui::vec2(BAR, BAR));
+        let total = sheet.expand2(view.size() * 0.5).union(view);
+        let tracks = [
+            (ERect::from_min_max(egui::pos2(view.min.x, rect.max.y - BAR), egui::pos2(view.max.x, rect.max.y)), 0usize),
+            (ERect::from_min_max(egui::pos2(rect.max.x - BAR, view.min.y), egui::pos2(rect.max.x, view.max.y)), 1usize),
+        ];
+        let bg = crate::ui_style::LINE.gamma_multiply(0.35);
+        for (track, axis) in tracks {
+            let (t0, t1, v0, v1, len) = if axis == 0 {
+                (total.min.x, total.max.x, view.min.x, view.max.x, track.width())
+            } else {
+                (total.min.y, total.max.y, view.min.y, view.max.y, track.height())
+            };
+            let span = (t1 - t0).max(1.0);
+            let (a, b) = ((v0 - t0) / span * len, (v1 - t0) / span * len);
+            let thumb = if axis == 0 {
+                ERect::from_min_max(egui::pos2(track.min.x + a, track.min.y + 2.0), egui::pos2(track.min.x + b, track.max.y - 2.0))
+            } else {
+                ERect::from_min_max(egui::pos2(track.min.x + 2.0, track.min.y + a), egui::pos2(track.max.x - 2.0, track.min.y + b))
+            };
+            let id = ui.scope_id().with(("canvas_scroll", axis));
+            let resp = ui.interact(track, id, Sense::click_and_drag());
+            ui.painter().rect_filled(track, 0.0, bg);
+            let hot = resp.hovered() || resp.dragged();
+            ui.painter().rect_filled(thumb, 4.0, if hot { crate::ui_style::MUTED } else { crate::ui_style::MUTED.gamma_multiply(0.6) });
+            // Dragging the thumb moves the view by the same share of the extent.
+            let scale = span / len;
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                if axis == 0 { self.pan.x -= d.x * scale } else { self.pan.y -= d.y * scale }
+            } else if resp.clicked() {
+                // A click on the track jumps a window's width towards it.
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let (at, lo, hi, page_len) = if axis == 0 { (p.x, thumb.min.x, thumb.max.x, view.width()) } else { (p.y, thumb.min.y, thumb.max.y, view.height()) };
+                    let step = if at < lo { page_len } else if at > hi { -page_len } else { 0.0 };
+                    if axis == 0 { self.pan.x += step } else { self.pan.y += step }
+                }
+            }
+        }
     }
 
     fn handle_tool(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: ERect, p: Point) {
@@ -1338,6 +1424,81 @@ impl App {
     }
 
     /// Zooms by `k` keeping page point `p` where it is on screen.
+    /// The canvas's right-click menu: the everyday commands for the selection (or for the page).
+    fn canvas_menu(&mut self, ui: &mut egui::Ui) {
+        let has = !self.sel.is_empty();
+        let item = |ui: &mut egui::Ui, on: bool, label: &str| ui.add_enabled(on, egui::Button::new(label)).clicked();
+        if item(ui, has, "Cut            Ctrl+X") {
+            self.copy();
+            self.delete_selection();
+        }
+        if item(ui, has, "Copy           Ctrl+C") {
+            self.copy();
+        }
+        if item(ui, true, "Paste          Ctrl+V") {
+            self.paste();
+        }
+        if item(ui, has, "Duplicate      Ctrl+D") {
+            self.duplicate();
+        }
+        if item(ui, has, "Delete         Del") {
+            self.delete_selection();
+        }
+        ui.separator();
+        if item(ui, self.sel.len() > 1, "Group          Ctrl+G") {
+            self.group();
+        }
+        let grouped = self.sel.iter().any(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Group(_))));
+        if item(ui, grouped, "Ungroup        Ctrl+U") {
+            self.ungroup();
+        }
+        if item(ui, has, "Convert to Curves  Ctrl+Q") {
+            self.to_curves();
+        }
+        ui.add_enabled_ui(has, |ui| {
+            ui.menu_button("Order", |ui| {
+                for (label, what) in [("To Front of Page   Ctrl+Home", 0u8), ("To Back of Page    Ctrl+End", 1), ("Forward One        Ctrl+PgUp", 2), ("Back One           Ctrl+PgDn", 3)] {
+                    if ui.button(label).clicked() {
+                        self.reorder(what);
+                    }
+                }
+            });
+        });
+        let locked = has && self.sel.iter().all(|&id| self.engine.doc.find(id).is_some_and(|s| s.locked));
+        if item(ui, has, if locked { "Unlock" } else { "Lock" }) {
+            let cmd = self.each(|id| Command::SetLocked { id, locked: !locked });
+            self.apply(cmd);
+        }
+        ui.separator();
+        if has {
+            if item(ui, true, "Zoom to Selection   Shift+F2") {
+                self.zoom_to_selection();
+            }
+        } else {
+            if item(ui, true, "Select All          Ctrl+A") {
+                self.sel = self.engine.doc.pages[self.page].inside(Rect::new(-1e9, -1e9, 1e9, 1e9));
+            }
+            if item(ui, true, "Zoom to Page        Shift+F4") {
+                self.fit = true;
+            }
+        }
+    }
+
+    /// Zooms by `k` about the middle of the window (menu and keyboard zoom).
+    pub fn zoom_centre(&mut self, k: f64) {
+        let c = self.canvas_size / 2.0;
+        let mid = Point::new(((c.x - self.pan.x) as f64) / self.zoom, ((c.y - self.pan.y) as f64) / self.zoom);
+        self.zoom_at(mid, k);
+    }
+
+    /// View > Zoom to Selection: the selected objects fill the window.
+    pub fn zoom_to_selection(&mut self) {
+        match self.engine.doc.bbox_of(&self.sel) {
+            Some(b) => self.zoom_box(Point::new(b.x0, b.y0), Point::new(b.x1, b.y1), false),
+            None => self.status = "Select something to zoom to".into(),
+        }
+    }
+
     fn zoom_at(&mut self, p: Point, k: f64) {
         let new = (self.zoom * k).clamp(0.01, 256.0);
         self.pan += egui::vec2((p.x * (self.zoom - new)) as f32, (p.y * (self.zoom - new)) as f32);

@@ -105,7 +105,7 @@ impl App {
         }
         let mut open = true;
         let (mut export, mut pick) = (false, None);
-        egui::Window::new("Export for Print").collapsible(false).resizable(true).default_width(460.0).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Export for Print").collapsible(false).resizable(true).default_width(460.0).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Print style");
                 let mut chosen = None;
