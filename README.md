@@ -29,7 +29,7 @@ A free, open-source vector illustration and page-layout application written in R
 
 | System | Download |
 |---|---|
-| Windows 10/11 (64-bit) | [Installer (.exe)](https://github.com/kishangeo/curvexa/releases/latest/download/Curvexa-Windows-x64-setup.exe) |
+| Windows 10/11 (64-bit) | [Installer (.exe)](https://github.com/kishangeo/curvexa/releases/latest/download/Curvexa-Windows-x64-setup.exe) · [Microsoft Store](https://apps.microsoft.com/detail/9P5H33Q976ZT) |
 | macOS 11+ (Apple silicon) | [.dmg](https://github.com/kishangeo/curvexa/releases/latest/download/Curvexa-macOS-AppleSilicon.dmg) |
 | macOS 11+ (Intel) | [.dmg](https://github.com/kishangeo/curvexa/releases/latest/download/Curvexa-macOS-Intel.dmg) |
 | Linux (x86_64) | [AppImage](https://github.com/kishangeo/curvexa/releases/latest/download/Curvexa-Linux-x86_64.AppImage) · [.deb](https://github.com/kishangeo/curvexa/releases/latest/download/Curvexa-Linux-amd64.deb) |
