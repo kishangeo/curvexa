@@ -105,7 +105,7 @@ impl App {
         let mut mode = self.colour.mode;
         ui.radio_value(&mut mode, ViewMode::Normal, "Enhanced (screen colours)");
         ui.radio_value(&mut mode, ViewMode::Proof, "Proof Colours (press profile)");
-        ui.radio_value(&mut mode, ViewMode::Overprint, "Overprint Preview");
+        ui.radio_value(&mut mode, ViewMode::Overprint, "Simulate Overprints");
         ui.menu_button("Plate", |ui| {
             for p in plates(&self.engine.doc) {
                 ui.radio_value(&mut mode, ViewMode::Plate(p), p.name(&self.engine.doc));

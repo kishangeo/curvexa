@@ -128,6 +128,78 @@ mod imp {
 
 pub use imp::{add, check, ignore, language};
 
+/// Simple grammar rules, checked on every system: "a" or "an" before the wrong sound, a sentence
+/// that starts with a small letter, two spaces in a row, and a space before punctuation.
+pub fn grammar(text: &str) -> Vec<Miss> {
+    let c: Vec<char> = text.chars().collect();
+    let word_at = |i: usize| -> String { c[i..].iter().take_while(|ch| ch.is_alphabetic() || **ch == '\'').collect() };
+    let miss = |start: usize, len: usize, fix: String| Miss { start, len, word: c[start..start + len].iter().collect(), suggestions: vec![fix], delete: false };
+    let mut out = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        let starts_word = c[i].is_alphabetic() && (i == 0 || !(c[i - 1].is_alphabetic() || c[i - 1] == '\''));
+        if starts_word {
+            let w = word_at(i);
+            let n = w.chars().count();
+            // "a" or "an" against the word after it.
+            let low = w.to_lowercase();
+            if (low == "a" || low == "an") && c.get(i + n) == Some(&' ') {
+                let next = word_at(i + n + 1);
+                let nl = next.to_lowercase();
+                let spelled = next.chars().count() > 1 && next.chars().all(char::is_uppercase);
+                let vowel_sound = match nl.chars().next() {
+                    Some('a' | 'e' | 'i' | 'o') => !["one", "once", "eu", "ew"].iter().any(|p| nl.starts_with(p)),
+                    Some('u') => !["uni", "use", "usu", "uti", "ura", "uro", "ubi", "uk"].iter().any(|p| nl.starts_with(p)),
+                    Some('h') => ["hour", "honest", "honor", "honour", "heir"].iter().any(|p| nl.starts_with(p)),
+                    _ => false,
+                };
+                if !nl.is_empty() && !spelled && nl.chars().count() > 1 && vowel_sound != (low == "an") {
+                    let fix = if vowel_sound { "an" } else { "a" };
+                    out.push(miss(i, n, if w.starts_with('A') { fix.replacen('a', "A", 1) } else { fix.to_string() }));
+                }
+            }
+            // A sentence starting with a small letter.
+            let mut k = i;
+            while k > 0 && c[k - 1] == ' ' {
+                k -= 1;
+            }
+            if k < i && k > 0 && matches!(c[k - 1], '.' | '?' | '!') && c[i].is_lowercase() {
+                let before: String = c[..k - 1].iter().rev().take_while(|ch| ch.is_alphanumeric() || **ch == '.').collect::<Vec<_>>().into_iter().rev().collect();
+                let short = ["e.g", "i.e", "etc", "vs", "fig", "al", "cf", "ca", "no", "dr", "mr", "mrs", "ms", "prof", "st", "approx", "eq", "ref"];
+                if !(before.chars().count() <= 1 || before.contains('.') || before.chars().all(|ch| ch.is_numeric()) || short.contains(&before.to_lowercase().as_str())) {
+                    let mut fixed: String = c[i].to_uppercase().collect();
+                    fixed.extend(w.chars().skip(1));
+                    out.push(miss(i, n, fixed));
+                }
+            }
+            i += n.max(1);
+            continue;
+        }
+        if c[i] == ' ' && c.get(i + 1) == Some(&' ') {
+            let n = c[i..].iter().take_while(|ch| **ch == ' ').count();
+            out.push(miss(i, n, " ".into()));
+            i += n;
+            continue;
+        }
+        if c[i] == ' ' && i > 0 && c[i - 1].is_alphanumeric() && matches!(c.get(i + 1), Some(',' | '.' | ';' | ':' | '?' | '!')) && c.get(i + 2).is_none_or(|ch| ch.is_whitespace()) {
+            out.push(miss(i, 2, c[i + 1].to_string()));
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    #[test]
+    fn grammar_rules_flag_and_fix() {
+        let m = super::grammar("It was a iron meteorite. it fell in an hour  near an university , e.g. on ice. A MRI scan.");
+        let got: Vec<(&str, &str)> = m.iter().map(|m| (m.word.as_str(), m.suggestions[0].as_str())).collect();
+        assert_eq!(got, vec![("a", "an"), ("it", "It"), ("  ", " "), ("an", "a"), (" ,", ",")]);
+        assert!(super::grammar("An hour, a user, an apple. The end, e.g. this one. Fig. 2 shows it.").is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     #[test]

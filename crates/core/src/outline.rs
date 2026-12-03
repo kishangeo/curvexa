@@ -76,6 +76,19 @@ pub struct Stroke {
     pub start_arrow: Option<Arrow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_arrow: Option<Arrow>,
+    /// The outline lies behind the fill, so only its outer half shows.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub behind: bool,
+    /// The width follows the object when it is scaled.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub scale: bool,
+    /// Mitered corners sharper than this many degrees are cut off (0 = CorelDRAW's 5 degrees).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub miter: f64,
+    /// A flat (calligraphic) nib: its thickness as a part of the width (0..1) and its angle
+    /// in degrees, anticlockwise. None is the round nib.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nib: Option<(f64, f64)>,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -84,7 +97,17 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 
 impl Stroke {
     pub fn solid(color: Color, width: f64) -> Stroke {
-        Stroke { color, width, dash: vec![], cap: Cap::Butt, join: Join::Miter, start_arrow: None, end_arrow: None }
+        Stroke { color, width, dash: vec![], cap: Cap::Butt, join: Join::Miter, start_arrow: None, end_arrow: None, behind: false, scale: false, miter: 0.0, nib: None }
+    }
+
+    /// The miter limit in degrees (CorelDRAW's default is 5).
+    pub fn miter_degrees(&self) -> f64 {
+        if self.miter > 0.0 { self.miter } else { 5.0 }
+    }
+
+    /// The miter limit as renderers, PostScript and PDF take it: the longest spike, in line widths.
+    pub fn miter_ratio(&self) -> f64 {
+        1.0 / (self.miter_degrees().to_radians() / 2.0).sin().max(0.01)
     }
 
     /// Dash lengths in points (a hairline dashes as if 1 pt wide), or empty.

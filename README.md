@@ -6,9 +6,9 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24713830.svg)](https://doi.org/10.5281/zenodo.24713830)
 
-Author: Kishan Tiwari ([kishantiwari@iitkgp.ac.in](mailto:kishantiwari@iitkgp.ac.in))
+Author: [Kishan Tiwari](https://kishangeo.github.io/) ([kishantiwari@iitkgp.ac.in](mailto:kishantiwari@iitkgp.ac.in))
 
-A free, open-source vector illustration and page-layout application written in Rust, for Windows, macOS and Linux. Draw logos, posters, diagrams, packaging and multi-page documents; open the CorelDRAW (`.cdr`) and CMX files you already have; and send print-ready PDFs to press. It runs offline: no account, no ads, no tracking.
+A free, open-source vector illustration and page-layout application written in Rust, for Windows, macOS and Linux. Draw logos, posters, diagrams, packaging and multi-page documents; open the `.cdr` and `.cmx` files you already have; and send print-ready PDFs to press. It runs offline: no account, no ads, no tracking.
 
 **Website:** <https://curvexa.vercel.app/> · **Download:** <https://curvexa.vercel.app/download> · **Licence:** [MIT](LICENSE)
 
@@ -22,7 +22,7 @@ A free, open-source vector illustration and page-layout application written in R
 - **Text:** artistic and paragraph text, columns, text on a path, drop caps, tabs, OpenType features, spell check and a thesaurus.
 - **Bitmaps:** tracing into vectors, colour adjustments with live previews, more than 30 effects.
 - **Print:** PDF and PDF/X-4 with bleed, crop marks, overprint, trapping and imposition; real, searchable text with subset embedded fonts; live preflight.
-- **Files:** opens CorelDRAW (.cdr), CMX, SVG, PDF, AI, EPS, DXF, Visio, Photoshop, EMF/WMF, CGM and common images; exports CDR, CMX, PDF, SVG, EPS, DXF, PNG, JPEG, TIFF, HPGL and G-code.
+- **Files:** opens CDR (.cdr), CMX, SVG, PDF, AI, EPS, DXF, Visio, Photoshop, EMF/WMF, CGM and common images; exports CDR, CMX, PDF, SVG, EPS, DXF, PNG, JPEG, TIFF, HPGL and G-code.
 - **Speed:** a command palette (Ctrl+Shift+P), Rhai scripting, macros and plugins, automatic backups and crash recovery.
 
 ## Download
@@ -54,7 +54,7 @@ Drawings are saved as `.cvx` files: a ZIP holding the document as JSON (`documen
 
 - `crates/core` — document model, commands, undo, geometry and every live effect; barcodes and QR codes, dimensions, connectors and symmetry (`technical.rs`), CutContour, box dielines and nesting (`cutting.rs`), perspective (`perspective.rs`), 3D revolve and OBJ export (`revolve.rs`)
 - `crates/render` — CPU renderer (tiny-skia) for the canvas and PNG export
-- `crates/io` — SVG, PDF, PostScript/EPS, DXF, HPGL and Illustrator export; CorelDRAW import and export (via TraceDraw's reader and writer)
+- `crates/io` — SVG, PDF, PostScript/EPS, DXF, HPGL and Illustrator export; CDR import and export (via TraceDraw's reader and writer)
 - `crates/trace` — bitmap tracing (outline and centreline) and bitmap tools (colour modes, dithers, adjustments, effects, resampling, masks)
 - `crates/script` — Rhai scripting, macros and plugins; optional AI Draw (`ai.rs`, with your own Anthropic API key: Claude writes a script you review before it runs)
 - `apps/desktop` — the editor (egui); `apps/cli` — the command-line renderer and converter
@@ -62,7 +62,7 @@ Drawings are saved as `.cvx` files: a ZIP holding the document as JSON (`documen
 - `assets` — the logo and app icons
 - `packaging` — installers: icons, the Microsoft Store package (`msix/`) and the Windows installer script (`nsis/`); `packaging/store/demo` holds the drawings the release checks open
 - `website` — the project website (static HTML and CSS)
-- `third_party/tracedraw` — TraceDraw's CorelDRAW reader, with a patch so named spot colours (PANTONE and others) import as spot inks
+- `third_party/tracedraw` — TraceDraw's CDR reader, with a patch so named spot colours (PANTONE and others) import as spot inks
 
 Installers for every system are built, installed and launch-checked by `.github/workflows/release.yml` on each `v*` tag.
 
@@ -80,4 +80,4 @@ If Curvexa helps your work, please cite it; the citation details are in [CITATIO
 
 ## Licence
 
-Curvexa is released under the [MIT licence](LICENSE). The CorelDRAW reader in `third_party/tracedraw` keeps its own licence (MIT or Apache 2.0; see the licence files there).
+Curvexa is released under the [MIT licence](LICENSE). The CDR reader in `third_party/tracedraw` keeps its own licence (MIT or Apache 2.0; see the licence files there).

@@ -21,7 +21,9 @@ pub struct Props {
 }
 
 impl Props {
-    const ALL: Props = Props { fill: true, outline: true, effects: true };
+    pub const ALL: Props = Props { fill: true, outline: true, effects: true };
+    /// The Color Eyedropper: the fill alone.
+    pub const COLOUR: Props = Props { fill: true, outline: false, effects: false };
 
     /// `to` with the chosen properties of `from`.
     pub fn onto(self, from: &Shape, to: &Shape) -> Shape {
@@ -61,6 +63,8 @@ pub struct SpellDialog {
 }
 
 pub struct EditState {
+    /// Step and Repeat window: copies, horizontal and vertical offset (mm).
+    pub step: Option<(u32, f64, f64)>,
     pub history: bool,
     pub find: Option<FindDialog>,
     pub styles: bool,
@@ -88,6 +92,10 @@ pub struct EditState {
     pub eraser_mm: f64,
     pub join_mm: f64,
     pub smart_guides: bool,
+    /// Align and Distribute: line up with the page edges, not the last selected object.
+    pub align_page: bool,
+    /// Selection groups: Ctrl+1..9 keeps the selection, Alt+1..9 selects it again.
+    pub sel_groups: [Vec<curvexa_core::ShapeId>; 9],
     /// Alignment lines to show while dragging (page space).
     pub smart_lines: Vec<(Point, Point)>,
 }
@@ -95,6 +103,7 @@ pub struct EditState {
 impl Default for EditState {
     fn default() -> Self {
         EditState {
+            step: None,
             history: false,
             find: None,
             styles: false,
@@ -117,26 +126,16 @@ impl Default for EditState {
             eraser_mm: 3.0,
             join_mm: 0.5,
             smart_guides: true,
+            align_page: false,
+            sel_groups: Default::default(),
             smart_lines: vec![],
         }
     }
 }
 
-/// CMYK percentages of a colour (spot colours as their process stand-in).
-fn cmyk_of(c: Color) -> [f64; 4] {
-    match c.process() {
-        Color::Cmyk { c, m, y, k } => [c, m, y, k],
-        Color::Rgb { r, g, b } => {
-            let k = 1.0 - r.max(g).max(b);
-            if k >= 1.0 { [0.0, 0.0, 0.0, 1.0] } else { [(1.0 - r - k) / (1.0 - k), (1.0 - g - k) / (1.0 - k), (1.0 - b - k) / (1.0 - k), k] }
-        }
-        Color::Spot { .. } => unreachable!(),
-    }
-}
-
 /// A swatch and four CMYK fields; true when changed.
 pub fn cmyk_edit(ui: &mut egui::Ui, c: &mut Color) -> bool {
-    let mut v = cmyk_of(*c).map(|x| (x * 100.0).round());
+    let mut v = crate::colour::cmyk_of(*c).map(|x| (x * 100.0).round());
     let mut changed = false;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 14.0), Sense::hover());
@@ -180,6 +179,9 @@ impl App {
             self.edit.copy_from = Some(Props::ALL);
             self.status = "Click the object to copy properties from (Esc cancels)".into();
         }
+        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Step and Repeat...")).on_hover_text("Several copies of the selection, each a set distance from the one before").clicked() {
+            self.edit.step.get_or_insert((3, 10.0, 0.0));
+        }
         ui.separator();
         ui.menu_button("Select All", |ui| {
             let page = &self.engine.doc.pages[self.page];
@@ -189,6 +191,10 @@ impl App {
             }
             if ui.button("Text").clicked() {
                 self.sel = first_text(&self.engine.doc, &all);
+            }
+            if ui.button("Nodes").on_hover_text("Every node of the selected curves, with the Shape tool (Ctrl+A while it is in use)").clicked() {
+                self.set_tool(Tool::Shape);
+                self.select_all_nodes();
             }
             if ui.button("Curves").clicked() {
                 self.sel = all.iter().copied().filter(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Path(_)))).collect();
@@ -353,7 +359,7 @@ impl App {
     }
 
     pub fn palette_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Open Palette...").on_hover_text("CorelDRAW XML palettes (.xml) and GIMP/Inkscape palettes (.gpl)").clicked() {
+        if ui.button("Open Palette...").on_hover_text("XML palettes (.xml) and GIMP/Inkscape palettes (.gpl)").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("Palettes", &["xml", "gpl"]).pick_file() {
                 match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| edit::read_palette(&s)) {
                     Ok(cols) => {
@@ -365,9 +371,14 @@ impl App {
                 }
             }
         }
-        if ui.add_enabled(self.edit.palette.is_some(), egui::Button::new("Save Palette As...")).on_hover_text("As a CorelDRAW XML palette").clicked() {
+        if ui.add_enabled(self.edit.palette.is_some(), egui::Button::new("Save Palette As...")).on_hover_text("As an XML palette").clicked() {
             if let Some((name, cols)) = &self.edit.palette {
-                if let Some(p) = rfd::FileDialog::new().add_filter("CorelDRAW palette", &["xml"]).set_file_name(format!("{name}.xml")).save_file() {
+                // Palettes saved in Curvexa's own palette folder are listed in the palette menu.
+                let mut dialog = rfd::FileDialog::new().add_filter("XML palette", &["xml"]).set_file_name(format!("{name}.xml"));
+                if let Some(dir) = crate::colour::user_palettes().filter(|d| std::fs::create_dir_all(d).is_ok()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(p) = dialog.save_file() {
                     if let Err(e) = std::fs::write(&p, edit::write_palette(name, cols)) {
                         self.status = e.to_string();
                     }
@@ -384,13 +395,12 @@ impl App {
         }
         if ui.button("Palette Editor...").clicked() {
             if self.edit.palette.is_none() {
-                let cols = crate::PALETTE.iter().map(|&(n, c, m, y, k)| (n.to_string(), Color::cmyk(c / 100.0, m / 100.0, y / 100.0, k / 100.0))).collect();
-                self.edit.palette = Some(("My palette".into(), cols));
+                self.edit.palette = Some(("My palette".into(), crate::colour::default_palette().clone()));
             }
             self.edit.palette_editor = true;
         }
         if ui.add_enabled(self.edit.palette.is_some(), egui::Button::new("Default Palette")).clicked() {
-            self.edit.palette = None;
+            self.choose_palette(crate::colour::BUILTIN[0]);
         }
     }
 
@@ -398,16 +408,40 @@ impl App {
     pub fn palette_colours(&self) -> Vec<(String, Color)> {
         match &self.edit.palette {
             Some((_, cols)) => cols.clone(),
-            None => crate::PALETTE
-                .iter()
-                .map(|&(n, c, m, y, k)| (format!("{n}  C{c} M{m} Y{y} K{k}"), Color::cmyk(c / 100.0, m / 100.0, y / 100.0, k / 100.0)))
-                .collect(),
+            None => crate::colour::default_palette().clone(),
         }
     }
 
     /// Click with Copy Properties From pending, or the eyedropper.
     /// Returns true when it used the click.
     pub fn edit_click(&mut self, p: Point, tol: f64, shift: bool) -> bool {
+        if std::mem::take(&mut self.extras.copy_clip) {
+            // Copy PowerClip From: each selected object becomes a frame holding copies of the clicked
+            // PowerClip's contents, placed in it as they sit in theirs (centre on centre).
+            let doc = &self.engine.doc;
+            let src = doc.pages[self.page].hit(p, tol).and_then(|id| doc.find(id)).cloned();
+            let Some((src, Geometry::Clip { contents, .. })) = src.as_ref().map(|s| (s, &s.geometry)) else {
+                self.status = "That is not a PowerClip; nothing copied".into();
+                return true;
+            };
+            let Some(from) = doc.bbox_of(&[src.id]).map(|b| b.center()) else { return true };
+            let mut first = true;
+            for target in self.sel.clone().into_iter().filter(|&t| t != src.id) {
+                let (Some(to), Some((page, layer))) = (self.engine.doc.bbox_of(&[target]), self.locate(target)) else { continue };
+                let shift = Affine::translate(to.center() - from) * src.transform;
+                let copies = contents.iter().map(|k| Command::AddShape { page, layer, shape: Shape { id: 0, transform: shift * k.transform, ..k.clone() } }).collect();
+                // One undo step for the whole command.
+                let ids = if first { self.apply(Command::Batch(copies)) } else { self.engine.amend(Command::Batch(copies)).unwrap_or_default() };
+                first = false;
+                if let Err(e) = self.engine.amend(Command::PlaceInside { frame: target, contents: ids }) {
+                    self.status = e;
+                }
+            }
+            if !first {
+                self.status = "The PowerClip's contents were copied into the selection".into();
+            }
+            return true;
+        }
         if let Some(props) = self.edit.copy_from {
             self.edit.copy_from = None;
             let Some(src) = self.engine.doc.pages[self.page].hit(p, tol).and_then(|id| self.engine.doc.find(id)).cloned() else {
@@ -442,6 +476,13 @@ impl App {
                 }
                 true
             }
+            // The Callout tool: the drag gave the tip and the bend, this click is where the text goes.
+            Tool::Dimension if self.edit.three.is_some() => {
+                let (a, b) = self.edit.three.take().unwrap();
+                let shape = self.three_point(a, b, self.snap(p, &[]));
+                self.add_three(shape);
+                true
+            }
             _ => false,
         }
     }
@@ -450,6 +491,11 @@ impl App {
         match self.tool {
             Tool::Rect3 => edit::three_point_rect(a, b, c),
             Tool::Ellipse3 => edit::three_point_ellipse(a, b, c),
+            Tool::Dimension => {
+                use curvexa_core::technical::{Anchor, DimKind, Dimension};
+                let d = Dimension::new(DimKind::Callout, vec![self.anchor_at(a), Anchor::free(b), Anchor::free(c)]);
+                Shape::new(Geometry::Dimension(Box::new(d)), Affine::IDENTITY)
+            }
             _ => edit::three_point_curve(a, b, c),
         }
     }
@@ -481,7 +527,7 @@ impl App {
         let doc = &self.engine.doc;
         // Plain shapes and curves only (as the Eraser): bitmaps, text, dimensions and live
         // effects would be flattened into a curve and lose what they are.
-        let usable = |s: &curvexa_core::Shape| !s.locked && !s.hidden && matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_));
+        let usable = |s: &curvexa_core::Shape| !s.locked && !s.hidden && matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_));
         if self.sel.is_empty() {
             doc.pages[self.page].layers[self.layer].shapes.iter().filter(|s| usable(s)).cloned().collect()
         } else {
@@ -655,7 +701,43 @@ impl App {
         out
     }
 
+    /// Edit > Step and Repeat: copies of the selection, each offset from the one before.
+    fn step_window(&mut self, ctx: &egui::Context) {
+        let Some((mut n, mut dx, mut dy)) = self.edit.step.take() else { return };
+        let (mut open, mut go) = (true, false);
+        crate::ui_style::window("Step and Repeat").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            egui::Grid::new("step").num_columns(2).show(ui, |ui| {
+                ui.label("Number of copies");
+                ui.add(DragValue::new(&mut n).range(1..=500));
+                ui.end_row();
+                ui.label("Horizontal offset");
+                ui.add(DragValue::new(&mut dx).speed(0.1).suffix(" mm"));
+                ui.end_row();
+                ui.label("Vertical offset");
+                ui.add(DragValue::new(&mut dy).speed(0.1).suffix(" mm")).on_hover_text("Positive is down the page, as Y is measured here");
+                ui.end_row();
+            });
+            go = ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Apply")).clicked();
+        });
+        if go {
+            let mut cmds = vec![];
+            for &id in &self.sel {
+                let (Some(s), Some((page, layer))) = (self.engine.doc.find(id), self.locate(id)) else { continue };
+                for k in 1..=n {
+                    let mut shape = s.clone();
+                    shape.transform = Affine::translate((dx * MM * k as f64, dy * MM * k as f64)) * shape.transform;
+                    cmds.push(Command::AddShape { page, layer, shape });
+                }
+            }
+            self.apply(Command::Batch(cmds));
+        }
+        if open {
+            self.edit.step = Some((n, dx, dy));
+        }
+    }
+
     pub fn edit_windows(&mut self, ctx: &egui::Context) {
+        self.step_window(ctx);
         self.history_window(ctx);
         self.find_window(ctx);
         self.styles_window(ctx);
@@ -1178,7 +1260,12 @@ fn spell_misses(s: Option<&Shape>) -> Result<Vec<crate::spell::Miss>, String> {
         }
     }
     back.push(plain.chars().count());
-    Ok(crate::spell::check(&clean)?
+    let mut found = crate::spell::check(&clean)?;
+    // Grammar rules, where the spelling checker has nothing to say about the same words.
+    let more: Vec<_> = crate::spell::grammar(&clean).into_iter().filter(|g| !found.iter().any(|m| m.start < g.start + g.len && g.start < m.start + m.len)).collect();
+    found.extend(more);
+    found.sort_by_key(|m| m.start);
+    Ok(found
         .into_iter()
         .map(|mut m| {
             let (a, b) = (back[m.start], back[m.start + m.len]);
@@ -1265,6 +1352,14 @@ mod tests {
         app.edit_click(Point::new(150.0, 130.0), 1.0, false);
         let b = app.engine.doc.bbox_of(&app.sel).unwrap();
         assert!((b.width() - 100.0).abs() < 1e-6 && (b.height() - 60.0).abs() < 1e-6, "{b:?}");
+        // The Callout tool: the drag gives the tip and the bend, the click where the text goes.
+        app.set_tool(Tool::Callout3);
+        app.edit.three = Some((Point::new(100.0, 300.0), Point::new(140.0, 260.0)));
+        app.edit_click(Point::new(200.0, 260.0), 1.0, false);
+        let Geometry::Dimension(d) = &app.engine.doc.find(app.sel[0]).unwrap().geometry else { panic!() };
+        assert_eq!(d.points.iter().map(|a| a.at).collect::<Vec<_>>(), vec![Point::new(100.0, 300.0), Point::new(140.0, 260.0), Point::new(200.0, 260.0)]);
+        let b = app.engine.doc.bbox_of(&app.sel).unwrap();
+        assert!(b.x0 < 101.0 && b.x1 > 200.0, "the leader and its text reach past the third point: {b:?}");
     }
 
     #[test]

@@ -262,8 +262,11 @@ impl Dimension {
             }
             DimKind::Callout => {
                 seg(&mut lines, a, b);
-                let right = b.x >= a.x;
-                let shoulder = b + Vec2::new(if right { 1.0 } else { -1.0 } * self.text_size, 0.0);
+                // Two points: a short level shoulder. Three (the callout as CorelDRAW draws it):
+                // the leader bends at the second and runs on to the third, where the text sits.
+                let third = (self.points.len() > 2).then(|| self.pt(2));
+                let right = third.map_or(b.x >= a.x, |c| c.x >= b.x);
+                let shoulder = third.unwrap_or(b + Vec2::new(if right { 1.0 } else { -1.0 } * self.text_size, 0.0));
                 seg(&mut lines, b, shoulder);
                 arrow(&mut heads, a, a - b);
                 at = shoulder + Vec2::new(if right { 2.0 } else { -2.0 }, self.text_size * 0.35);

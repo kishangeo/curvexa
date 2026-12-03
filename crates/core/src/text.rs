@@ -109,6 +109,8 @@ pub struct TextSpan {
     pub underline: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strike: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overline: bool,
 }
 
 pub(crate) fn is_zero(v: &f64) -> bool {
@@ -183,6 +185,12 @@ impl Align {
 /// Paragraph settings of a text object.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Para {
+    /// Break rules: no line starts with one of these characters (empty = no rule).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_start: String,
+    /// Break rules: no line ends with one of these characters.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_end: String,
     /// Tab stop positions from the line start (points), in order; past the
     /// last one, tabs fall on every [`TAB_STOP`]. Empty = every [`TAB_STOP`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -226,6 +234,12 @@ pub struct Para {
     /// Text fitted to a path (text-local space): glyphs sit along it, the baseline on the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_path: Option<OnPath>,
+    /// Text on a path mirrored: left to right (it runs back from the path's end) and
+    /// top to bottom (it hangs on the other side of the path).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_mirror_h: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path_mirror_v: bool,
     /// Only this many lines are drawn (0: all): the rest flows on into a linked frame.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub max_lines: usize,
@@ -269,17 +283,18 @@ impl OnPath {
 }
 
 /// The map taking a glyph centred at `x` on a straight baseline (y = 0) to its place along the path.
-fn along(samples: &[(kurbo::Point, f64)], offset: f64, x: f64) -> Affine {
+fn along(samples: &[(kurbo::Point, f64)], offset: f64, x: f64, mirror: (bool, bool)) -> Affine {
     if samples.len() < 2 {
         return Affine::IDENTITY;
     }
-    let s = x + offset;
+    let s = if mirror.0 { samples[samples.len() - 1].1 - x - offset } else { x + offset };
     // The segment holding `s` (the end ones carry on straight past the path's ends).
     let i = samples.partition_point(|p| p.1 < s).clamp(1, samples.len() - 1);
     let ((a, da), (b, db)) = (samples[i - 1], samples[i]);
     let dir = (b - a) / (db - da).max(1e-12);
     let p = a + dir * (s - da);
-    Affine::translate(p.to_vec2()) * Affine::rotate(dir.y.atan2(dir.x)) * Affine::translate((-x, 0.0))
+    let flip = Affine::scale_non_uniform(if mirror.0 { -1.0 } else { 1.0 }, if mirror.1 { -1.0 } else { 1.0 });
+    Affine::translate(p.to_vec2()) * Affine::rotate(dir.y.atan2(dir.x)) * flip * Affine::translate((-x, 0.0))
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -519,7 +534,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                         * Affine::scale_non_uniform(scale * wide, -scale)
                         * skew;
                     let t = match &on_path {
-                        Some((samples, offset)) => along(samples, *offset, gx + pos.x_advance as f64 * scale * wide / 2.0) * t,
+                        Some((samples, offset)) => along(samples, *offset, gx + pos.x_advance as f64 * scale * wide / 2.0, (para.path_mirror_h, para.path_mirror_v)) * t,
                         None => t,
                     };
                     let mut b = Builder(BezPath::new());
@@ -540,7 +555,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     }
                 }
                 // Underline and strikethrough: bars under and through the run.
-                for (on, y, thick) in [(span.underline, baseline + 0.12 * glyph_size, 0.06), (span.strike, baseline - 0.3 * glyph_size, 0.05)] {
+                for (on, y, thick) in [(span.underline, baseline + 0.12 * glyph_size, 0.06), (span.strike, baseline - 0.3 * glyph_size, 0.05), (span.overline, baseline - 0.92 * glyph_size, 0.06)] {
                     if on && x > start {
                         let h = thick * glyph_size;
                         path.extend(kurbo::Rect::new(start, y - h / 2.0, x, y + h / 2.0).path_elements(0.1));
@@ -864,6 +879,18 @@ mod tests {
     }
 
     #[test]
+    fn break_rules_keep_characters_off_line_ends() {
+        let spans = [run("aa ! bb ! cc ! dd !")];
+        let width = carets(&[run("aa")], "Arial", 10.0, 12.0, Align::Left)[2].0 + 0.5;
+        let free = plain(&wrap(&spans, "Arial", 10.0, width));
+        assert!(free.contains("\u{0085}!"), "without rules a line starts with the mark: {free:?}");
+        let ruled = plain(&wrap_para(&spans, "Arial", 10.0, width, &Para { no_start: "!".into(), ..Default::default() }));
+        assert!(!ruled.contains("\u{0085}!") && ruled.contains('\u{0085}'), "{ruled:?}");
+        let ruled = plain(&wrap_para(&spans, "Arial", 10.0, width, &Para { no_end: "!".into(), ..Default::default() }));
+        assert!(!ruled.contains("!\u{0085}") && ruled.contains('\u{0085}'), "{ruled:?}");
+    }
+
+    #[test]
     fn carets_follow_the_glyphs() {
         let spans = vec![run("AB\nC")];
         let c = carets(&spans, "Arial", 100.0, 120.0, Align::Left);
@@ -900,6 +927,8 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
     for (i, ch) in chars.iter().enumerate() {
         match ch {
             '\n' => (line_start, last_break, visual) = (0.0, None, visual + 1),
+            // Break rules: not before a character that may not start a line, nor after one that may not end it.
+            ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
             ' ' => last_break = Some((i, "\u{0085}")),
             '\u{AD}' => last_break = Some((i, "\u{2028}")),
             _ => {

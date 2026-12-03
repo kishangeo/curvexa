@@ -17,7 +17,7 @@
     <DisplayName>Curvexa</DisplayName>
     <PublisherDisplayName>$PublisherDisplayName$</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>Open-source vector illustration and page layout, compatible with CorelDRAW files.</Description>
+    <Description>Open-source vector illustration and page layout, compatible with .cdr and .cmx files.</Description>
   </Properties>
 
   <Dependencies>
@@ -51,7 +51,7 @@
         </uap:Extension>
         <uap:Extension Category="windows.fileTypeAssociation">
           <uap:FileTypeAssociation Name="coreldraw">
-            <uap:DisplayName>CorelDRAW drawing</uap:DisplayName>
+            <uap:DisplayName>CDR drawing</uap:DisplayName>
             <uap:SupportedFileTypes>
               <uap:FileType>.cdr</uap:FileType>
               <uap:FileType>.cmx</uap:FileType>

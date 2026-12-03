@@ -268,6 +268,9 @@ pub enum Geometry {
     Rect { w: f64, h: f64, radius: f64 },
     /// Local origin at the centre.
     Ellipse { rx: f64, ry: f64 },
+    /// Part of an ellipse from `start` to `end` degrees (anticlockwise, 0 = right, as
+    /// CorelDRAW measures): a closed wedge, or with `arc` only the curved edge.
+    Pie { rx: f64, ry: f64, start: f64, end: f64, arc: bool },
     /// Regular polygon, or a star when `star` is the inner/outer radius ratio. Origin at the centre.
     Polygon { sides: u32, rx: f64, ry: f64, star: Option<f64> },
     Path(BezPath),
@@ -412,6 +415,8 @@ impl Geometry {
         match self {
             Geometry::Rect { .. } => "Rectangle",
             Geometry::Ellipse { .. } => "Ellipse",
+            Geometry::Pie { arc: false, .. } => "Pie",
+            Geometry::Pie { arc: true, .. } => "Arc",
             Geometry::Polygon { star: Some(_), .. } => "Star",
             Geometry::Polygon { .. } => "Polygon",
             Geometry::Path(_) => "Curve",
@@ -437,6 +442,7 @@ impl Geometry {
         match self {
             Geometry::Rect { w, h, radius } => close_subpaths(&Rect::new(0.0, 0.0, *w, *h).to_rounded_rect(*radius).to_path(0.1)),
             Geometry::Ellipse { rx, ry } => close_subpaths(&Ellipse::new(Point::ORIGIN, (*rx, *ry), 0.0).to_path(0.1)),
+            Geometry::Pie { rx, ry, start, end, arc } => perfect::pie(*rx, *ry, *start, *end, if *arc { perfect::ArcKind::Arc } else { perfect::ArcKind::Pie }),
             Geometry::Polygon { sides, rx, ry, star } => {
                 let sides = (*sides).max(3);
                 let n = if star.is_some() { sides * 2 } else { sides };
@@ -701,6 +707,21 @@ impl Shape {
                 })
                 .collect();
         }
+        // An outline behind the fill, or drawn with a flat nib, is a piece of its own.
+        let plain = matches!(self.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_) | Geometry::Text { .. });
+        if let Some(st) = self.stroke.as_ref().filter(|s| plain && (s.behind || s.nib.is_some())) {
+            let (behind, nib) = (st.behind, st.nib);
+            let (mut area, mut line) = (self.clone(), self.clone());
+            (area.stroke, line.fill) = (None, Fill::None);
+            if let Some(s) = line.stroke.as_mut() {
+                (s.behind, s.nib) = (false, None);
+            }
+            if let Some(o) = nib.and_then(|(stretch, angle)| edit::nib_outline(&line, stretch, angle)) {
+                line = Shape { id: self.id, clip: self.clip.clone(), ..o };
+            }
+            let (line, area) = (line.leaves(), if matches!(self.fill, Fill::None) { vec![] } else { area.leaves() });
+            return if behind { line.into_iter().chain(area).collect() } else { area.into_iter().chain(line).collect() };
+        }
         match &self.geometry {
             Geometry::Group(children) => children.iter().flat_map(|c| self.adopt(c).leaves()).collect(),
             // Start object at the back, the steps, the end object in front.
@@ -833,7 +854,7 @@ impl Shape {
 
     /// Geometry whose path is quicker to build than to look up.
     fn cheap(g: &Geometry) -> bool {
-        matches!(g, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_) | Geometry::Image { .. })
+        matches!(g, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_) | Geometry::Image { .. })
     }
 
     /// The cached local path and its bounding box, rebuilt when the geometry has changed.
@@ -1006,11 +1027,40 @@ pub struct Page {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Guide {
     /// A vertical guide sits at x = `pos`, a horizontal one at y = `pos`.
     pub vertical: bool,
     pub pos: f64,
+    /// An angled guideline: turned this many degrees about the point `at` along it.
+    #[serde(default, skip_serializing_if = "guide_zero")]
+    pub angle: f64,
+    #[serde(default, skip_serializing_if = "guide_zero")]
+    pub at: f64,
+    /// A locked guideline cannot be dragged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    /// Its own colour (red, green, blue); None = the usual blue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+}
+
+fn guide_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl Guide {
+    /// A point on the guideline and its direction (unit length).
+    pub fn line(&self) -> (Point, kurbo::Vec2) {
+        let (p, base) = if self.vertical { (Point::new(self.pos, self.at), 90.0) } else { (Point::new(self.at, self.pos), 0.0) };
+        (p, kurbo::Vec2::from_angle((base + self.angle).to_radians()))
+    }
+
+    /// How far `q` is from the guideline.
+    pub fn distance(&self, q: Point) -> f64 {
+        let (p, d) = self.line();
+        d.cross(q - p).abs()
+    }
 }
 
 impl Page {
@@ -1159,6 +1209,9 @@ pub struct Document {
     /// Linked paragraph text frames (from, to): what doesn't fit in `from` flows on into `to`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_links: Vec<(ShapeId, ShapeId)>,
+    /// PowerClips whose contents are not locked to the frame: moving the frame leaves them where they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_clips: Vec<ShapeId>,
 }
 
 impl Default for Document {
@@ -1194,6 +1247,7 @@ impl Document {
             text_wraps: vec![],
             text_paths: vec![],
             text_links: vec![],
+            loose_clips: vec![],
         }
     }
 
@@ -1320,6 +1374,9 @@ pub enum Command {
     /// Replaces a blend by its start object, a group of the steps, and its end object.
     /// Returns their ids.
     BreakBlend { id: ShapeId },
+    /// Splits a blend at its step `at` (1 = the first step): two blends that share that step's object.
+    /// Returns their ids.
+    SplitBlend { id: ShapeId, at: u32 },
     /// Gives object `id` a contour; the contour keeps its id.
     MakeContour { id: ShapeId, dir: contour::Direction, steps: u32, gap: f64, fill: Option<Color>, line: Option<Color> },
     /// Replaces a contour by its object (keeping the id) and a group of the steps.
@@ -1348,8 +1405,13 @@ pub enum Command {
     DeleteInk { id: u32 },
     /// Sets whether an object's fill and outline overprint.
     SetOverprint { id: ShapeId, fill: bool, line: bool },
+    /// Sets whether an object fills by the even-odd rule (holes where a curve overlaps
+    /// itself) or by non-zero winding.
+    SetFillRule { id: ShapeId, even_odd: bool },
     /// Sets the document's bleed (points).
     SetBleed { bleed: f64 },
+    /// Lock Contents to PowerClip: off, the frame moves without its contents.
+    SetClipLock { id: ShapeId, locked: bool },
     /// Replaces colours by table (exact matches), in objects `ids` (all when empty):
     /// e.g. RGB converted to a press's CMYK.
     MapColors { ids: Vec<ShapeId>, table: Vec<(Color, Color)> },
@@ -1720,8 +1782,20 @@ impl Engine {
                 }
             }
             Command::Transform { id, by } => {
+                let loose = doc.loose_clips.contains(&id);
                 let s = doc.find_mut(id)?;
+                let old = s.transform;
                 s.transform = by * s.transform;
+                // Contents not locked to their PowerClip stay where they are on the page.
+                let stay = s.transform.inverse() * old;
+                if let (true, Geometry::Clip { contents, .. }) = (loose, &mut s.geometry) {
+                    contents.iter_mut().for_each(|k| k.transform = stay * k.transform);
+                }
+                // "Scale with object": the outline grows and shrinks with it.
+                // ponytail: the object's own outline only; outlines inside a group keep their width.
+                if let Some(st) = s.stroke.as_mut().filter(|st| st.scale) {
+                    st.width *= by.determinant().abs().sqrt();
+                }
             }
             // Geometry can be changed inside groups too (typing into grouped text).
             Command::SetGeometry { id, geometry } => doc.find_deep_mut(id).ok_or(format!("no shape {id}"))?.geometry = geometry,
@@ -1804,7 +1878,8 @@ impl Engine {
                 }
             }
             Command::PlaceInside { frame, contents } => {
-                if contents.is_empty() || contents.contains(&frame) {
+                // No contents makes an empty frame, to be filled later.
+                if contents.contains(&frame) {
                     return Err("select the contents, then the frame last".into());
                 }
                 let f = doc.find(frame).ok_or(format!("no shape {frame}"))?.clone();
@@ -1815,6 +1890,18 @@ impl Engine {
                 }
                 for l in doc.pages.iter_mut().flat_map(|p| &mut p.layers) {
                     l.shapes.retain(|s| !contents.contains(&s.id));
+                }
+                // Into a PowerClip that is already there (an empty frame, say): they join its contents.
+                if matches!(f.geometry, Geometry::Clip { .. }) {
+                    let s = doc.find_mut(frame)?;
+                    let back = s.transform.inverse();
+                    if let Geometry::Clip { contents: inside, .. } = &mut s.geometry {
+                        inside.extend(kids.into_iter().map(|mut k| {
+                            k.transform = back * k.transform;
+                            k
+                        }));
+                    }
+                    return Ok(());
                 }
                 let mut frame_shape = f.clone();
                 frame_shape.id = 0;
@@ -1935,7 +2022,14 @@ impl Engine {
                 let s = doc.find_mut(id)?;
                 (s.overprint_fill, s.overprint_line) = (fill, line);
             }
+            Command::SetFillRule { id, even_odd } => doc.find_mut(id)?.even_odd = even_odd,
             Command::SetBleed { bleed } => doc.bleed = bleed.clamp(0.0, 1000.0),
+            Command::SetClipLock { id, locked } => {
+                doc.loose_clips.retain(|c| *c != id);
+                if !locked && matches!(doc.find(id).map(|s| &s.geometry), Some(Geometry::Clip { .. })) {
+                    doc.loose_clips.push(id);
+                }
+            }
             Command::SetDrawingScale { scale } => {
                 if !(scale.is_finite() && scale > 0.0) {
                     return Err("the drawing scale must be above 0".into());
@@ -2054,6 +2148,27 @@ impl Engine {
                 (group.id, group.stroke) = (fresh, None);
                 b.geometry = Geometry::Group(vec![*start, group, *end]);
                 doc.next_id = fresh + 1 + steps as ShapeId;
+                Self::run(doc, Command::Ungroup { id }, ids)?;
+            }
+            Command::SplitBlend { id, at } => {
+                let fresh = doc.next_id;
+                let b = doc.find_mut(id)?;
+                let Geometry::Blend { start, end, steps, accel, color_accel, opts } = b.geometry.clone() else {
+                    return Err("not a blend".into());
+                };
+                if steps < 1 || opts.path.is_some() {
+                    return Err("only a blend with steps, not on a path, can be split".into());
+                }
+                let k = at.clamp(1, steps);
+                let mid = blend::layout(&start, &end, steps, accel, color_accel, &opts).swap_remove(k as usize);
+                let piece = |n: ShapeId, start: Box<Shape>, end: Box<Shape>, steps: u32| {
+                    let mut s = Shape::new(Geometry::Blend { start, end, steps, accel, color_accel, opts: opts.clone() }, Affine::IDENTITY);
+                    (s.id, s.stroke) = (n, None);
+                    s
+                };
+                let (a, z) = (Shape { id: fresh, ..mid.clone() }, Shape { id: fresh + 1, ..mid });
+                b.geometry = Geometry::Group(vec![piece(fresh + 2, start, Box::new(a), k - 1), piece(fresh + 3, Box::new(z), end, steps - k)]);
+                doc.next_id = fresh + 4;
                 Self::run(doc, Command::Ungroup { id }, ids)?;
             }
             Command::AddInk { name, cmyk } => {
@@ -2563,6 +2678,81 @@ mod tests {
                 assert!((a.x0 - b.x0).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6 && (a.x1 - b.x1).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{a:?} {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn outline_options_and_empty_frames() {
+        let mut e = Engine::new(Document::new(200.0, 200.0));
+        let mut s = Shape::new(Geometry::Rect { w: 40.0, h: 20.0, radius: 0.0 }, Affine::IDENTITY);
+        s.fill = Fill::Solid(Color::BLACK);
+        let st = s.stroke.as_mut().unwrap();
+        (st.width, st.behind, st.scale) = (4.0, true, true);
+        let a = e.apply(Command::AddShape { page: 0, layer: 0, shape: s }).unwrap()[0];
+        // Behind fill: the outline is drawn first, the fill over it.
+        let l = e.doc.find(a).unwrap().leaves();
+        assert!(l.len() == 2 && l[0].stroke.is_some() && l[0].fill == Fill::None && l[1].stroke.is_none());
+        // Scale with object: twice the size, twice the width.
+        e.apply(Command::Transform { id: a, by: Affine::scale(2.0) }).unwrap();
+        let mut st = e.doc.find(a).unwrap().stroke.clone().unwrap();
+        assert!((st.width - 8.0).abs() < 1e-9);
+        // A flat nib held level: the outline is a filled piece, 8 pt across upright lines and 2 pt across level ones.
+        (st.behind, st.nib) = (false, Some((0.25, 0.0)));
+        e.apply(Command::SetStroke { id: a, stroke: Some(st) }).unwrap();
+        let l = e.doc.find(a).unwrap().leaves();
+        let pen = l.last().unwrap();
+        assert!(l.len() == 2 && pen.stroke.is_none() && pen.fill != Fill::None);
+        let b = kurbo::Shape::bounding_box(&pen.to_path());
+        assert!((b.width() - 88.0).abs() < 0.5 && (b.height() - 42.0).abs() < 0.5, "{b:?}");
+        // Splitting a table cell: a new column through the table, the other rows merged back.
+        let mut t = library::Table::new(1, 2, 2, 100.0, 40.0, "Arial");
+        t.split_cell(0, 0, true);
+        assert_eq!((t.cols.clone(), t.merges.clone(), t.cells[0].len()), (vec![25.0, 25.0, 50.0], vec![(1, 0, 1, 1)], 3));
+        t.split_cell(1, 2, false);
+        assert_eq!((t.rows.clone(), t.merges.clone()), (vec![20.0, 10.0, 10.0], vec![(1, 0, 2, 1)]));
+        // An empty PowerClip frame; what is placed in it later joins it and stays where it was.
+        let r = |x: f64| Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radius: 0.0 }, Affine::translate((x, 100.0)));
+        let f = e.apply(Command::AddShape { page: 0, layer: 0, shape: r(0.0) }).unwrap()[0];
+        let k = e.apply(Command::AddShape { page: 0, layer: 0, shape: r(30.0) }).unwrap()[0];
+        e.apply(Command::PlaceInside { frame: f, contents: vec![] }).unwrap();
+        e.apply(Command::Transform { id: f, by: Affine::translate((5.0, 0.0)) }).unwrap();
+        e.apply(Command::PlaceInside { frame: f, contents: vec![k] }).unwrap();
+        let clip = e.doc.find(f).unwrap();
+        let Geometry::Clip { frame, contents } = &clip.geometry else { panic!() };
+        assert!(contents.len() == 1 && matches!(frame.geometry, Geometry::Rect { .. }));
+        assert!(((clip.transform * contents[0].transform).translation() - kurbo::Vec2::new(30.0, 100.0)).hypot() < 1e-9);
+        // Contents not locked to the frame stay put when the frame moves; locked again, they follow.
+        let place = |e: &Engine| {
+            let clip = e.doc.find(f).unwrap();
+            let Geometry::Clip { contents, .. } = &clip.geometry else { panic!() };
+            (clip.transform * contents[0].transform).translation()
+        };
+        e.apply(Command::SetClipLock { id: f, locked: false }).unwrap();
+        e.apply(Command::Transform { id: f, by: Affine::translate((50.0, 7.0)) }).unwrap();
+        assert!((place(&e) - kurbo::Vec2::new(30.0, 100.0)).hypot() < 1e-9);
+        e.apply(Command::SetClipLock { id: f, locked: true }).unwrap();
+        e.apply(Command::Transform { id: f, by: Affine::translate((1.0, 0.0)) }).unwrap();
+        assert!((place(&e) - kurbo::Vec2::new(31.0, 100.0)).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn blends_split_and_guides_tilt() {
+        let mut e = Engine::new(Document::new(400.0, 400.0));
+        let r = |x: f64| Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radius: 0.0 }, Affine::translate((x, 0.0)));
+        let a = e.apply(Command::AddShape { page: 0, layer: 0, shape: r(0.0) }).unwrap()[0];
+        let b = e.apply(Command::AddShape { page: 0, layer: 0, shape: r(100.0) }).unwrap()[0];
+        e.apply(Command::MakeBlend { a, b, steps: 4 }).unwrap();
+        let blend = e.doc.pages[0].layers[0].shapes.iter().find(|s| matches!(s.geometry, Geometry::Blend { .. })).unwrap().id;
+        let before = e.doc.find(blend).unwrap().bbox();
+        let parts = e.apply(Command::SplitBlend { id: blend, at: 2 }).unwrap();
+        let steps: Vec<u32> = parts.iter().map(|&p| match &e.doc.find(p).unwrap().geometry { Geometry::Blend { steps, .. } => *steps, _ => panic!() }).collect();
+        assert_eq!(steps, vec![1, 2]);
+        let after = e.doc.bbox_of(&parts).unwrap();
+        assert!((before.x0 - after.x0).abs() < 1e-6 && (before.x1 - after.x1).abs() < 1e-6);
+        // The first part ends where the second starts: at step 2 of 4, 40 pt along.
+        assert!((e.doc.find(parts[0]).unwrap().bbox().x1 - e.doc.find(parts[1]).unwrap().bbox().x0 - 10.0).abs() < 1.5);
+        // A vertical guide at x = 50 tilted 45 degrees about (50, 0) passes through (40, 10).
+        let g = Guide { vertical: true, pos: 50.0, angle: 45.0, ..Default::default() };
+        assert!(g.distance(Point::new(40.0, 10.0)) < 1e-9 && (Guide { vertical: true, pos: 50.0, ..Default::default() }).distance(Point::new(40.0, 10.0)) == 10.0);
     }
 
     #[test]

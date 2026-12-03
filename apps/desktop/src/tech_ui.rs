@@ -16,11 +16,15 @@ pub struct TechState {
     code: Option<(Option<usize>, String)>,
     /// Dimension tool in segment mode: a click measures the curve segment under it.
     pub segment: bool,
+    /// Horizontal or vertical, whichever way the drag mostly runs.
+    pub hv: bool,
+    /// The Shape tool chosen as the Anchor Editing tool.
+    pub anchors: bool,
 }
 
 impl Default for TechState {
     fn default() -> Self {
-        TechState { dim_kind: DimKind::Parallel, route: Route::RightAngle, code: None, segment: false }
+        TechState { dim_kind: DimKind::Parallel, route: Route::RightAngle, code: None, segment: false, hv: false, anchors: false }
     }
 }
 
@@ -70,7 +74,12 @@ impl App {
         let (a, b) = (self.anchor_at(s), self.anchor_at(p));
         let geometry = match self.tool {
             Tool::Dimension => {
-                let mut d = Dimension::new(self.tech.dim_kind, vec![a, b]);
+                let kind = match self.tech.hv {
+                    true if (p.x - s.x).abs() >= (p.y - s.y).abs() => DimKind::Horizontal,
+                    true => DimKind::Vertical,
+                    false => self.tech.dim_kind,
+                };
+                let mut d = Dimension::new(kind, vec![a, b]);
                 d.scale = self.engine.doc.drawing_scale;
                 if d.kind == DimKind::Callout {
                     d.prefix = "Note".into();
@@ -132,11 +141,11 @@ impl App {
                 ComboBox::from_id_salt("dim_kind").selected_text(technical::DIM_KINDS.iter().find(|k| k.0 == self.tech.dim_kind).map_or("", |k| k.1)).show_ui(ui, |ui| {
                     for (k, n) in technical::DIM_KINDS {
                         if ui.selectable_label(!self.tech.segment && self.tech.dim_kind == k, n).clicked() {
-                            (self.tech.dim_kind, self.tech.segment) = (k, false);
+                            (self.tech.dim_kind, self.tech.segment, self.tech.hv) = (k, false, false);
                         }
                     }
                     if ui.selectable_label(self.tech.segment, "Segment").on_hover_text("Click a segment of a curve to measure it between its nodes").clicked() {
-                        (self.tech.dim_kind, self.tech.segment) = (DimKind::Parallel, true);
+                        (self.tech.dim_kind, self.tech.segment, self.tech.hv) = (DimKind::Parallel, true, false);
                     }
                 });
                 if self.tech.segment {

@@ -39,6 +39,9 @@ pub struct Table {
     /// Cell backgrounds (row, column, colour), over the header colour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fills: Vec<(usize, usize, Color)>,
+    /// Cell margins: the room between a cell's border and its text (None = from the text size).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
 }
 
 impl Table {
@@ -77,6 +80,7 @@ impl Table {
             border_width: 0.5,
             header: None,
             fills: vec![],
+            margin: None,
         }
     }
 
@@ -164,6 +168,36 @@ impl Table {
         self.fit();
     }
 
+    /// Splits cell (`r`, `c`) in two, side by side (`columns`) or one above the other: a new
+    /// column (or row) runs through the table, and every other cell on it is merged back to one.
+    pub fn split_cell(&mut self, r: usize, c: usize, columns: bool) {
+        let inside = |m: &(usize, usize, usize, usize), r: usize, c: usize| m.0 <= r && r <= m.2 && m.1 <= c && c <= m.3;
+        if r >= self.rows.len() || c >= self.cols.len() || self.merges.iter().any(|m| inside(m, r, c)) {
+            return;
+        }
+        if columns {
+            self.cols[c] /= 2.0;
+            self.insert_col(c + 1);
+            self.cols[c + 1] = self.cols[c];
+            for other in (0..self.rows.len()).filter(|&o| o != r) {
+                match self.merges.iter_mut().find(|m| inside(m, other, c)) {
+                    Some(m) => m.3 = m.3.max(c + 1),
+                    None => self.merges.push((other, c, other, c + 1)),
+                }
+            }
+        } else {
+            self.rows[r] /= 2.0;
+            self.insert_row(r + 1);
+            self.rows[r + 1] = self.rows[r];
+            for other in (0..self.cols.len()).filter(|&o| o != c) {
+                match self.merges.iter_mut().find(|m| inside(m, r, other)) {
+                    Some(m) => m.2 = m.2.max(r + 1),
+                    None => self.merges.push((r, other, r + 1, other)),
+                }
+            }
+        }
+    }
+
     /// The cell frames (merged cells as one) and their text, in the table's own space.
     pub fn draw(&self) -> Vec<Shape> {
         let x: Vec<f64> = std::iter::once(0.0).chain(self.cols.iter().scan(0.0, |a, w| { *a += w; Some(*a) })).collect();
@@ -188,7 +222,7 @@ impl Table {
                 out.push(frame);
                 let t = &self.cells[r][c];
                 if !t.is_empty() {
-                    let pad = (self.size * 0.3).max(2.0);
+                    let pad = self.margin.unwrap_or((self.size * 0.3).max(2.0));
                     let geometry = Geometry::Text { text: t.clone(), font: self.font.clone(), size: self.size, spans: vec![], align: text::Align::Left, wrap: Some((cell.width() - 2.0 * pad).max(1.0)), para: Default::default() };
                     let mut s = Shape::new(geometry, Affine::translate((cell.x0 + pad, cell.y0 + pad + self.size * 0.85)));
                     (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);

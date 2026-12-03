@@ -9,6 +9,33 @@ use curvexa_core::{Color, Command, Fill, Geometry, Guide, Shape, ShapeId, envelo
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tool {
     Pick,
+    // Tools CorelDRAW has in its toolbox that are one tool with a setting here: `set_tool`
+    // turns each into the tool `base` gives, so `App.tool` never holds one of these.
+    Smooth,
+    Smear,
+    Twirl,
+    Attract,
+    Repel,
+    Smudge,
+    Roughen,
+    ArtMedia,
+    BasicShapes,
+    ArrowShapes,
+    FlowchartShapes,
+    BannerShapes,
+    CalloutShapes,
+    DimParallel,
+    DimHV,
+    DimAngular,
+    DimSegment,
+    Callout3,
+    ConnStraight,
+    ConnRight,
+    ConnRounded,
+    AnchorEdit,
+    ColorEyedropper,
+    /// Drag from an object for a solid shadow running that way.
+    BlockShadowTool,
     Shape,
     Freehand,
     Bezier,
@@ -74,6 +101,29 @@ pub enum Tool {
     Table,
 }
 
+impl Tool {
+    pub const BRUSHES: [(Tool, curvexa_core::brush::Brush); 7] = {
+        use curvexa_core::brush::Brush as B;
+        [(Tool::Smooth, B::Smooth), (Tool::Smear, B::Smear), (Tool::Twirl, B::Twirl), (Tool::Attract, B::Attract), (Tool::Repel, B::Repel), (Tool::Smudge, B::Smudge), (Tool::Roughen, B::Roughen)]
+    };
+    /// In the order of `perfect::FAMILIES`.
+    pub const FAMILIES: [Tool; 5] = [Tool::BasicShapes, Tool::ArrowShapes, Tool::FlowchartShapes, Tool::BannerShapes, Tool::CalloutShapes];
+
+    /// The tool that does the work of this toolbox entry.
+    pub fn base(self) -> Tool {
+        match self {
+            Tool::Smooth | Tool::Smear | Tool::Twirl | Tool::Attract | Tool::Repel | Tool::Smudge | Tool::Roughen => Tool::ShapeBrush,
+            Tool::ArtMedia => Tool::Freehand,
+            Tool::BasicShapes | Tool::ArrowShapes | Tool::FlowchartShapes | Tool::BannerShapes | Tool::CalloutShapes => Tool::PerfectShape,
+            Tool::DimParallel | Tool::DimHV | Tool::DimAngular | Tool::DimSegment | Tool::Callout3 => Tool::Dimension,
+            Tool::ConnStraight | Tool::ConnRight | Tool::ConnRounded => Tool::Connector,
+            Tool::AnchorEdit => Tool::Shape,
+            Tool::ColorEyedropper => Tool::Eyedropper,
+            t => t,
+        }
+    }
+}
+
 /// The gesture in progress on the canvas.
 pub enum Drag {
     None,
@@ -114,6 +164,10 @@ pub enum Drag {
     /// Moving handle `which` of mesh node `idx` (it curves the grid lines through the node).
     MeshHandle { id: ShapeId, idx: usize, which: usize, start: Point },
     Node { id: ShapeId, elem: usize, which: usize, start: Point },
+    /// Shape tool on a rectangle, ellipse, pie or polygon: one of its nodes.
+    ShapeHandle { id: ShapeId, idx: usize },
+    /// Shape tool on a curve between two nodes: the segment ending at `elem`, grabbed at `t`.
+    Segment { id: ShapeId, elem: usize, t: f64, start: Point },
     PenHandle,
     /// Dragging a guide; `idx` is None for a new one pulled from a ruler.
     Guide { vertical: bool, idx: Option<usize> },
@@ -422,6 +476,8 @@ impl App {
         self.overlays(ui, &painter, rect);
         self.draw_text_edit(&painter, self.view(rect));
         self.node_overlay(&painter, self.view(rect));
+        self.shape_handle_overlay(&painter, self.view(rect));
+        self.table_overlay(&painter, self.view(rect));
         self.rulers(&painter, rect);
         self.scrollbars(ui, rect);
     }
@@ -479,6 +535,13 @@ impl App {
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
         let on_ruler = |q: Pos2| q.x < rect.min.x + RULER || q.y < rect.min.y + RULER;
+        // Edit Fill's eyedropper takes the next click; a fill dialog otherwise holds the drawing still.
+        if self.fill_dialog_open() {
+            if resp.clicked() {
+                self.fill_sample(p, tol);
+            }
+            return;
+        }
         if self.text_mouse(ui, resp, p, shift) {
             return;
         }
@@ -501,6 +564,9 @@ impl App {
                 self.apply(cmd);
                 return;
             }
+        }
+        if resp.double_clicked() && self.tool == Tool::Shape && !on_ruler(origin) && self.shape_double_click(p, tol) {
+            return;
         }
         if resp.double_clicked() && self.tool == Tool::Pick && !on_ruler(origin) {
             // Double-click a text object to type into it.
@@ -547,6 +613,7 @@ impl App {
         match self.tool {
             Tool::Zoom => self.zoom_at(p, if shift { 0.5 } else { 2.0 }),
             Tool::Dimension if self.tech.segment => self.segment_dimension(p),
+            Tool::Table => self.table_click(p, shift),
             Tool::Text => self.text_click(p),
             Tool::Pick | Tool::Shape => match (self.engine.doc.pages[self.page].hit(p, tol), shift) {
                 (Some(id), true) => match self.sel.iter().position(|&x| x == id) {
@@ -639,7 +706,7 @@ impl App {
                     }
                 }
                 let guides = &self.engine.doc.pages[self.page].guides;
-                let near_guide = guides.iter().position(|g| ((if g.vertical { start.x } else { start.y }) - g.pos).abs() <= tol);
+                let near_guide = guides.iter().position(|g| !g.locked && g.distance(start) <= tol);
                 match (hit, near_guide) {
                     (Some(id), _) => {
                         if !self.sel.contains(&id) {
@@ -685,12 +752,29 @@ impl App {
                     return Drag::Envelope { id, handle, start };
                 }
                 if let Some((id, elem, which)) = self.node_at(start, tol * 1.5) {
+                    // Dragging a node that is not among the picked ones picks it alone.
+                    if which == 2 && !self.objects.nodes.contains(&(id, elem)) {
+                        self.objects.nodes = vec![(id, elem)];
+                    }
                     return Drag::Node { id, elem, which, start };
                 }
-                if let Some(id) = hit {
-                    self.sel = vec![id];
+                if let Some((id, idx)) = self.shape_handle_at(start, tol * 1.5) {
+                    return Drag::ShapeHandle { id, idx };
                 }
-                Drag::None
+                if let Some((id, elem, t)) = self.segment_at(start, tol) {
+                    return Drag::Segment { id, elem, t, start };
+                }
+                match hit {
+                    Some(id) => {
+                        if !self.sel.contains(&id) {
+                            self.sel = vec![id];
+                            self.objects.nodes.clear();
+                        }
+                        Drag::None
+                    }
+                    // On empty space: a box that picks the nodes inside it.
+                    None => Drag::Marquee(start),
+                }
             }
             Tool::Freehand | Tool::Eraser | Tool::LiveSketch | Tool::SmartDraw | Tool::ShapeBuilder => Drag::Freehand(vec![start]),
             Tool::Pressure => {
@@ -731,7 +815,7 @@ impl App {
                 self.pick_stop(start, tol);
                 Drag::Effect { id, start: anchor }
             }
-            Tool::DropShadow | Tool::ContourTool | Tool::BlendTool | Tool::Transparency | Tool::InteractiveFill => match hit {
+            Tool::DropShadow | Tool::BlockShadowTool | Tool::ContourTool | Tool::BlendTool | Tool::Transparency | Tool::InteractiveFill => match hit {
                 Some(id) => {
                     self.sel = vec![id];
                     Drag::Effect { id, start }
@@ -789,6 +873,8 @@ impl App {
                 self.tool = keep;
                 d
             }
+            // Toolbox entries that `set_tool` turns into another tool: never the tool in use.
+            _ => Drag::None,
         }
     }
 
@@ -849,7 +935,10 @@ impl App {
             }
             Drag::Guide { vertical, idx } => {
                 let mut guides = self.engine.base().pages[self.page].guides.clone();
-                let g = Guide { vertical: *vertical, pos: if *vertical { p.x } else { p.y } };
+                // A moved guideline keeps its angle, lock and colour; an angled one turns about the pointer.
+                let old = idx.map(|i| guides[i]).unwrap_or_default();
+                let (pos, at) = if *vertical { (p.x, p.y) } else { (p.y, p.x) };
+                let g = Guide { vertical: *vertical, pos, at: if old.angle == 0.0 { old.at } else { at }, ..old };
                 match *idx {
                     Some(i) => guides[i] = g,
                     None => guides.push(g),
@@ -990,8 +1079,36 @@ impl App {
                 let Some(shape) = self.engine.base().find(id) else { return };
                 let Geometry::Path(mut path) = shape.geometry.clone() else { return };
                 let inv = shape.transform.inverse();
-                move_path_point(&mut path, elem, which, inv * p - inv * start);
+                let d = inv * p - inv * start;
+                // Several picked nodes move together when one of them is dragged.
+                let picked: Vec<usize> = self.objects.nodes.iter().filter(|n| n.0 == id).map(|n| n.1).collect();
+                if which == 2 && picked.len() > 1 && picked.contains(&elem) && self.objects.elastic {
+                    // Elastic mode: the dragged node moves all the way, the farthest picked one a fifth of it.
+                    let at = |i: usize| path.elements().get(i).and_then(|e| e.end_point()).unwrap_or_default();
+                    let away: Vec<(usize, f64)> = picked.iter().map(|&i| (i, (at(i) - at(elem)).hypot())).collect();
+                    let far = away.iter().map(|a| a.1).fold(1e-9, f64::max);
+                    for (i, dist) in away {
+                        path = curvexa_core::nodes::transform_nodes(&path, &[i], Affine::translate(d * (1.0 - 0.8 * dist / far)));
+                    }
+                } else if which == 2 && picked.len() > 1 && picked.contains(&elem) {
+                    path = curvexa_core::nodes::transform_nodes(&path, &picked, Affine::translate(d));
+                } else {
+                    move_path_point(&mut path, elem, which, d);
+                }
                 Command::SetGeometry { id, geometry: Geometry::Path(path) }
+            }
+            Drag::ShapeHandle { id, idx } => {
+                let (id, idx) = (*id, *idx);
+                let Some(shape) = self.engine.base().find(id) else { return };
+                let Some(geometry) = crate::shape_tool::dragged(&shape.geometry, idx, shape.transform.inverse() * p, ctrl) else { return };
+                Command::SetGeometry { id, geometry }
+            }
+            Drag::Segment { id, elem, t, start } => {
+                let (id, elem, t, start) = (*id, *elem, *t, *start);
+                let Some(shape) = self.engine.base().find(id) else { return };
+                let Geometry::Path(path) = &shape.geometry else { return };
+                let inv = shape.transform.inverse();
+                Command::SetGeometry { id, geometry: Geometry::Path(curvexa_core::nodes::drag_segment(path, elem, t, inv * p - inv * start)) }
             }
             _ => return,
         };
@@ -1005,7 +1122,7 @@ impl App {
     fn end_drag(&mut self, p: Point, ctrl: bool, shift: bool, over_ruler: bool) {
         self.edit.smart_lines.clear();
         match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::Create(s) if matches!(self.tool, Tool::Rect3 | Tool::Ellipse3 | Tool::Curve3) => {
+            Drag::Create(s) if matches!(self.tool, Tool::Rect3 | Tool::Ellipse3 | Tool::Curve3) || self.shown_tool() == Tool::Callout3 => {
                 let e = self.snap(p, &[]);
                 if (e - s).hypot() > 1e-6 {
                     self.edit.three = Some((s, e));
@@ -1025,7 +1142,7 @@ impl App {
                     self.sel = ids;
                 }
             }
-            Drag::Move(_) | Drag::Scale { .. } | Drag::Node { .. } | Drag::Envelope { .. } | Drag::DistortCentre(_) | Drag::TechPoint { .. } | Drag::DistortAmount(_) | Drag::Vanish(_) | Drag::MeshNode { .. } | Drag::MeshHandle { .. } | Drag::Rotate { .. } | Drag::Skew { .. } => self.engine.commit(),
+            Drag::Move(_) | Drag::Scale { .. } | Drag::Node { .. } | Drag::ShapeHandle { .. } | Drag::Segment { .. } | Drag::Envelope { .. } | Drag::DistortCentre(_) | Drag::TechPoint { .. } | Drag::DistortAmount(_) | Drag::Vanish(_) | Drag::MeshNode { .. } | Drag::MeshHandle { .. } | Drag::Rotate { .. } | Drag::Skew { .. } => self.engine.commit(),
             Drag::Guide { idx, .. } => {
                 if over_ruler {
                     // Dropped back on a ruler: no new guide, or the moved one is deleted.
@@ -1058,6 +1175,8 @@ impl App {
                 }
             }
             Drag::Effect { .. } | Drag::Stop { .. } => self.engine.commit(),
+            // The Shape tool's box picks the nodes of the selected curves; without one it selects objects.
+            Drag::Marquee(s) if self.tool == Tool::Shape && self.marquee_nodes(Rect::from_points(s, p), shift) => {}
             Drag::Marquee(s) => {
                 let ids = self.engine.doc.pages[self.page].inside(Rect::from_points(s, p));
                 if shift {
@@ -1109,7 +1228,15 @@ impl App {
                 if (pts[0] - *pts.last().unwrap()).hypot() < 4.0 * tol {
                     path.close_path();
                 }
-                self.add_shape(Shape::new(Geometry::Path(path), Affine::IDENTITY));
+                if self.shaping.art {
+                    // Artistic Media: the stroke as a tapering brush stroke.
+                    use curvexa_core::media::{Media, Profile};
+                    let mut s = Shape::new(Geometry::Media { path, media: Media::Preset { width: 4.0 * MM, profile: Profile::Taper } }, Affine::IDENTITY);
+                    (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+                    self.add_shape(s);
+                } else {
+                    self.add_shape(Shape::new(Geometry::Path(path), Affine::IDENTITY));
+                }
             }
             _ => {}
         }
@@ -1378,6 +1505,15 @@ impl App {
         // CorelDRAW angles: counter-clockwise from pointing right, y up.
         let angle = (-d.y).atan2(d.x).to_degrees();
         match self.tool {
+            // A solid shadow, an object of its own just behind this one.
+            Tool::BlockShadowTool => {
+                let (page, layer) = self.locate(id)?;
+                let base = self.engine.base();
+                let index = base.pages[page].layers[layer].shapes.iter().position(|x| x.id == id)?;
+                let mut sh = Shape::new(Geometry::Path(curvexa_core::shaping::block_shadow(shape, d)?), Affine::IDENTITY);
+                (sh.fill, sh.stroke) = (Fill::Solid(Color::BLACK), None);
+                Some(Command::Batch(vec![Command::AddShape { page, layer, shape: sh }, Command::Restack { id: base.next_id, page, layer, index }]))
+            }
             Tool::DropShadow => Some(Command::SetShadow {
                 id,
                 shadow: Some(curvexa_core::Shadow { dx: d.x, dy: d.y, blur: 2.0 * MM, color: Color::BLACK, opacity: 0.6, blend: curvexa_core::Blend::Multiply }),
@@ -1452,6 +1588,12 @@ impl App {
         if item(ui, grouped, "Ungroup        Ctrl+U") {
             self.ungroup();
         }
+        if item(ui, has, "Edit Fill...   F11") {
+            self.open_fill_dialog();
+        }
+        if item(ui, has, "Outline Pen... F12") {
+            self.open_pen_dialog();
+        }
         if item(ui, has, "Convert to Curves  Ctrl+Q") {
             self.to_curves();
         }
@@ -1496,6 +1638,15 @@ impl App {
         match self.engine.doc.bbox_of(&self.sel) {
             Some(b) => self.zoom_box(Point::new(b.x0, b.y0), Point::new(b.x1, b.y1), false),
             None => self.status = "Select something to zoom to".into(),
+        }
+    }
+
+    /// View > Zoom to All Objects (F4): everything on the page fills the window.
+    pub fn zoom_to_all(&mut self) {
+        let ids: Vec<_> = self.engine.doc.pages[self.page].layers.iter().flat_map(|l| l.shapes.iter().map(|s| s.id)).collect();
+        match self.engine.doc.bbox_of(&ids) {
+            Some(b) => self.zoom_box(Point::new(b.x0, b.y0), Point::new(b.x1, b.y1), false),
+            None => self.fit = true,
         }
     }
 
@@ -1649,7 +1800,7 @@ impl App {
             ys.push((p.y / g).round() * g);
         }
         if self.snap_guides {
-            for g in &page.guides {
+            for g in page.guides.iter().filter(|g| g.angle == 0.0) {
                 if g.vertical { xs.push(g.pos) } else { ys.push(g.pos) }
             }
             // Page edges and centre lines behave like guides.
@@ -1687,6 +1838,22 @@ impl App {
             for j in 1..=(page.height / g) as usize {
                 let y = j as f64 * g;
                 painter.line_segment([pos(view * Point::new(0.0, y)), pos(view * Point::new(page.width, y))], line);
+            }
+        }
+        let b = self.engine.doc.bleed;
+        if self.view.bleed && b > 0.0 {
+            let c = [(-b, -b), (page.width + b, -b), (page.width + b, page.height + b), (-b, page.height + b), (-b, -b)].map(|(x, y)| pos(view * Point::new(x, y)));
+            painter.extend(egui::Shape::dashed_line(&c, EStroke::new(1.0, Color32::from_rgb(0xE5, 0x48, 0x4D)), 5.0, 3.0));
+        }
+        if let Some([pw, ph, ox, oy, w, h]) = self.view.printable {
+            // The printer's paper, turned the way the page is and centred on it, and what it can print on.
+            let turn = (pw > ph) != (page.width > page.height);
+            let [pw, ph, ox, oy, w, h] = if turn { [ph, pw, oy, ox, h, w] } else { [pw, ph, ox, oy, w, h] };
+            let (x0, y0) = ((page.width - pw) / 2.0, (page.height - ph) / 2.0);
+            let frames = [(Rect::new(x0, y0, x0 + pw, y0 + ph), Color32::GRAY), (Rect::new(x0 + ox, y0 + oy, x0 + ox + w, y0 + oy + h), Color32::from_rgb(0x3D, 0x7F, 0xE0))];
+            for (r, colour) in frames {
+                let c = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1), (r.x0, r.y0)].map(|(x, y)| pos(view * Point::new(x, y)));
+                painter.extend(egui::Shape::dashed_line(&c, EStroke::new(1.0, colour), 3.0, 3.0));
             }
         }
         if self.view.pixel_grid && self.zoom >= 6.0 {
@@ -1858,14 +2025,20 @@ impl App {
             }
         }
         for g in &page.guides {
-            let ends = if g.vertical {
+            let ends = if g.angle != 0.0 {
+                // An angled guideline: far enough both ways to cross the window.
+                let (q, d) = g.line();
+                let far = d * (2.0 * (rect.width() + rect.height()) as f64 / self.zoom + (q - Point::new(page.width / 2.0, page.height / 2.0)).hypot());
+                [pos(view * (q - far)), pos(view * (q + far))]
+            } else if g.vertical {
                 let x = (view * Point::new(g.pos, 0.0)).x as f32;
                 [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)]
             } else {
                 let y = (view * Point::new(0.0, g.pos)).y as f32;
                 [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)]
             };
-            painter.extend(egui::Shape::dashed_line(&ends, EStroke::new(1.0, GUIDE), 6.0, 3.0));
+            let colour = g.color.map_or(GUIDE, |c| Color32::from_rgb(c[0], c[1], c[2]));
+            painter.extend(egui::Shape::dashed_line(&ends, EStroke::new(1.0, colour), 6.0, if g.locked { 1.0 } else { 3.0 }));
         }
 
         let thin = EStroke::new(1.0, ACCENT);
@@ -2410,6 +2583,20 @@ mod tests {
         assert!((s.dx - 10.0).abs() < 1e-9 && (s.dy - 15.0).abs() < 1e-9);
         drag(&mut app, Tool::Transparency, (55.0, 75.0), (95.0, 75.0), false);
         assert!(app.engine.doc.find(a).unwrap().fade.is_some_and(|f| f.angle.abs() < 1e-9 && f.start == 1.0));
+        // Block shadow: one new object, just behind the one dragged from.
+        drag(&mut app, Tool::BlockShadowTool, (275.0, 75.0), (290.0, 95.0), false);
+        let ids: Vec<ShapeId> = app.engine.doc.pages[0].layers[0].shapes.iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.iter().position(|&i| i == b), Some(2), "{ids:?}");
+        assert!(ids[1] != a && app.engine.doc.find(ids[1]).unwrap().bbox().x1 > 300.0);
+        // Every toolbox entry is listed with a name, and CorelDRAW's separate tools pick
+        // their tool and its setting.
+        for &t in crate::ui_style::GROUPS.iter().flat_map(|g| g.iter()) {
+            assert!(crate::TOOLS.iter().any(|x| x.0 == t), "{t:?}");
+            app.set_tool(t);
+            assert_eq!((app.tool, app.shown_tool()), (t.base(), t), "{t:?}");
+        }
+        app.engine.undo();
         // Fill arrow stops: add one in the middle, slide it, remove it.
         app.tool = Tool::InteractiveFill;
         app.sel = vec![a];

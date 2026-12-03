@@ -2,6 +2,7 @@
 //! tool and the table editor).
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
+use crate::canvas::Tool;
 use crate::{App, MM};
 use curvexa_core::library::{Symbol, Table};
 use curvexa_core::{Color, Command, Geometry, Shape, ShapeId};
@@ -144,6 +145,10 @@ impl App {
             if doc.symbols.is_empty() {
                 ui.weak("No symbols yet: select objects and use Object > Symbol > New Symbol.");
             }
+            let unused: Vec<_> = doc.symbols.iter().filter(|s| !doc.symbol_uses.iter().any(|u| u.0 == s.id)).map(|s| s.id).collect();
+            if ui.add_enabled(!unused.is_empty(), egui::Button::new("Delete Unused Symbols")).on_hover_text("Removes every symbol no instance uses").clicked() {
+                cmds.extend(unused.into_iter().map(|symbol| Command::DeleteSymbol { symbol }));
+            }
             for s in &doc.symbols {
                 let uses = doc.symbol_uses.iter().filter(|u| u.0 == s.id).count();
                 ui.horizontal(|ui| {
@@ -210,6 +215,48 @@ impl App {
         }
     }
 
+    /// Table tool click: chooses the cell under `p` (Shift: the range from the cell chosen
+    /// before) for the Table window's Merge, Insert, Delete, Split and background.
+    pub fn table_click(&mut self, p: Point, shift: bool) {
+        let doc = &self.engine.doc;
+        let found = doc.tables.iter().filter(|t| self.locate(t.id).is_some_and(|l| l.0 == self.page)).find_map(|t| {
+            let q = doc.find(t.id)?.transform.inverse() * p;
+            let at = |sizes: &[f64], v: f64| {
+                let mut edge = 0.0;
+                sizes.iter().position(|w| {
+                    edge += w;
+                    v < edge
+                })
+            };
+            (q.x >= 0.0 && q.y >= 0.0).then_some(())?;
+            Some((t.id, at(&t.rows, q.y)? + 1, at(&t.cols, q.x)? + 1))
+        });
+        let Some((id, r, c)) = found else { return };
+        let m = self.library.merge;
+        self.library.merge = if shift && self.sel == [id] { (m.0, m.1, r, c) } else { (r, c, r, c) };
+        self.sel = vec![id];
+        self.status = format!("Row {r}, column {c} chosen (Shift+click chooses a range); the Table window works on it");
+    }
+
+    /// The cells chosen in the selected table, tinted, while the Table tool is in use.
+    pub fn table_overlay(&self, painter: &egui::Painter, view: kurbo::Affine) {
+        if self.tool != Tool::Table {
+            return;
+        }
+        let Some(t) = self.table_of_selection() else { return };
+        let Some(s) = self.engine.doc.find(t.id) else { return };
+        let m = self.library.merge;
+        let edge = |sizes: &[f64], n: usize| sizes.iter().take(n).sum::<f64>();
+        let (r0, r1) = (m.0.min(m.2).max(1) - 1, m.0.max(m.2).min(t.rows.len()));
+        let (c0, c1) = (m.1.min(m.3).max(1) - 1, m.1.max(m.3).min(t.cols.len()));
+        let corners = [(c0, r0), (c1, r0), (c1, r1), (c0, r1)].map(|(c, r)| {
+            let q = view * (s.transform * Point::new(edge(&t.cols, c), edge(&t.rows, r)));
+            egui::pos2(q.x as f32, q.y as f32)
+        });
+        let accent = crate::canvas::ACCENT;
+        painter.add(egui::Shape::convex_polygon(corners.to_vec(), accent.gamma_multiply(0.25), egui::Stroke::new(1.5, accent)));
+    }
+
     fn table_window(&mut self, ctx: &egui::Context) {
         let Some(mut t) = self.table_of_selection() else { return };
         let before = t.clone();
@@ -249,6 +296,11 @@ impl App {
                 ui.add(DragValue::new(&mut t.size).range(4.0..=72.0).suffix(" pt"));
                 ui.label("Border");
                 ui.add(DragValue::new(&mut t.border_width).range(0.0..=10.0).speed(0.05).suffix(" pt"));
+                ui.label("Cell margins");
+                let mut m = t.margin.unwrap_or((t.size * 0.3).max(2.0));
+                if ui.add(DragValue::new(&mut m).range(0.0..=72.0).speed(0.1).suffix(" pt")).on_hover_text("The room between a cell's border and its text").changed() {
+                    t.margin = Some(m);
+                }
                 let mut head = t.header.is_some();
                 if ui.checkbox(&mut head, "Header row").changed() {
                     t.header = head.then_some(Color::cmyk(0.0, 0.0, 0.0, 0.15));
@@ -270,6 +322,44 @@ impl App {
                 if ui.button("Unmerge All").clicked() {
                     t.merges.clear();
                 }
+            });
+            // Table > Insert and Delete, on the rows and columns chosen on the line above.
+            ui.horizontal(|ui| {
+                let m = self.library.merge;
+                let (r0, r1) = (m.0.min(m.2).clamp(1, t.rows.len()) - 1, m.0.max(m.2).clamp(1, t.rows.len()) - 1);
+                let (c0, c1) = (m.1.min(m.3).clamp(1, t.cols.len()) - 1, m.1.max(m.3).clamp(1, t.cols.len()) - 1);
+                ui.label("Insert");
+                if ui.button("Row Above").on_hover_text("A new row above the rows chosen on the line above").clicked() {
+                    t.insert_row(r0);
+                }
+                if ui.button("Row Below").clicked() {
+                    t.insert_row(r1 + 1);
+                }
+                if ui.button("Column Left").clicked() {
+                    t.insert_col(c0);
+                }
+                if ui.button("Column Right").clicked() {
+                    t.insert_col(c1 + 1);
+                }
+                ui.label("Delete");
+                if ui.add_enabled(r1 - r0 + 1 < t.rows.len(), egui::Button::new("Rows")).on_hover_text("Deletes the chosen rows").clicked() {
+                    (r0..=r1).rev().for_each(|r| t.delete_row(r));
+                }
+                if ui.add_enabled(c1 - c0 + 1 < t.cols.len(), egui::Button::new("Columns")).on_hover_text("Deletes the chosen columns").clicked() {
+                    (c0..=c1).rev().for_each(|c| t.delete_col(c));
+                }
+            });
+            ui.horizontal(|ui| {
+                let m = self.library.merge;
+                let (r, c) = (m.0.min(m.2).clamp(1, t.rows.len()) - 1, m.1.min(m.3).clamp(1, t.cols.len()) - 1);
+                ui.label(format!("Split the cell in row {}, column {}", r + 1, c + 1));
+                if ui.button("Into Columns").on_hover_text("Two cells side by side; the cells above and below keep their width").clicked() {
+                    t.split_cell(r, c, true);
+                }
+                if ui.button("Into Rows").on_hover_text("Two cells one above the other; the cells beside them keep their height").clicked() {
+                    t.split_cell(r, c, false);
+                }
+                ui.weak("Table tool: click a cell to choose it");
             });
             ui.horizontal(|ui| {
                 let m = self.library.merge;

@@ -360,10 +360,10 @@ impl App {
                     self.status = e;
                 }
             }
-            if ui.button("Displace with Map...").on_hover_text("Pixels pushed by a displacement map (CorelDRAW's own maps when installed)").clicked() {
+            if ui.button("Displace with Map...").on_hover_text("Pixels pushed by a displacement map (the installed maps, when there are any)").clicked() {
                 self.bitmap_dialogs.maps = Some((false, corel_files("Displace", &["bmp"]).into_iter().next(), 8.0));
             }
-            if ui.button("Canvas with Texture...").on_hover_text("The picture embossed with a canvas or paper texture (CorelDRAW's own when installed)").clicked() {
+            if ui.button("Canvas with Texture...").on_hover_text("The picture embossed with a canvas or paper texture (the installed ones, when there are any)").clicked() {
                 self.bitmap_dialogs.maps = Some((true, corel_files("Canvas", &["bmp"]).into_iter().next(), 0.6));
             }
             if ui.add_enabled(!self.selected_images().is_empty(), egui::Button::new("Mesh Warp...")).on_hover_text("Bend the bitmap by dragging the nodes of a grid over it").clicked() {
@@ -380,6 +380,12 @@ impl App {
             }
             if ui.button("Adjust...").clicked() {
                 self.bitmap_dialogs.adjust = Some(AdjustDialog { kind: 0, a: adjust_defaults(0), before: None, shown: None });
+            }
+            if ui.button("Auto Adjust").on_hover_text("Stretches the tones so the darkest parts are black and the lightest white").clicked() {
+                self.each_bitmap(bitmap::auto_adjust);
+            }
+            if ui.button("Dust and Scratch").on_hover_text("Removes specks and thin scratches (3 x 3 median)").clicked() {
+                self.each_bitmap(bitmap::dust_and_scratch);
             }
             if ui.button("Invert").clicked() {
                 self.each_bitmap(|b| bitmap::adjust(b, &Adjust::Invert));

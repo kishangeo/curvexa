@@ -27,7 +27,7 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
-        let mut s = String::from("CorelDRAW export");
+        let mut s = String::from("CDR export");
         for (what, n) in &self.approximations {
             s.push_str(&format!("; {n} {what}"));
         }
@@ -193,7 +193,7 @@ fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
     t.fill_rule = if s.even_odd { td::shaping::FillRule::EvenOdd } else { td::shaping::FillRule::NonZero };
     t.stroke = s.stroke.as_ref().map(|st| {
         if st.start_arrow.is_some() || st.end_arrow.is_some() {
-            cx.report.note("arrowheads written as CorelDRAW's standard arrow");
+            cx.report.note("arrowheads written as the standard arrow");
         }
         let head = |a: &Option<curvexa_core::Arrow>| if a.is_some() { td::Arrowhead::Arrow } else { td::Arrowhead::None };
         td::Stroke {
@@ -210,7 +210,10 @@ fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
                 Join::Round => td::LineJoin::Round,
                 Join::Bevel => td::LineJoin::Bevel,
             },
-            scale_with_object: false,
+            scale_with_object: st.scale,
+            behind_fill: st.behind,
+            stretch: st.nib.map_or(1.0, |n| n.0),
+            nib_angle: st.nib.map_or(0.0, |n| n.1),
             start_arrow: head(&st.start_arrow),
             end_arrow: head(&st.end_arrow),
             ..Default::default()
@@ -248,7 +251,7 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         Geometry::Rect { w, h, radius } => td::ShapeKind::Rect { rect: td::Rect::new(0.0, -h, *w, 0.0), radius: *radius, corners: None },
         Geometry::Ellipse { rx, ry } => td::ShapeKind::Ellipse { rect: td::Rect::new(-rx, -ry, *rx, *ry), arc: None },
         Geometry::Path(p) => path_kind(&(Affine::FLIP_Y * p.clone())),
-        Geometry::Polygon { .. } => path_kind(&(Affine::FLIP_Y * s.geometry.to_local_path())),
+        Geometry::Polygon { .. } | Geometry::Pie { .. } => path_kind(&(Affine::FLIP_Y * s.geometry.to_local_path())),
         // Limitation: tab stops and drop caps are not written to .cdr yet; the text keeps CorelDRAW's defaults.
         Geometry::Text { text, font, size, spans, align, wrap, para: _ } => {
             // Unstyled text has no spans: the whole text is one plain run.

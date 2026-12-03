@@ -39,6 +39,8 @@ pub struct ExtrasState {
     pub timer: crate::wizards_ui::Timer,
     /// Edit PowerClip: the frame and the contents taken out to edit.
     pub clip_edit: Option<(ShapeId, Vec<ShapeId>)>,
+    /// Copy PowerClip From: waiting for a click on the PowerClip to copy.
+    pub copy_clip: bool,
     /// File Converter: source folder, target folder, format, PNG resolution.
     pub converter: Option<(Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize, f64)>,
     /// Arrowheads drawn with Tools > Create > Arrowhead (made for a 1 pt line).
@@ -69,6 +71,7 @@ impl Default for ExtrasState {
             chart: None,
             timer: Default::default(),
             clip_edit: None,
+            copy_clip: false,
             converter: None,
             arrows: vec![],
             numbering: None,

@@ -38,9 +38,12 @@ pub enum Action {
     ZoomOut,
     ActualSize,
     ZoomToSelection,
+    ZoomToAll,
     Export,
     PixelView,
     ShapeTool,
+    EditFill,
+    OutlinePen,
     FreehandTool,
     RectTool,
     EllipseTool,
@@ -94,7 +97,7 @@ impl Binding {
     }
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 34] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 37] = [
     (Action::New, "New document", &["Ctrl+N"]),
     (Action::Open, "Open", &["Ctrl+O"]),
     (Action::Save, "Save", &["Ctrl+S"]),
@@ -121,9 +124,12 @@ pub const ACTIONS: [(Action, &str, &[&str]); 34] = [
     (Action::ZoomOut, "Zoom Out", &["Ctrl+Minus"]),
     (Action::ActualSize, "Actual Size (100%)", &["Ctrl+0"]),
     (Action::ZoomToSelection, "Zoom to Selection", &["Shift+F2"]),
+    (Action::ZoomToAll, "Zoom to All Objects", &["F4"]),
     (Action::Export, "Export", &["Ctrl+E"]),
     (Action::PixelView, "Pixel View", &[]),
     (Action::ShapeTool, "Shape tool", &["F10"]),
+    (Action::EditFill, "Edit Fill", &["F11"]),
+    (Action::OutlinePen, "Outline Pen", &["F12"]),
     (Action::FreehandTool, "Freehand tool", &["F5"]),
     (Action::RectTool, "Rectangle tool", &["F6"]),
     (Action::EllipseTool, "Ellipse tool", &["F7"]),
@@ -244,6 +250,11 @@ pub struct ViewState {
     /// Baseline grid spacing (points) when shown.
     pub baseline: Option<f64>,
     pub pixel_grid: bool,
+    /// The bleed limit drawn around the page (View > Bleed).
+    pub bleed: bool,
+    /// View > Page > Printable Area: the default printer's paper width and height, the
+    /// printable part's left and top offsets, and its width and height (points).
+    pub printable: Option<[f64; 6]>,
     /// The document grid drawn as dots rather than lines.
     pub dot_grid: bool,
     /// Facing pages: the other page of the spread drawn beside this one (page 1 alone on the right).
@@ -264,12 +275,14 @@ pub struct ViewState {
     pub workspace_window: bool,
     /// Layout > Labels: the chosen sheet.
     pub labels: Option<usize>,
+    /// View > Guidelines > Guidelines Setup.
+    pub guides_window: bool,
 }
 
 impl Default for ViewState {
     fn default() -> Self {
         let workspace = settings_file("workspace.json").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| builtin_workspaces().remove(0));
-        ViewState { full: false, pixel: false, baseline: None, pixel_grid: false, dot_grid: false, facing: false, display: Display::Enhanced, preview_selected: false, nonprinting: false, views: vec![], manager: false, keys: load_keys(), keys_window: false, capturing: None, workspace, workspace_window: false, labels: None }
+        ViewState { full: false, pixel: false, baseline: None, pixel_grid: false, bleed: false, printable: None, dot_grid: false, facing: false, display: Display::Enhanced, preview_selected: false, nonprinting: false, views: vec![], manager: false, keys: load_keys(), keys_window: false, capturing: None, workspace, workspace_window: false, labels: None, guides_window: false }
     }
 }
 
@@ -309,9 +322,12 @@ impl App {
             Action::ZoomOut => self.zoom_centre(0.8),
             Action::ActualSize => self.zoom_centre(crate::canvas::ACTUAL_ZOOM / self.zoom),
             Action::ZoomToSelection => self.zoom_to_selection(),
+            Action::ZoomToAll => self.zoom_to_all(),
             Action::Export => self.export_any(),
             Action::PixelView => self.view.pixel = !self.view.pixel,
             Action::ShapeTool => self.set_tool(Tool::Shape),
+            Action::EditFill => self.open_fill_dialog(),
+            Action::OutlinePen => self.open_pen_dialog(),
             Action::FreehandTool => self.set_tool(Tool::Freehand),
             Action::RectTool => self.set_tool(Tool::Rect),
             Action::EllipseTool => self.set_tool(Tool::Ellipse),
@@ -356,21 +372,33 @@ impl App {
         if ui.button("View Manager...  Ctrl+F2").clicked() {
             self.view.manager = true;
         }
-        let mut base = self.view.baseline.is_some();
-        if ui.checkbox(&mut base, "Baseline Grid").on_hover_text("Horizontal lines to line text up across columns; snapping follows it").changed() {
-            self.view.baseline = base.then_some(14.0);
-        }
-        if let Some(g) = &mut self.view.baseline {
-            ui.horizontal(|ui| {
-                ui.label("    Spacing");
-                ui.add(egui::DragValue::new(g).range(2.0..=144.0).suffix(" pt"));
-            });
-        }
-        ui.checkbox(&mut self.view.pixel_grid, "Pixel Grid").on_hover_text("Shown when zoomed in far enough");
-        if ui.checkbox(&mut self.view.facing, "Facing Pages").on_hover_text("Shows the other page of each spread beside this one; click it to work on it").changed() {
-            self.fit = true;
-        }
-        ui.checkbox(&mut self.view.dot_grid, "Grid as Dots").on_hover_text("The document grid (when shown) as dots where its lines cross");
+        ui.menu_button("Grid", |ui| {
+            let mut base = self.view.baseline.is_some();
+            if ui.checkbox(&mut base, "Baseline Grid").on_hover_text("Horizontal lines to line text up across columns; snapping follows it").changed() {
+                self.view.baseline = base.then_some(14.0);
+            }
+            if let Some(g) = &mut self.view.baseline {
+                ui.horizontal(|ui| {
+                    ui.label("    Spacing");
+                    ui.add(egui::DragValue::new(g).range(2.0..=144.0).suffix(" pt"));
+                });
+            }
+            ui.checkbox(&mut self.view.pixel_grid, "Pixel Grid").on_hover_text("Shown when zoomed in far enough");
+            ui.checkbox(&mut self.view.dot_grid, "Grid as Dots").on_hover_text("The document grid (when shown) as dots where its lines cross");
+        });
+        ui.menu_button("Page", |ui| {
+            ui.checkbox(&mut self.view.bleed, "Bleed").on_hover_text("A dashed line where the bleed ends (its size is in Layout > Page Setup)");
+            let mut area = self.view.printable.is_some();
+            if ui.checkbox(&mut area, "Printable Area").on_hover_text("The default printer's paper (grey) and the part of it that printer can print on (blue), centred on the page").changed() {
+                self.view.printable = if area { crate::capture::printable() } else { None };
+                if area && self.view.printable.is_none() {
+                    self.status = "No default printer was found, so there is no printable area to show".into();
+                }
+            }
+            if ui.checkbox(&mut self.view.facing, "Facing Pages").on_hover_text("Shows the other page of each spread beside this one; click it to work on it").changed() {
+                self.fit = true;
+            }
+        });
         ui.checkbox(&mut self.view.nonprinting, "Nonprinting Characters").on_hover_text("Marks spaces (·), tabs (→) and paragraph ends (¶) in text");
     }
 
@@ -401,8 +429,66 @@ impl App {
         self.view.workspace = w;
     }
 
+    /// Guidelines Setup: every guideline of the page by numbers, with its angle, lock and colour.
+    fn guides_window(&mut self, ctx: &egui::Context) {
+        if !self.view.guides_window {
+            return;
+        }
+        let old = self.engine.doc.pages[self.page].guides.clone();
+        let mut guides = old.clone();
+        let mut open = true;
+        crate::ui_style::window("Guidelines").open(&mut open).default_width(380.0).show(ctx, |ui| {
+            let mut gone = None;
+            egui::Grid::new("guides").striped(true).show(ui, |ui| {
+                for (i, g) in guides.iter_mut().enumerate() {
+                    ui.label(if g.vertical { "Vertical" } else { "Horizontal" });
+                    let mut mm = g.pos / MM;
+                    if ui.add(egui::DragValue::new(&mut mm).speed(0.5).suffix(" mm")).on_hover_text("Distance from the page's left or top edge").changed() {
+                        g.pos = mm * MM;
+                    }
+                    ui.add(egui::DragValue::new(&mut g.angle).speed(0.5).range(-89.0..=89.0).suffix("°")).on_hover_text("An angled guideline: turned about the point where it was last dropped");
+                    ui.checkbox(&mut g.locked, "Lock").on_hover_text("A locked guideline cannot be dragged");
+                    let mut c = g.color.unwrap_or([40, 40, 255]);
+                    if ui.color_edit_button_srgb(&mut c).changed() {
+                        g.color = Some(c);
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        gone = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(i) = gone {
+                guides.remove(i);
+            }
+            if guides.is_empty() {
+                ui.weak("No guidelines on this page.");
+            }
+            ui.horizontal(|ui| {
+                let page = &self.engine.doc.pages[self.page];
+                if ui.button("Add Horizontal").clicked() {
+                    guides.push(curvexa_core::Guide { vertical: false, pos: page.height / 2.0, at: page.width / 2.0, ..Default::default() });
+                }
+                if ui.button("Add Vertical").clicked() {
+                    guides.push(curvexa_core::Guide { vertical: true, pos: page.width / 2.0, at: page.height / 2.0, ..Default::default() });
+                }
+                if ui.add_enabled(!guides.is_empty(), egui::Button::new("Lock All")).clicked() {
+                    guides.iter_mut().for_each(|g| g.locked = true);
+                }
+                if ui.add_enabled(guides.iter().any(|g| g.locked), egui::Button::new("Unlock All")).clicked() {
+                    guides.iter_mut().for_each(|g| g.locked = false);
+                }
+            });
+        });
+        if guides != old {
+            self.apply(Command::SetGuides { page: self.page, guides });
+        }
+        self.view.guides_window = open;
+    }
+
     pub fn view_windows(&mut self, ctx: &egui::Context) {
         self.manager_window(ctx);
+        self.guides_window(ctx);
         self.keys_window(ctx);
         self.workspace_window(ctx);
         self.labels_window(ctx);
@@ -483,6 +569,15 @@ impl App {
                     }
                 });
             });
+            if ui.button("Export List...").on_hover_text("Every command and its keys as a text file, to print or keep").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["txt"]).set_file_name("curvexa_shortcuts.txt").save_file() {
+                    let lines: Vec<String> = ACTIONS
+                        .iter()
+                        .map(|(a, name, _)| format!("{name}\t{}", self.view.keys.iter().find(|e| e.0 == *a).map(|e| e.1.iter().map(Binding::text).collect::<Vec<_>>().join(", ")).unwrap_or_default()))
+                        .collect();
+                    self.status = std::fs::write(&p, lines.join("\r\n")).map_or_else(|e| e.to_string(), |_| format!("Saved {}", p.display()));
+                }
+            }
             if ui.button("Reset All").clicked() {
                 self.view.keys = default_keys();
                 let _ = settings_file("keys.json").map(std::fs::remove_file);

@@ -198,7 +198,7 @@ pub fn to_ps(doc: &Document, title: &str) -> String {
                     curvexa_core::Join::Bevel => 2,
                 };
                 let dash: Vec<String> = st.dash_lengths().iter().map(|d| format!("{d:.3}")).collect();
-                writeln!(out, "{:.3} setlinewidth {cap} setlinecap {join} setlinejoin [{}] 0 setdash", st.width, dash.join(" ")).unwrap();
+                writeln!(out, "{:.3} setlinewidth {cap} setlinecap {join} setlinejoin {:.2} setmiterlimit [{}] 0 setdash", st.width, st.miter_ratio(), dash.join(" ")).unwrap();
                 path(&mut out, &line);
                 out.push_str("stroke\n");
                 for hd in &heads {

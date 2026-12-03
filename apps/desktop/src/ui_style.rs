@@ -90,19 +90,20 @@ pub fn bar(fill: Color32, x: i8, y: i8) -> egui::Frame {
 /// Toolbox slots: each a flyout of related tools, as CorelDRAW groups them.
 pub const GROUPS: &[&[Tool]] = &[
     &[Tool::Pick, Tool::Lasso, Tool::FreeTransform],
-    &[Tool::Shape, Tool::ShapeBrush],
+    &[Tool::Shape, Tool::Smooth, Tool::Smear, Tool::Twirl, Tool::Attract, Tool::Repel, Tool::Smudge, Tool::Roughen],
     &[Tool::Crop, Tool::Knife, Tool::VirtualDelete, Tool::Eraser],
     &[Tool::Zoom, Tool::Pan],
-    &[Tool::Freehand, Tool::Line2, Tool::Bezier, Tool::Pen, Tool::BSpline, Tool::Polyline, Tool::Curve3, Tool::SmartDraw, Tool::LiveSketch, Tool::Pressure],
+    &[Tool::Freehand, Tool::Line2, Tool::Bezier, Tool::Pen, Tool::BSpline, Tool::Polyline, Tool::Curve3, Tool::SmartDraw, Tool::LiveSketch],
+    &[Tool::ArtMedia, Tool::Pressure],
     &[Tool::Rect, Tool::Rect3],
     &[Tool::Ellipse, Tool::Ellipse3],
-    &[Tool::Polygon, Tool::Star, Tool::ComplexStar, Tool::Spiral, Tool::GraphPaper, Tool::PerfectShape],
+    &[Tool::Polygon, Tool::Star, Tool::ComplexStar, Tool::Spiral, Tool::GraphPaper, Tool::BasicShapes, Tool::ArrowShapes, Tool::FlowchartShapes, Tool::BannerShapes, Tool::CalloutShapes, Tool::Impact],
     &[Tool::Text, Tool::Table],
-    &[Tool::Dimension, Tool::Connector],
-    &[Tool::DropShadow, Tool::ContourTool, Tool::BlendTool, Tool::DistortTool, Tool::EnvelopeTool, Tool::ExtrudeTool],
+    &[Tool::DimParallel, Tool::DimHV, Tool::DimAngular, Tool::DimSegment, Tool::Callout3],
+    &[Tool::ConnStraight, Tool::ConnRight, Tool::ConnRounded, Tool::AnchorEdit],
+    &[Tool::DropShadow, Tool::ContourTool, Tool::BlendTool, Tool::DistortTool, Tool::EnvelopeTool, Tool::ExtrudeTool, Tool::BlockShadowTool],
     &[Tool::Transparency],
-    &[Tool::Impact],
-    &[Tool::Eyedropper],
+    &[Tool::ColorEyedropper, Tool::Eyedropper],
     &[Tool::InteractiveFill, Tool::MeshFill],
     &[Tool::SmartFill, Tool::ShapeBuilder],
 ];
@@ -125,6 +126,89 @@ pub fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
     match tool {
         Tool::Pick => {
             arrow();
+        }
+        Tool::Smooth => {
+            curve((2.0, 12.0), (4.0, 4.0), (7.0, 18.0), (10.0, 10.0), thin);
+            line(&[(10.0, 10.0), (18.0, 10.0)], s);
+        }
+        Tool::Smear => {
+            curve((3.0, 15.0), (3.0, 3.0), (12.0, 5.0), (17.5, 8.0), s);
+            curve((3.0, 15.0), (9.0, 16.0), (12.0, 11.0), (17.5, 8.0), s);
+        }
+        Tool::Twirl => {
+            curve((10.0, 10.0), (13.0, 10.0), (13.0, 6.0), (10.0, 6.0), s);
+            curve((10.0, 6.0), (4.0, 6.0), (4.0, 15.0), (10.0, 15.0), s);
+            curve((10.0, 15.0), (18.0, 15.0), (18.0, 4.0), (12.0, 2.0), s);
+        }
+        Tool::Attract | Tool::Repel => {
+            // Four arrows towards the middle, or away from it.
+            for (dx, dy) in [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                let q = |t: f32, n: f32| (10.0 + (dx * t - dy * n) * 0.7, 10.0 + (dy * t + dx * n) * 0.7);
+                line(&[q(3.0, 0.0), q(11.0, 0.0)], thin);
+                let (tip, base) = if tool == Tool::Attract { (2.5, 6.5) } else { (11.5, 7.5) };
+                filled(&[q(tip, 0.0), q(base, 2.2), q(base, -2.2)], c);
+            }
+        }
+        Tool::Smudge => {
+            line(&[(2.0, 14.0), (6.0, 14.0)], s);
+            curve((6.0, 14.0), (9.0, 14.0), (8.0, 4.0), (11.0, 4.0), s);
+            curve((11.0, 4.0), (14.0, 4.0), (13.0, 14.0), (15.0, 14.0), s);
+            line(&[(15.0, 14.0), (18.0, 14.0)], s);
+        }
+        Tool::Roughen => {
+            line(&[(2.0, 12.0), (4.5, 7.0), (7.0, 13.0), (9.5, 6.0), (12.0, 13.0), (14.5, 7.0), (18.0, 11.0)], s);
+        }
+        Tool::ArtMedia => {
+            line(&[(16.5, 3.0), (9.5, 10.5)], Stroke::new(2.4, c));
+            filled(&[(9.5, 9.0), (11.5, 11.0), (8.0, 15.0), (3.5, 17.0), (5.5, 12.5)], c);
+        }
+        Tool::ArrowShapes => {
+            closed(&[(3.0, 8.0), (10.5, 8.0), (10.5, 4.0), (17.0, 10.0), (10.5, 16.0), (10.5, 12.0), (3.0, 12.0)], s);
+        }
+        Tool::FlowchartShapes => {
+            closed(&[(10.0, 3.0), (17.5, 10.0), (10.0, 17.0), (2.5, 10.0)], s);
+        }
+        Tool::BannerShapes => {
+            closed(&[(2.5, 6.0), (17.5, 6.0), (14.5, 10.0), (17.5, 14.0), (2.5, 14.0), (5.5, 10.0)], s);
+        }
+        Tool::CalloutShapes => {
+            closed(&[(3.0, 4.0), (17.0, 4.0), (17.0, 12.5), (10.0, 12.5), (5.5, 17.0), (6.5, 12.5), (3.0, 12.5)], s);
+        }
+        Tool::DimParallel => {
+            line(&[(4.0, 14.5), (16.0, 6.5)], s);
+            line(&[(2.2, 11.5), (5.8, 17.0)], thin);
+            line(&[(14.2, 3.5), (17.8, 9.0)], thin);
+        }
+        Tool::DimAngular => {
+            line(&[(17.0, 16.0), (4.0, 16.0), (13.0, 4.0)], s);
+            curve((11.5, 16.0), (11.5, 13.0), (10.5, 11.5), (8.8, 9.8), thin);
+        }
+        Tool::DimSegment => {
+            curve((3.0, 12.0), (7.0, 2.0), (13.0, 2.0), (17.0, 12.0), thin);
+            p.rect_filled(Rect::from_center_size(at(3.0, 12.0), Vec2::splat(3.0 * k)), 0.0, c);
+            p.rect_filled(Rect::from_center_size(at(17.0, 12.0), Vec2::splat(3.0 * k)), 0.0, c);
+            line(&[(3.0, 16.5), (17.0, 16.5)], s);
+        }
+        Tool::Callout3 => {
+            line(&[(3.0, 16.5), (9.0, 8.0), (12.0, 8.0)], s);
+            dot(3.0, 16.5, 1.5);
+            line(&[(13.5, 6.0), (18.0, 6.0)], thin);
+            line(&[(13.5, 10.0), (18.0, 10.0)], thin);
+        }
+        Tool::ConnStraight | Tool::ConnRounded | Tool::AnchorEdit => {
+            p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(7.0, 8.0)), 1.0, thin, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(13.0, 12.0), at(18.0, 17.0)), 1.0, thin, egui::StrokeKind::Middle);
+            if tool == Tool::ConnStraight {
+                line(&[(7.0, 8.0), (13.0, 12.0)], s);
+            } else {
+                curve((7.0, 5.5), (12.0, 5.5), (8.0, 14.5), (13.0, 14.5), s);
+            }
+        }
+        Tool::BlockShadowTool => {
+            let dim = c.linear_multiply(0.45);
+            filled(&[(12.0, 3.0), (17.0, 8.0), (17.0, 17.0), (12.0, 12.0)], dim);
+            filled(&[(3.0, 12.0), (12.0, 12.0), (17.0, 17.0), (8.0, 17.0)], dim);
+            p.rect_stroke(Rect::from_min_max(at(3.0, 3.0), at(12.0, 12.0)), 0.5, s, egui::StrokeKind::Middle);
         }
         Tool::Lasso => {
             curve((4.0, 9.0), (3.0, 2.0), (17.0, 2.0), (16.0, 9.0), thin);
@@ -320,7 +404,7 @@ pub fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
             line(&[(3.0, 7.7), (17.0, 7.7)], thin);
             line(&[(3.0, 12.3), (17.0, 12.3)], thin);
         }
-        Tool::PerfectShape => {
+        Tool::PerfectShape | Tool::BasicShapes => {
             closed(&[(3.0, 14.0), (9.0, 4.0), (15.0, 14.0)], s);
             ring(14.0, 12.0, 4.0, thin);
         }
@@ -336,14 +420,14 @@ pub fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
             line(&[(8.0, 4.0), (8.0, 16.0)], thin);
             line(&[(12.5, 4.0), (12.5, 16.0)], thin);
         }
-        Tool::Dimension => {
+        Tool::Dimension | Tool::DimHV => {
             line(&[(3.0, 12.0), (17.0, 12.0)], s);
             line(&[(3.0, 7.0), (3.0, 16.0)], thin);
             line(&[(17.0, 7.0), (17.0, 16.0)], thin);
             filled(&[(3.5, 12.0), (6.5, 10.3), (6.5, 13.7)], c);
             filled(&[(16.5, 12.0), (13.5, 10.3), (13.5, 13.7)], c);
         }
-        Tool::Connector => {
+        Tool::Connector | Tool::ConnRight => {
             p.rect_stroke(Rect::from_min_max(at(2.0, 3.0), at(7.0, 8.0)), 1.0, thin, egui::StrokeKind::Middle);
             p.rect_stroke(Rect::from_min_max(at(13.0, 12.0), at(18.0, 17.0)), 1.0, thin, egui::StrokeKind::Middle);
             line(&[(7.0, 5.5), (10.5, 5.5), (10.5, 14.5), (13.0, 14.5)], s);
@@ -365,7 +449,11 @@ pub fn tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(8.0, 8.0), at(17.0, 17.0)), 1.0, thin, egui::StrokeKind::Middle);
             curve((4.0, 14.0), (8.0, 9.0), (12.0, 11.0), (16.0, 5.0), s);
         }
-        Tool::Eyedropper => {
+        Tool::Eyedropper | Tool::ColorEyedropper => {
+            if tool == Tool::Eyedropper {
+                // The attributes eyedropper carries a small object.
+                p.rect_stroke(Rect::from_min_max(at(12.5, 12.5), at(17.5, 17.5)), 0.5, thin, egui::StrokeKind::Middle);
+            }
             line(&[(4.0, 16.0), (12.0, 8.0)], Stroke::new(2.2, c));
             filled(&[(11.0, 5.0), (14.0, 2.5), (17.5, 6.0), (15.0, 9.0)], c);
             dot(3.5, 16.5, 1.4);
@@ -389,6 +477,22 @@ pub fn eye_icon(p: &egui::Painter, r: Rect, open: bool, c: Color32) {
         p.circle_filled(pos2(cx, cy), h * 0.8, c);
     } else {
         p.line_segment([pos2(cx - w, cy + h * 1.4), pos2(cx + w, cy - h * 1.4)], s);
+    }
+}
+
+/// The Edit Fill (a tipped paint pot) and Outline (a pen nib) buttons at the foot of the toolbox.
+fn foot_icon(p: &egui::Painter, r: Rect, pen: bool, c: Color32) {
+    let k = r.width() / 20.0;
+    let at = |x: f32, y: f32| pos2(r.left() + x * k, r.top() + y * k);
+    let thin = Stroke::new(1.3, c);
+    if pen {
+        p.add(Shape::closed_line(vec![at(10.0, 2.5), at(15.0, 10.0), at(12.5, 17.0), at(7.5, 17.0), at(5.0, 10.0)], thin));
+        p.line_segment([at(10.0, 2.5), at(10.0, 11.0)], thin);
+        p.circle_filled(at(10.0, 12.0), 1.4 * k, c);
+    } else {
+        p.add(Shape::closed_line(vec![at(3.0, 10.0), at(9.5, 3.5), at(16.0, 10.0), at(9.5, 16.5)], thin));
+        p.add(Shape::convex_polygon(vec![at(3.0, 10.0), at(16.0, 10.0), at(9.5, 16.5)], c, Stroke::NONE));
+        p.circle_filled(at(17.0, 15.5), 1.6 * k, c);
     }
 }
 
@@ -472,47 +576,70 @@ impl App {
     /// small corner mark opens its flyout (also on right-click or a press held a moment).
     pub fn toolbox_ui(&mut self, ui: &mut egui::Ui) {
         let shown = self.view.workspace.toolbox();
-        let tip = |t: Tool| shown.iter().find(|s| s.0 == t).map_or("", |s| s.2);
+        let cur = self.shown_tool();
+        let tip = |t: Tool| crate::TOOLS.iter().find(|s| s.0 == t).map_or("", |s| s.2);
         let label = |t: Tool| crate::TOOLS.iter().find(|s| s.0 == t).map_or("", |s| s.1);
         ui.add_space(6.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+        // Smaller buttons on a short window, so the whole toolbox still shows (it scrolls if not).
+        let slot = if ui.available_height() < 735.0 { 30.0 } else { 34.0 };
         egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             for (gi, group) in GROUPS.iter().enumerate() {
-                let tools: Vec<Tool> = group.iter().copied().filter(|t| shown.iter().any(|s| s.0 == *t)).collect();
+                let tools: Vec<Tool> = group.iter().copied().filter(|t| shown.iter().any(|s| s.0 == *t || s.0 == t.base())).collect();
                 if tools.is_empty() {
                     continue;
                 }
                 let id = egui::Id::unique(("toolslot", gi));
                 let last: Tool = ui.ctx().data(|d| d.get_temp::<usize>(id)).and_then(|i| tools.get(i).copied()).unwrap_or(tools[0]);
                 // The slot shows the active tool when it belongs here.
-                let showing = if tools.contains(&self.tool) { self.tool } else { last };
-                let active = tools.contains(&self.tool);
+                let showing = if tools.contains(&cur) { cur } else { last };
+                let active = tools.contains(&cur);
                 let resp = ui.horizontal(|ui| {
                     ui.add_space(5.0);
-                    icon_button(ui, 34.0, active, |p, r, c| tool_icon(p, r, showing, c))
+                    icon_button(ui, slot, active, |p, r, c| tool_icon(p, r, showing, c))
                 }).inner;
                 if tools.len() > 1 {
                     // The flyout mark, bottom right.
                     let m = resp.rect.right_bottom() + vec2(-4.0, -4.0);
                     ui.painter().add(Shape::convex_polygon(vec![m, m + vec2(-5.0, 0.0), m + vec2(0.0, -5.0)], if active { Color32::WHITE } else { MUTED }, Stroke::NONE));
                 }
-                let resp = resp.on_hover_text(if tools.len() > 1 { format!("{}\n(right-click or hold for {} more)", tip(showing), tools.len() - 1) } else { tip(showing).to_string() });
+                // One flyout is open at a time; which one is kept here.
+                let open_id = egui::Id::unique("toolpop_open");
+                let open: Option<usize> = ui.ctx().data(|d| d.get_temp::<Option<usize>>(open_id)).flatten();
+                let many = tools.len() > 1;
+                // The corner with the arrow: clicking it opens the flyout (as in CorelDRAW).
+                let corner = Rect::from_min_max(resp.rect.right_bottom() - vec2(14.0, 14.0), resp.rect.right_bottom());
+                let on_arrow = many && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| corner.contains(p));
+                if on_arrow && resp.hovered() {
+                    ui.painter().rect_filled(corner, 2.0, ACCENT.gamma_multiply(0.55));
+                    let m = resp.rect.right_bottom() + vec2(-4.0, -4.0);
+                    ui.painter().add(Shape::convex_polygon(vec![m, m + vec2(-5.0, 0.0), m + vec2(0.0, -5.0)], Color32::WHITE, Stroke::NONE));
+                }
+                let resp = resp.on_hover_text(if many { format!("{}\n(click the arrow, right-click or hold for {} more)", tip(showing), tools.len() - 1) } else { tip(showing).to_string() });
+                let mut toggled = false;
                 if resp.clicked() {
-                    self.set_tool(showing);
+                    if on_arrow {
+                        ui.ctx().data_mut(|d| d.insert_temp(open_id, if open == Some(gi) { None } else { Some(gi) }));
+                        toggled = true;
+                    } else {
+                        self.set_tool(showing);
+                    }
                 }
                 let held = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.press_start_time().is_some_and(|t| i.time - t > 0.35));
-                let pop = egui::Id::unique(("toolpop", gi));
-                if tools.len() > 1 && (resp.secondary_clicked() || held) {
-                    ui.ctx().data_mut(|d| d.insert_temp(pop, true));
+                // While a flyout is open, pointing at another arrowed button shows that one's flyout.
+                let switch = open.is_some_and(|o| o != gi) && resp.hovered();
+                if many && !toggled && (resp.secondary_clicked() || held || switch) {
+                    ui.ctx().data_mut(|d| d.insert_temp(open_id, Some(gi)));
                 }
-                if ui.ctx().data(|d| d.get_temp::<bool>(pop)).unwrap_or(false) {
+                let pop = egui::Id::unique(("toolpop", gi));
+                if many && !toggled && ui.ctx().data(|d| d.get_temp::<Option<usize>>(open_id)).flatten() == Some(gi) {
                     let area = egui::Area::new(pop).order(egui::Order::Foreground).fixed_pos(resp.rect.right_top() + vec2(6.0, -4.0));
                     let inner = area.show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                             for (ti, &t) in tools.iter().enumerate() {
                                 let r = ui.horizontal(|ui| {
-                                    let b = icon_button(ui, 30.0, self.tool == t, |p, r, c| tool_icon(p, r, t, c));
+                                    let b = icon_button(ui, 30.0, cur == t, |p, r, c| tool_icon(p, r, t, c));
                                     let l = ui.add(egui::Label::new(label(t)).sense(Sense::click()));
                                     ui.add_space(10.0);
                                     b.clicked() || l.clicked()
@@ -521,7 +648,7 @@ impl App {
                                     self.set_tool(t);
                                     ui.ctx().data_mut(|d| {
                                         d.insert_temp(id, ti);
-                                        d.insert_temp(pop, false);
+                                        d.insert_temp(open_id, None::<usize>);
                                     });
                                 }
                             }
@@ -529,16 +656,44 @@ impl App {
                     });
                     let clicked_away = ui.input(|i| i.pointer.any_pressed()) && !inner.response.contains_pointer() && !resp.contains_pointer();
                     if clicked_away || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        ui.ctx().data_mut(|d| d.insert_temp(pop, false));
+                        ui.ctx().data_mut(|d| d.insert_temp(open_id, None::<usize>));
                     }
                 }
                 // Groups of different kinds get a hairline between them.
-                if matches!(gi, 3 | 7 | 9 | 12) {
+                if matches!(gi, 3 | 8 | 11 | 13) {
                     let y = ui.cursor().top() + 1.0;
                     ui.painter().hline(ui.max_rect().left() + 10.0..=ui.max_rect().left() + 34.0, y, Stroke::new(1.0, LINE));
                     ui.add_space(4.0);
                 }
             }
+            // Edit Fill and Outline, as at the foot of CorelDRAW's toolbox.
+            let foot = |ui: &mut egui::Ui, pen: bool| {
+                ui.horizontal(|ui| {
+                    ui.add_space(5.0);
+                    icon_button(ui, slot, false, |p, r, c| foot_icon(p, r, pen, c))
+                })
+                .inner
+            };
+            let y = ui.cursor().top() + 1.0;
+            ui.painter().hline(ui.max_rect().left() + 10.0..=ui.max_rect().left() + 34.0, y, Stroke::new(1.0, LINE));
+            ui.add_space(4.0);
+            if foot(ui, false).on_hover_text("Edit Fill (F11): uniform, fountain, pattern, texture and PostScript fills").clicked() {
+                self.open_fill_dialog();
+            }
+            let pen = foot(ui, true).on_hover_text("Outline: the Outline Pen dialog (F12), no outline, hairline and ready widths");
+            egui::Popup::menu(&pen).show(|ui| {
+                if ui.button("Outline Pen...   F12").clicked() {
+                    self.open_pen_dialog();
+                }
+                if ui.button("No Outline").clicked() {
+                    self.outline_width(None);
+                }
+                for w in [0.0, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, 10.0] {
+                    if ui.button(if w == 0.0 { "Hairline".to_string() } else { format!("{w} pt") }).clicked() {
+                        self.outline_width(Some(w));
+                    }
+                }
+            });
         });
         let _ = Pos2::ZERO;
     }

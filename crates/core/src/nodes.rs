@@ -146,23 +146,66 @@ pub fn to_curve(p: &BezPath, i: usize) -> BezPath {
 
 /// A new node halfway along the segment ending at node `i`.
 pub fn add_node(p: &BezPath, i: usize) -> BezPath {
+    split_at(p, i, 0.5)
+}
+
+/// A new node at `t` (0..1) along the segment ending at node `i`; the curve keeps its shape.
+pub fn split_at(p: &BezPath, i: usize, t: f64) -> BezPath {
     let mut els = p.elements().to_vec();
-    let Some(s) = (i > 0).then(|| start_of(&els, i)).flatten() else { return p.clone() };
+    let Some(s) = (i > 0 && i < els.len()).then(|| start_of(&els, i)).flatten() else { return p.clone() };
+    let t = t.clamp(0.01, 0.99);
     let (a, b) = match els[i] {
-        PathEl::LineTo(e) => (PathEl::LineTo(s.midpoint(e)), PathEl::LineTo(e)),
+        PathEl::LineTo(e) => (PathEl::LineTo(s.lerp(e, t)), PathEl::LineTo(e)),
         PathEl::QuadTo(c, e) => {
             let q = kurbo::QuadBez::new(s, c, e);
-            let (l, r) = (q.subsegment(0.0..0.5), q.subsegment(0.5..1.0));
+            let (l, r) = (q.subsegment(0.0..t), q.subsegment(t..1.0));
             (PathEl::QuadTo(l.p1, l.p2), PathEl::QuadTo(r.p1, r.p2))
         }
         PathEl::CurveTo(c1, c2, e) => {
             let c = CubicBez::new(s, c1, c2, e);
-            let (l, r) = (c.subsegment(0.0..0.5), c.subsegment(0.5..1.0));
+            let (l, r) = (c.subsegment(0.0..t), c.subsegment(t..1.0));
             (PathEl::CurveTo(l.p1, l.p2, l.p3), PathEl::CurveTo(r.p1, r.p2, r.p3))
         }
         _ => return p.clone(),
     };
     els.splice(i..=i, [a, b]);
+    BezPath::from_vec(els)
+}
+
+/// The segment of `p` nearest to `at`: the element it ends at, where along it (0..1), and
+/// how far away it is. Closing lines are not segments of their own here.
+pub fn nearest_segment(p: &BezPath, at: Point) -> Option<(usize, f64, f64)> {
+    use kurbo::ParamCurveNearest;
+    let els = p.elements();
+    let mut best: Option<(usize, f64, f64)> = None;
+    for i in 1..els.len() {
+        let Some(s) = start_of(els, i) else { continue };
+        let seg = match els[i] {
+            PathEl::LineTo(e) => kurbo::PathSeg::Line(kurbo::Line::new(s, e)),
+            PathEl::QuadTo(c, e) => kurbo::PathSeg::Quad(kurbo::QuadBez::new(s, c, e)),
+            PathEl::CurveTo(c1, c2, e) => kurbo::PathSeg::Cubic(CubicBez::new(s, c1, c2, e)),
+            _ => continue,
+        };
+        let n = seg.nearest(at, 1e-3);
+        let d = n.distance_sq.sqrt();
+        if best.is_none_or(|b| d < b.2) {
+            best = Some((i, n.t, d));
+        }
+    }
+    best
+}
+
+/// The curved segment ending at node `i`, pulled so that its point at `t` moves by `d`
+/// (its end nodes stay): what dragging a curve between two nodes does. Lines stay lines.
+pub fn drag_segment(p: &BezPath, i: usize, t: f64, d: kurbo::Vec2) -> BezPath {
+    let mut els = p.elements().to_vec();
+    if let Some(PathEl::CurveTo(c1, c2, _)) = els.get_mut(i) {
+        let t = t.clamp(0.1, 0.9);
+        // Both handles move, the nearer one more, by just enough to carry the point along.
+        let k = 1.0 / (3.0 * t * (1.0 - t) * ((1.0 - t).powi(2) + t * t));
+        *c1 += d * ((1.0 - t) * k);
+        *c2 += d * (t * k);
+    }
     BezPath::from_vec(els)
 }
 
@@ -326,6 +369,44 @@ pub fn align(p: &BezPath, idx: &[usize], horizontal: bool) -> BezPath {
     let avg = pts.iter().map(|q| if horizontal { q.y } else { q.x }).sum::<f64>() / pts.len() as f64;
     for &i in idx {
         let f = |q: Point| if horizontal { Point::new(q.x, avg) } else { Point::new(avg, q.y) };
+        els[i] = match els[i] {
+            PathEl::MoveTo(q) => PathEl::MoveTo(f(q)),
+            PathEl::LineTo(q) => PathEl::LineTo(f(q)),
+            PathEl::QuadTo(c, q) => PathEl::QuadTo(c, f(q)),
+            PathEl::CurveTo(a, b, q) => PathEl::CurveTo(a, b, f(q)),
+            e => e,
+        };
+    }
+    BezPath::from_vec(els)
+}
+
+/// The stretch of curve between the first and the last of the picked nodes `idx`, as a curve
+/// of its own (Copy Segment); None when they are not two nodes of one subpath.
+pub fn segment(p: &BezPath, idx: &[usize]) -> Option<BezPath> {
+    let els = p.elements();
+    let (a, z) = (*idx.iter().min()?, *idx.iter().max()?);
+    if a == z || z >= els.len() || els[a + 1..=z].iter().any(|e| matches!(e, PathEl::MoveTo(_) | PathEl::ClosePath)) {
+        return None;
+    }
+    let mut out = BezPath::new();
+    out.move_to(els[a].end_point()?);
+    els[a + 1..=z].iter().for_each(|e| out.push(*e));
+    Some(out)
+}
+
+/// Nodes `idx` spaced evenly between the outermost two, across (`horizontal`) or down.
+pub fn distribute(p: &BezPath, idx: &[usize], horizontal: bool) -> BezPath {
+    let mut els = p.elements().to_vec();
+    let at = |q: Point| if horizontal { q.x } else { q.y };
+    let mut order: Vec<(usize, f64)> = idx.iter().filter_map(|&i| Some((i, at(els.get(i)?.end_point()?)))).collect();
+    if order.len() < 3 {
+        return p.clone();
+    }
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let (lo, hi) = (order[0].1, order[order.len() - 1].1);
+    for (n, &(i, _)) in order.iter().enumerate() {
+        let v = lo + (hi - lo) * n as f64 / (order.len() - 1) as f64;
+        let f = |q: Point| if horizontal { Point::new(v, q.y) } else { Point::new(q.x, v) };
         els[i] = match els[i] {
             PathEl::MoveTo(q) => PathEl::MoveTo(f(q)),
             PathEl::LineTo(q) => PathEl::LineTo(f(q)),
@@ -651,6 +732,16 @@ mod tests {
         assert_eq!(a.elements()[1].end_point(), Some(Point::new(100.0, 0.0)));
         let h = align(&square(), &[0, 2], true);
         assert_eq!(h.elements()[0].end_point().unwrap().y, 50.0);
+        let mut uneven = BezPath::new();
+        uneven.move_to((0.0, 0.0));
+        [(10.0, 5.0), (70.0, 9.0), (100.0, 0.0)].iter().for_each(|&q| uneven.line_to(q));
+        let d = distribute(&uneven, &[0, 1, 2, 3], true);
+        let xs: Vec<f64> = d.elements().iter().map(|e| e.end_point().unwrap().x).collect();
+        assert!(xs.iter().zip([0.0, 100.0 / 3.0, 200.0 / 3.0, 100.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{xs:?}");
+        assert_eq!(d.elements()[2].end_point().unwrap().y, 9.0);
+        let s = segment(&uneven, &[1, 2]).unwrap();
+        assert_eq!(s.elements(), &[PathEl::MoveTo(Point::new(10.0, 5.0)), PathEl::LineTo(Point::new(70.0, 9.0))]);
+        assert!(segment(&uneven, &[2]).is_none());
     }
 
     #[test]

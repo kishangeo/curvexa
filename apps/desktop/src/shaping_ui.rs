@@ -41,6 +41,8 @@ pub struct ShapingState {
     pub copy_effect: bool,
     /// Copy Effect From keeps a live link (Clone Effect From).
     pub clone: bool,
+    /// The Freehand tool as the Artistic Media tool: strokes become brush strokes.
+    pub art: bool,
 }
 
 impl Default for ShapingState {
@@ -64,13 +66,14 @@ impl Default for ShapingState {
             block: None,
             copy_effect: false,
             clone: false,
+            art: false,
         }
     }
 }
 
 /// Shapes the brushes can work on: plain shapes and curves (made curves as they are brushed).
 fn brushable(s: &Shape) -> bool {
-    matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_))
+    matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_))
 }
 
 impl App {
@@ -226,6 +229,12 @@ impl App {
             Tool::DropShadow => {
                 ui.weak("Drag from an object to where its shadow falls");
             }
+            Tool::BlockShadowTool => {
+                ui.weak("Drag from an object: a solid shadow as long as the drag, a separate object behind it");
+            }
+            Tool::Freehand if st.art => {
+                ui.weak("Draw a stroke: it becomes a tapering brush stroke. Other kinds: Effects > Artistic Media");
+            }
             Tool::Transparency => {
                 ui.weak("Drag across an object: opaque at the start, clear at the end (Ctrl: radial)");
             }
@@ -298,7 +307,7 @@ impl App {
                 ui.label("Colour");
                 crate::edit_ui::cmyk_edit(ui, &mut colour);
             });
-            ui.weak("Direction like CorelDRAW angles: 0° right, 90° up; -45° is down-right.");
+            ui.weak("Direction in degrees: 0° right, 90° up; -45° is down-right.");
             make = ui.button("Apply").clicked();
         });
         if make {

@@ -15,6 +15,7 @@ pub fn outline_to_object(s: &Shape) -> Option<Shape> {
     let width = if st.width > 0.0 { st.width } else { 0.1 };
     let (line, heads) = outline::arrows(&s.to_path(), st);
     let mut pen = kurbo::Stroke::new(width)
+        .with_miter_limit(st.miter_ratio())
         .with_caps(match st.cap {
             outline::Cap::Butt => kurbo::Cap::Butt,
             outline::Cap::Round => kurbo::Cap::Round,
@@ -33,6 +34,19 @@ pub fn outline_to_object(s: &Shape) -> Option<Shape> {
     heads.iter().flat_map(|h| h.iter()).for_each(|e| out.push(e));
     let mut o = Shape::new(Geometry::Path(out), Affine::IDENTITY);
     (o.fill, o.stroke, o.opacity, o.blend) = (Fill::Solid(st.color), None, s.opacity, s.blend);
+    Some(o)
+}
+
+/// The outline of `s` as a flat nib draws it (Outline Pen > Calligraphy): a filled object.
+/// The nib is `stretch` (0..1) of the width thick and turned `angle` degrees anticlockwise.
+pub fn nib_outline(s: &Shape, stretch: f64, angle: f64) -> Option<Shape> {
+    // Squash the page so the nib is round, outline there, and stretch back.
+    let nib = Affine::rotate(-angle.to_radians()) * Affine::scale_non_uniform(1.0, stretch.clamp(0.01, 1.0));
+    let mut flat = Shape::new(Geometry::Path(nib.inverse() * s.to_path()), Affine::IDENTITY);
+    flat.stroke = s.stroke.clone();
+    (flat.opacity, flat.blend) = (s.opacity, s.blend);
+    let mut o = outline_to_object(&flat)?;
+    o.transform = nib;
     Some(o)
 }
 
@@ -187,7 +201,7 @@ pub fn eraser_area(track: &[Point], width: f64) -> BezPath {
 /// missed it or it cannot be erased.
 // Limitation: closed shapes only; open lines are not split by the eraser yet.
 pub fn erase(s: &Shape, area: &BezPath) -> Option<Shape> {
-    if !matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Path(_)) {
+    if !matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_)) {
         return None;
     }
     let full = s.to_path();
@@ -340,7 +354,7 @@ pub fn curves_deep(g: &Geometry) -> Option<Geometry> {
         new.iter().any(Option::is_some).then(|| v.iter().zip(new).map(|(c, n)| Shape { geometry: n.unwrap_or_else(|| c.geometry.clone()), ..c.clone() }).collect())
     };
     match g {
-        Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Text { .. } => Some(Geometry::Path(g.to_local_path())),
+        Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Text { .. } => Some(Geometry::Path(g.to_local_path())),
         Geometry::Group(v) => kids(v).map(Geometry::Group),
         Geometry::Clip { frame, contents } => {
             let f = curves_deep(&frame.geometry);

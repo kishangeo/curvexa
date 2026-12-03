@@ -37,7 +37,7 @@ impl Report {
 
     /// One line per approximation, for the status bar or CLI.
     pub fn summary(&self) -> String {
-        let mut s = format!("CorelDRAW {}: {} objects", self.version, self.objects);
+        let mut s = format!("CDR {}: {} objects", self.version, self.objects);
         for (what, n) in &self.approximations {
             s.push_str(&format!("; {n} {what}"));
         }
@@ -232,6 +232,7 @@ fn text_span(sp: &td::TextSpan, first: &td::TextSpan, report: &mut Report) -> Te
         offset_x: sp.offset_x_pct / 100.0,
         underline: sp.underline != LineStyle::None,
         strike: sp.strikethrough != LineStyle::None,
+        overline: false,
     }
 }
 
@@ -490,6 +491,10 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             },
             start_arrow: arrow(st, true, k),
             end_arrow: arrow(st, false, k),
+            behind: st.behind_fill,
+            scale: st.scale_with_object,
+            miter: 0.0,
+            nib: (st.stretch < 0.995).then_some((st.stretch, st.nib_angle)),
         }
     });
     Some(Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade, mask: tmask, mask_pieces: None })

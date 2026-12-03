@@ -32,6 +32,9 @@ mod shapes_ui;
 mod text_ui;
 mod files_ui;
 mod library_ui;
+mod colour;
+mod fill_ui;
+mod shape_tool;
 
 use canvas::{Drag, Tool};
 use eframe::egui::{self, Color32, ComboBox, DragValue, Key, Modifiers, Sense, Vec2};
@@ -47,7 +50,7 @@ const NUDGE: f64 = 7.2;
 /// (for checking the look without someone at the screen).
 fn screenshot_tick(ctx: &egui::Context) {
     let Some(path) = std::env::var_os("CURVEXA_SHOT") else { return };
-    if ctx.cumulative_frame_nr() == 12 {
+    if ctx.cumulative_frame_nr() == 12 + 6 * shot_script().len() as u64 {
         ctx.request_screenshot(move |image| {
             let [w, h] = image.size;
             let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
@@ -56,6 +59,22 @@ fn screenshot_tick(ctx: &egui::Context) {
         });
     }
     ctx.request_repaint();
+}
+
+/// A menu longer than the window is high scrolls instead of running off the screen.
+fn tall(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    let room = ui.ctx().content_rect().height() - 48.0;
+    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, body);
+}
+
+/// Screenshot mode: CURVEXA_SHOT_CLICKS="x,y;x,y,d;x,y,r;x,y,c;x,y>x2,y2" plays a click, a double-click,
+/// a right-click, a Ctrl+click and a drag (six frames each, from frame 4) before the screenshot, so what the
+/// mouse does can be checked without someone at the screen.
+fn shot_script() -> Vec<String> {
+    if std::env::var_os("CURVEXA_SHOT").is_none() {
+        return vec![];
+    }
+    std::env::var("CURVEXA_SHOT_CLICKS").map_or(vec![], |s| s.split(';').map(str::to_string).collect())
 }
 
 /// Reads any drawing Curvexa opens: the document, the path Save should use
@@ -81,8 +100,8 @@ const EXPORT_FORMATS: [(&str, &str); 11] = [
     ("PDF document (all pages)", "pdf"),
     ("PNG image (page, 300 dpi)", "png"),
     ("SVG drawing (page)", "svg"),
-    ("CorelDRAW drawing", "cdr"),
-    ("Corel CMX exchange", "cmx"),
+    ("CDR drawing", "cdr"),
+    ("CMX exchange", "cmx"),
     ("EPS (page)", "eps"),
     ("Adobe Illustrator (PDF-compatible)", "ai"),
     ("AutoCAD DXF (page)", "dxf"),
@@ -124,9 +143,9 @@ fn main() -> eframe::Result {
 }
 
 /// The toolbox: tool, label, tooltip.
-pub const TOOLS: [(Tool, &str, &str); 48] = [
+pub const TOOLS: [(Tool, &str, &str); 72] = [
     (Tool::Pick, "Pick", "Pick tool: select, move, scale (Space)"),
-    (Tool::Shape, "Shape", "Shape tool: edit nodes of curves (F10)"),
+    (Tool::Shape, "Shape", "Shape tool: edit the nodes of curves, round rectangle corners, cut pies and arcs from ellipses, turn polygons into stars (F10)"),
     (Tool::Freehand, "Freehand", "Freehand tool (F5)"),
     (Tool::Zoom, "Zoom", "Zoom tool: click to zoom in, Shift+click to zoom out, drag a box to zoom to it"),
     (Tool::Pan, "Pan", "Pan tool: drag to move the view"),
@@ -173,6 +192,30 @@ pub const TOOLS: [(Tool, &str, &str); 48] = [
     (Tool::SmartFill, "Smart Fill", "Click inside an area closed in by objects to make it a filled object"),
     (Tool::ShapeBuilder, "Shape Builder", "Shape Builder: drag across the areas overlapping objects make to merge them into one (Alt-drag erases them)"),
     (Tool::Eyedropper, "Eyedropper", "Eyedropper: click to sample an object's fill, outline and transparency, then click others to give them the same"),
+    (Tool::Smooth, "Smooth", "Smooth tool: drag along a curve to even out bumps and corners"),
+    (Tool::Smear, "Smear", "Smear tool: drag from an outline to pull it out or push it in"),
+    (Tool::Twirl, "Twirl", "Twirl tool: drag over an outline to wind it round the brush"),
+    (Tool::Attract, "Attract", "Attract tool: pulls the nodes under the brush towards its centre"),
+    (Tool::Repel, "Repel", "Repel tool: pushes the nodes under the brush away from its centre"),
+    (Tool::Smudge, "Smudge", "Smudge tool: drag across an outline to draw it out with a firm edge"),
+    (Tool::Roughen, "Roughen", "Roughen tool: drag along an outline to make it jagged"),
+    (Tool::ArtMedia, "Artistic Media", "Artistic Media tool: draw a stroke that becomes a tapering brush stroke (brushes, sprayer and calligraphy: Effects > Artistic Media)"),
+    (Tool::BasicShapes, "Basic Shapes", "Basic Shapes tool: triangles, hearts, crosses and more; pick one on the property bar and drag a box"),
+    (Tool::ArrowShapes, "Arrow Shapes", "Arrow Shapes tool: pick an arrow on the property bar and drag a box"),
+    (Tool::FlowchartShapes, "Flowchart Shapes", "Flowchart Shapes tool: pick a flowchart symbol on the property bar and drag a box"),
+    (Tool::BannerShapes, "Banner Shapes", "Banner Shapes tool: ribbons and banners; pick one on the property bar and drag a box"),
+    (Tool::CalloutShapes, "Callout Shapes", "Callout Shapes tool: speech and label shapes; pick one on the property bar and drag a box"),
+    (Tool::DimParallel, "Parallel Dimension", "Parallel Dimension tool: drag between two points for a slanted dimension line"),
+    (Tool::DimHV, "Horizontal or Vertical Dimension", "Horizontal or Vertical Dimension tool: drag between two points; the dimension runs the way the drag mostly goes"),
+    (Tool::DimAngular, "Angular Dimension", "Angular Dimension tool: drag from the corner of the angle along one of its sides"),
+    (Tool::DimSegment, "Segment Dimension", "Segment Dimension tool: click a segment of a curve to measure it between its nodes"),
+    (Tool::Callout3, "Callout", "Callout tool: drag from what the note points at to where the line bends, then click where the text goes"),
+    (Tool::ConnStraight, "Straight-Line Connector", "Straight-Line Connector tool: drag from one object to another; the line follows them"),
+    (Tool::ConnRight, "Right-Angle Connector", "Right-Angle Connector tool: a connector of horizontal and vertical runs"),
+    (Tool::ConnRounded, "Rounded Right-Angle Connector", "Rounded Right-Angle Connector tool: a right-angle connector with rounded corners"),
+    (Tool::AnchorEdit, "Anchor Editing", "Anchor Editing tool: click a connector line, then drag one of its ends to another object or to another point on the same one"),
+    (Tool::ColorEyedropper, "Color Eyedropper", "Color Eyedropper: click an object to sample its fill, then click others to fill them with it (Shift+click samples again)"),
+    (Tool::BlockShadowTool, "Block Shadow", "Block Shadow tool: drag from an object for a solid shadow running that way"),
 ];
 
 pub struct App {
@@ -207,6 +250,8 @@ pub struct App {
     pivot_for: Vec<ShapeId>,
     /// The open "New spot colour" dialog: name and CMYK stand-in being typed.
     ink_dialog: Option<(Option<u32>, String, [f64; 4])>,
+    /// Edit Fill, Outline Pen and the palette strip.
+    pub fills: fill_ui::FillState,
     /// File > Export for Print, when open.
     press: Option<press_ui::PressDialog>,
     /// Live print check: when it last ran (seconds) and what it found.
@@ -305,6 +350,7 @@ impl Default for App {
             pivot: None,
             pivot_for: vec![],
             ink_dialog: None,
+            fills: Default::default(),
             press: None,
             preflight_n: (-10.0, vec![]),
             opening: None,
@@ -369,34 +415,6 @@ enum Align {
     Page,    // P: centre on page
 }
 
-/// CorelDRAW-like default CMYK palette (name, C, M, Y, K in %).
-const PALETTE: &[(&str, f64, f64, f64, f64)] = &[
-    ("Black", 0., 0., 0., 100.),
-    ("90% Black", 0., 0., 0., 90.),
-    ("70% Black", 0., 0., 0., 70.),
-    ("50% Black", 0., 0., 0., 50.),
-    ("30% Black", 0., 0., 0., 30.),
-    ("10% Black", 0., 0., 0., 10.),
-    ("White", 0., 0., 0., 0.),
-    ("Cyan", 100., 0., 0., 0.),
-    ("Magenta", 0., 100., 0., 0.),
-    ("Yellow", 0., 0., 100., 0.),
-    ("Red", 0., 100., 100., 0.),
-    ("Green", 100., 0., 100., 0.),
-    ("Blue", 100., 100., 0., 0.),
-    ("Orange", 0., 60., 100., 0.),
-    ("Gold", 0., 20., 100., 0.),
-    ("Lime", 20., 0., 100., 0.),
-    ("Pink", 0., 40., 20., 0.),
-    ("Lavender", 20., 40., 0., 0.),
-    ("Sky Blue", 60., 0., 0., 0.),
-    ("Navy", 100., 100., 0., 40.),
-    ("Dark Green", 100., 0., 100., 40.),
-    ("Brown", 0., 60., 100., 40.),
-    ("Purple", 60., 100., 0., 0.),
-    ("Teal", 100., 0., 40., 20.),
-];
-
 /// Paper sizes (mm, portrait): ISO A, B and C, JIS B, US, envelopes, cards, photos.
 static PAGE_SIZES: std::sync::LazyLock<Vec<(&'static str, f64, f64)>> = std::sync::LazyLock::new(|| {
     let mut v: Vec<(&'static str, f64, f64)> = vec![];
@@ -436,6 +454,19 @@ const DASHES: &[(&str, &[f64])] = &[
     ("Long dash", &[8.0, 3.0]),
     ("Dot", &[1.0, 2.0]),
     ("Dash-dot", &[4.0, 2.0, 1.0, 2.0]),
+    ("Dense dots", &[1.0, 1.0]),
+    ("Sparse dots", &[1.0, 4.0]),
+    ("Short dash", &[2.0, 2.0]),
+    ("Even dash", &[4.0, 4.0]),
+    ("Wide-gap dash", &[4.0, 6.0]),
+    ("Very long dash", &[12.0, 4.0]),
+    ("Dash-dot-dot", &[4.0, 2.0, 1.0, 2.0, 1.0, 2.0]),
+    ("Long dash-dot", &[8.0, 2.0, 1.0, 2.0]),
+    ("Long dash-dot-dot", &[8.0, 2.0, 1.0, 2.0, 1.0, 2.0]),
+    ("Long-short dash", &[8.0, 2.0, 3.0, 2.0]),
+    ("Double dash", &[6.0, 1.0, 6.0, 4.0]),
+    ("Centre line", &[12.0, 2.0, 2.0, 2.0]),
+    ("Phantom line", &[12.0, 2.0, 2.0, 2.0, 2.0, 2.0]),
 ];
 
 /// One change to an outline, applied to each selected object's own outline.
@@ -625,10 +656,35 @@ fn fountain_props(ui: &mut egui::Ui, f: &mut curvexa_core::fountain::Fountain) {
     f.stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
 }
 
+/// A colour box opening the colour picker (every colour model); the new colour when it changed.
 fn rgb_edit(ui: &mut egui::Ui, c: Color) -> Option<Color> {
-    let mut rgb = c.to_rgb().map(|v| v as f32);
-    // Limitation: RGB picker only; editing a CMYK colour here turns it into RGB. Add CMYK sliders with the color crate.
-    ui.color_edit_button_rgb(&mut rgb).changed().then(|| Color::Rgb { r: rgb[0] as f64, g: rgb[1] as f64, b: rgb[2] as f64 })
+    let mut n = c;
+    fill_ui::color_button(ui, &mut n).then_some(n)
+}
+
+/// Texture fill controls: kind, the two colours, number, feature size, angle, softness, detail.
+fn texture_props(ui: &mut egui::Ui, t: &mut curvexa_core::texture::Texture) {
+    ComboBox::from_id_salt("texture_kind").selected_text(t.kind.name()).width(70.0).show_ui(ui, |ui| {
+        for k in curvexa_core::texture::KINDS {
+            ui.selectable_value(&mut t.kind, k, k.name());
+        }
+    });
+    for c in [&mut t.a, &mut t.b] {
+        if let Some(n) = rgb_edit(ui, *c) {
+            *c = n;
+        }
+    }
+    ui.add(DragValue::new(&mut t.seed).range(0..=32767)).on_hover_text("Texture number: each gives a different texture");
+    let mut mm = t.scale / MM;
+    if ui.add(DragValue::new(&mut mm).range(0.1..=500.0).speed(0.1).suffix(" mm")).on_hover_text("Feature size").changed() {
+        t.scale = mm * MM;
+    }
+    ui.add(DragValue::new(&mut t.angle).range(-360.0..=360.0).suffix("°")).on_hover_text("Angle");
+    let mut soft = (t.softness * 100.0).round();
+    if ui.add(DragValue::new(&mut soft).range(0.0..=100.0).suffix("%")).on_hover_text("Softness: lowers the contrast").changed() {
+        t.softness = soft / 100.0;
+    }
+    ui.add(DragValue::new(&mut t.detail).range(1..=8)).on_hover_text("Detail: layers of finer texture");
 }
 
 impl App {
@@ -754,6 +810,7 @@ impl App {
         let page = kurbo::Rect::new(0.0, 0.0, p.width, p.height);
         let (target, movers) = match (how, self.sel.as_slice()) {
             (_, []) => return,
+            (_, all) if self.edit.align_page => (page, all),
             (Align::Page, all) | (_, all @ [_]) => (page, all),
             (_, [rest @ .., last]) => (doc.find(*last).map(|s| s.bbox()).unwrap_or(page), rest),
         };
@@ -1075,7 +1132,7 @@ impl App {
         let id = shape.id;
         let o = &shape.lens_opts;
         let (mut face, mut look, mut frozen) = (!o.remove_face, o.viewpoint, o.frozen.is_some());
-        ui.checkbox(&mut face, "Paper").on_hover_text("Colour lenses change the blank paper too (off: CorelDRAW's Remove Face)");
+        ui.checkbox(&mut face, "Paper").on_hover_text("Colour lenses change the blank paper too (off: the paper is left as it is)");
         let mut on = look.is_some();
         if ui.checkbox(&mut on, "Viewpoint").on_hover_text("Show what lies at another point").changed() {
             look = on.then(|| shape.bbox().center());
@@ -1585,7 +1642,7 @@ impl App {
             }
             let textures = crate::bitmaps_ui::corel_files("Textures", &["tif", "tiff", "bmp", "jpg"]);
             if !textures.is_empty() {
-                ui.menu_button("CorelDRAW textures", |ui| {
+                ui.menu_button("Installed textures", |ui| {
                     for t in textures {
                         if ui.button(t.file_stem().unwrap_or_default().to_string_lossy()).clicked() {
                             pick = Some(t);
@@ -1833,7 +1890,7 @@ impl App {
             self.sel
                 .iter()
                 .filter_map(|&id| self.engine.doc.find(id))
-                .filter(|s| matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Polygon { .. } | Geometry::Text { .. }))
+                .filter(|s| matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Text { .. }))
                 .map(|s| Command::SetGeometry { id: s.id, geometry: Geometry::Path(s.geometry.to_local_path()) })
                 .collect(),
         );
@@ -1855,7 +1912,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.fill_dialog_open() {
             return;
         }
         let cmd = Modifiers::COMMAND;
@@ -1881,7 +1938,12 @@ impl App {
             self.options_open = true;
         }
         if pressed(cmd, Key::A) {
-            self.sel = self.engine.doc.pages[self.page].inside(kurbo::Rect::new(-1e9, -1e9, 1e9, 1e9));
+            // With the Shape tool on selected curves: all their nodes, as in CorelDRAW.
+            if self.tool == Tool::Shape && !self.sel.is_empty() {
+                self.select_all_nodes();
+            } else {
+                self.sel = self.engine.doc.pages[self.page].inside(kurbo::Rect::new(-1e9, -1e9, 1e9, 1e9));
+            }
         }
         // Space: to the Pick tool, and back to the tool before (CorelDRAW's habit).
         if self.text_edit.is_none() && pressed(Modifiers::NONE, Key::Space) {
@@ -1908,6 +1970,19 @@ impl App {
         }
         if pressed(Modifiers::SHIFT, Key::PageDown) {
             self.arrange(false);
+        }
+        // Selection groups: Ctrl+1..9 keeps the selection, Alt+1..9 brings it back.
+        for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].into_iter().enumerate() {
+            if pressed(cmd, key) && !self.sel.is_empty() {
+                self.edit.sel_groups[n] = self.sel.clone();
+                self.status = format!("Selection group {} saved: Alt+{} selects it", n + 1, n + 1);
+            }
+            if pressed(Modifiers::ALT, key) {
+                let found: Vec<_> = self.edit.sel_groups[n].iter().copied().filter(|&id| self.engine.doc.find(id).is_some()).collect();
+                if !found.is_empty() {
+                    self.sel = found;
+                }
+            }
         }
         for (key, dx, dy) in [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)] {
             let nudge = self.nudge;
@@ -1938,14 +2013,65 @@ impl App {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
+        use curvexa_core::technical::{DimKind, Route};
+        use edit_ui::Props;
         self.finish_pen(false);
         self.end_text_edit();
-        self.tool = tool;
+        // CorelDRAW's separate toolbox tools that are one tool with a setting here.
+        if let Some(b) = Tool::BRUSHES.iter().find(|b| b.0 == tool) {
+            self.shaping.brush = b.1;
+        }
+        if let Some(i) = Tool::FAMILIES.iter().position(|&f| f == tool) {
+            (self.shapes.family, self.shapes.shape) = (i, 0);
+        }
+        let dim = |k, segment, hv| (k, segment, hv);
+        match tool {
+            Tool::ArtMedia | Tool::Freehand => self.shaping.art = tool == Tool::ArtMedia,
+            Tool::DimParallel => (self.tech.dim_kind, self.tech.segment, self.tech.hv) = dim(DimKind::Parallel, false, false),
+            Tool::DimHV => (self.tech.dim_kind, self.tech.segment, self.tech.hv) = dim(DimKind::Horizontal, false, true),
+            Tool::DimAngular => (self.tech.dim_kind, self.tech.segment, self.tech.hv) = dim(DimKind::Angular, false, false),
+            Tool::DimSegment => (self.tech.dim_kind, self.tech.segment, self.tech.hv) = dim(DimKind::Parallel, true, false),
+            Tool::Callout3 => (self.tech.dim_kind, self.tech.segment, self.tech.hv) = dim(DimKind::Callout, false, false),
+            Tool::ConnStraight => self.tech.route = Route::Straight,
+            Tool::ConnRight => self.tech.route = Route::RightAngle,
+            Tool::ConnRounded => self.tech.route = Route::Rounded(8.0),
+            Tool::ColorEyedropper => self.edit.dropper_props = Props::COLOUR,
+            Tool::Eyedropper if self.edit.dropper_props == Props::COLOUR => self.edit.dropper_props = Props::ALL,
+            _ => {}
+        }
+        self.tech.anchors = tool == Tool::AnchorEdit;
+        self.tool = tool.base();
+    }
+
+    /// The toolbox entry that stands for the tool in use with its present setting.
+    pub fn shown_tool(&self) -> Tool {
+        use curvexa_core::technical::{DimKind, Route};
+        match self.tool {
+            Tool::Shape if self.tech.anchors => Tool::AnchorEdit,
+            Tool::ShapeBrush => Tool::BRUSHES.iter().find(|b| b.1 == self.shaping.brush).map_or(self.tool, |b| b.0),
+            Tool::PerfectShape => Tool::FAMILIES.get(self.shapes.family).copied().unwrap_or(self.tool),
+            Tool::Freehand if self.shaping.art => Tool::ArtMedia,
+            Tool::Dimension if self.tech.segment => Tool::DimSegment,
+            Tool::Dimension if self.tech.hv => Tool::DimHV,
+            Tool::Dimension => match self.tech.dim_kind {
+                DimKind::Parallel => Tool::DimParallel,
+                DimKind::Angular => Tool::DimAngular,
+                DimKind::Callout => Tool::Callout3,
+                _ => Tool::Dimension,
+            },
+            Tool::Connector => match self.tech.route {
+                Route::Straight => Tool::ConnStraight,
+                Route::RightAngle => Tool::ConnRight,
+                Route::Rounded(_) => Tool::ConnRounded,
+            },
+            Tool::Eyedropper if self.edit.dropper_props == edit_ui::Props::COLOUR => Tool::ColorEyedropper,
+            t => t,
+        }
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
+            ui.menu_button("File", |ui| tall(ui, |ui| {
                 if ui.button("New        Ctrl+N").clicked() && self.confirm_discard() {
                     self.reset(Document::default(), None);
                 }
@@ -1965,11 +2091,11 @@ impl App {
                 if ui.button("Import...  Ctrl+I").clicked() {
                     self.import_dialog();
                 }
-                if ui.button("Export...  Ctrl+E").on_hover_text("PDF, PNG, SVG, EPS, AI, DXF, CorelDRAW and more: pick the type in the save dialog").clicked() {
+                if ui.button("Export...  Ctrl+E").on_hover_text("PDF, PNG, SVG, EPS, AI, DXF, CDR and more: pick the type in the save dialog").clicked() {
                     self.export_any();
                 }
                 ui.menu_button("Export As", |ui| {
-                    for (label, ext) in [("PDF (all pages)...", "pdf"), ("PNG (page, 300 dpi)...", "png"), ("SVG (page)...", "svg"), ("CorelDRAW (X4 and later)...", "cdr"), ("Corel CMX (exchange)...", "cmx"), ("EPS (page)...", "eps"), ("Illustrator AI (PDF-compatible)...", "ai"), ("DXF (page, AutoCAD 2000)...", "dxf"), ("PLT / HPGL for cutters (page)...", "plt"), ("3D objects (OBJ)...", "obj"), ("Flash (SWF, page)...", "swf")] {
+                    for (label, ext) in [("PDF (all pages)...", "pdf"), ("PNG (page, 300 dpi)...", "png"), ("SVG (page)...", "svg"), ("CDR (version 14 and later)...", "cdr"), ("CMX (exchange)...", "cmx"), ("EPS (page)...", "eps"), ("Illustrator AI (PDF-compatible)...", "ai"), ("DXF (page, AutoCAD 2000)...", "dxf"), ("PLT / HPGL for cutters (page)...", "plt"), ("3D objects (OBJ)...", "obj"), ("Flash (SWF, page)...", "swf")] {
                         if ui.button(label).clicked() {
                             self.export(ext);
                         }
@@ -2001,7 +2127,7 @@ impl App {
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            });
+            }));
             ui.menu_button("Edit", |ui| {
                 if ui.add_enabled(self.engine.can_undo(), egui::Button::new("Undo      Ctrl+Z")).clicked() {
                     self.engine.undo();
@@ -2030,7 +2156,7 @@ impl App {
                 ui.separator();
                 self.edit_menu_more(ui);
             });
-            ui.menu_button("View", |ui| {
+            ui.menu_button("View", |ui| tall(ui, |ui| {
                 if ui.button("Page Sorter").on_hover_text("All pages as thumbnails: go to, reorder or delete pages").clicked() {
                     self.sorter.open = true;
                     ui.close();
@@ -2049,6 +2175,9 @@ impl App {
                 }
                 if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Zoom to Selection  Shift+F2")).clicked() {
                     self.zoom_to_selection();
+                }
+                if ui.button("Zoom to All Objects  F4").clicked() {
+                    self.zoom_to_all();
                 }
                 self.view_menu_prepress(ui);
                 ui.separator();
@@ -2078,14 +2207,57 @@ impl App {
                 self.view_menu_more(ui);
                 ui.separator();
                 ui.checkbox(&mut self.edit.smart_guides, "Smart guides").on_hover_text("While moving, edges and centres line up with other objects', shown by magenta lines");
+                ui.menu_button("Guidelines", |ui| {
+                    let p = &self.engine.doc.pages[self.page];
+                    let (w, h, old) = (p.width, p.height, p.guides.clone());
+                    let v = |pos: f64| curvexa_core::Guide { vertical: true, pos, ..Default::default() };
+                    let hz = |pos: f64| curvexa_core::Guide { vertical: false, pos, ..Default::default() };
+                    if ui.button("Guidelines Setup...").on_hover_text("Each guideline's position, angle, lock and colour").clicked() {
+                        self.view.guides_window = true;
+                    }
+                    ui.separator();
+                    let presets: [(&str, Vec<curvexa_core::Guide>); 5] = [
+                        ("One Inch Margins", vec![v(72.0), v(w - 72.0), hz(72.0), hz(h - 72.0)]),
+                        ("Page Borders", vec![v(0.0), v(w), hz(0.0), hz(h)]),
+                        ("Bleed Area", { let b = self.engine.doc.bleed; vec![v(-b), v(w + b), hz(-b), hz(h + b)] }),
+                        ("Three Columns", vec![v(w / 3.0), v(w * 2.0 / 3.0)]),
+                        ("Basic Grid (one inch)", (1..).map(|i| i as f64 * 72.0).take_while(|x| *x < w).map(v).chain((1..).map(|i| i as f64 * 72.0).take_while(|y| *y < h).map(hz)).collect()),
+                    ];
+                    for (name, add) in presets {
+                        if ui.button(name).clicked() {
+                            let guides = old.iter().copied().chain(add.into_iter().filter(|g| !old.contains(g))).collect();
+                            self.apply(Command::SetGuides { page: self.page, guides });
+                        }
+                    }
+                    ui.separator();
+                    if ui.add_enabled(!old.is_empty(), egui::Button::new("Clear All Guidelines")).clicked() {
+                        self.apply(Command::SetGuides { page: self.page, guides: vec![] });
+                    }
+                });
                 ui.label("Drag from a ruler to add a guide; drag it back to remove it.");
-            });
-            ui.menu_button("Object", |ui| {
+            }));
+            ui.menu_button("Object", |ui| tall(ui, |ui| {
+                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Edit Fill...        F11")).on_hover_text("Every fill type, colour model and palette (also a double-click on the fill box of the status bar)").clicked() {
+                    self.open_fill_dialog();
+                }
+                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Outline Pen...      F12")).on_hover_text("Colour, width, style, corners, caps and arrowheads of the outline").clicked() {
+                    self.open_pen_dialog();
+                }
+                ui.separator();
                 if ui.button("Group               Ctrl+G").clicked() {
                     self.group();
                 }
                 if ui.button("Ungroup             Ctrl+U").clicked() {
                     self.ungroup();
+                }
+                if ui.button("Ungroup All").on_hover_text("Ungroups the selection and every group inside it").clicked() {
+                    // ponytail: one undo step per level of nesting; a core command if that grates.
+                    for _ in 0..32 {
+                        if !self.sel.iter().any(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Group(_)))) {
+                            break;
+                        }
+                        self.ungroup();
+                    }
                 }
                 if ui.button("Combine             Ctrl+L").clicked() {
                     self.combine();
@@ -2100,6 +2272,20 @@ impl App {
                     }
                     if ui.button("Extract Contents").clicked() {
                         self.extract_contents();
+                    }
+                    if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Create Empty PowerClip Frame")).on_hover_text("The selected objects become frames with nothing inside yet; Place Inside Frame fills them").clicked() {
+                        let doc = &self.engine.doc;
+                        let cmds = self.sel.iter().filter(|&&id| !matches!(doc.find(id).map(|s| &s.geometry), Some(Geometry::Clip { .. }) | None)).map(|&frame| Command::PlaceInside { frame, contents: vec![] }).collect();
+                        self.apply(Command::Batch(cmds));
+                    }
+                    let clips: Vec<ShapeId> = self.sel.iter().copied().filter(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Clip { .. }))).collect();
+                    let mut locked = !clips.iter().any(|id| self.engine.doc.loose_clips.contains(id));
+                    if ui.add_enabled(!clips.is_empty(), egui::Checkbox::new(&mut locked, "Lock Contents to PowerClip")).on_hover_text("On: the contents move, turn and scale with the frame. Off: the frame moves and the contents stay where they are").changed() {
+                        self.apply(Command::Batch(clips.iter().map(|&id| Command::SetClipLock { id, locked }).collect()));
+                    }
+                    if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Copy PowerClip From...")).on_hover_text("Then click a PowerClip: the selected objects become frames holding copies of its contents").clicked() {
+                        self.extras.copy_clip = true;
+                        self.status = "Click the PowerClip whose contents the selection should get".into();
                     }
                     match self.extras.clip_edit.clone() {
                         None => {
@@ -2169,6 +2355,7 @@ impl App {
                             self.align(how);
                         }
                     }
+                    ui.checkbox(&mut self.edit.align_page, "Align to Page Edges").on_hover_text("Left, right, top, bottom and centres line up with the page, not the last selected object");
                     ui.separator();
                     if ui.button("Distribute Horizontally").clicked() {
                         self.distribute(true);
@@ -2203,6 +2390,11 @@ impl App {
                 if ui.button("Transformations...").on_hover_text("Move, rotate, scale, size or skew by numbers, on the objects or on copies").clicked() {
                     self.shapes.tf = Some(shapes_ui::TfTab::Position);
                 }
+                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Clear Transformations")).on_hover_text("Undo every rotation, scaling, mirroring and skew of the object; it stays where it is").clicked() {
+                    let doc = &self.engine.doc;
+                    let cmds = self.sel.iter().filter_map(|&id| doc.find(id)).map(|s| Command::Transform { id: s.id, by: Affine::translate(s.transform.translation()) * s.transform.inverse() }).collect();
+                    self.apply(Command::Batch(cmds));
+                }
                 ui.menu_button("Order", |ui| self.order_menu(ui));
                 self.hide_lock_menu(ui);
                 self.object_menu_more2(ui);
@@ -2214,7 +2406,7 @@ impl App {
                 if ui.button("To Back of Layer    Shift+PgDn").clicked() {
                     self.arrange(false);
                 }
-            });
+            }));
             ui.menu_button("Effects", |ui| {
                 if ui.button("Blend").on_hover_text("Select two objects; the one behind is the start").clicked() {
                     self.make_blend();
@@ -2247,6 +2439,21 @@ impl App {
                 ui.menu_button("Presets", |ui| self.presets_menu(ui));
                 if ui.button("Break Blend Apart").clicked() {
                     self.break_blend();
+                }
+                if ui.button("Split Blend").on_hover_text("Two blends that meet at the middle step").clicked() {
+                    let doc = &self.engine.doc;
+                    let cmds: Vec<Command> = self.sel.iter().filter_map(|&id| match doc.find(id).map(|s| &s.geometry) {
+                        Some(Geometry::Blend { steps, .. }) => Some(Command::SplitBlend { id, at: steps.div_ceil(2) }),
+                        _ => None,
+                    }).collect();
+                    if cmds.is_empty() {
+                        self.status = "Select a blend".into();
+                    } else {
+                        let ids = self.apply(Command::Batch(cmds));
+                        if !ids.is_empty() {
+                            self.sel = ids;
+                        }
+                    }
                 }
                 ui.separator();
                 use curvexa_core::contour::Direction;
@@ -2405,79 +2612,74 @@ impl App {
     }
 
     fn palette(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-            ui.add_space(4.0);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
-            ui.painter().rect_stroke(rect, 4.0, (1.0, Color32::GRAY), egui::StrokeKind::Inside);
-            ui.painter().line_segment([rect.left_bottom() + Vec2::new(3.0, -3.0), rect.right_top() + Vec2::new(-3.0, 3.0)], (1.5, Color32::from_rgb(0xE5, 0x48, 0x4D)));
-            let resp = resp.on_hover_text("No fill (left click) / no outline (right click)");
-            if resp.clicked() {
-                let c = self.each(|id| Command::SetFill { id, fill: Fill::None });
-                self.apply(c);
-            }
-            if resp.secondary_clicked() {
-                let c = self.each(|id| Command::SetStroke { id, stroke: None });
-                self.apply(c);
-            }
-            for (name, col) in self.palette_colours() {
-                let _ = self.swatch(ui, col, name, false);
-            }
+        self.restore_palette();
+        ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+        ui.add_space(3.0);
+        // The palette menu: which palette is shown, its columns, opening and saving palettes.
+        let name = self.edit.palette.as_ref().map_or(colour::BUILTIN[0].to_string(), |p| p.0.clone());
+        ui.menu_button(egui::RichText::new("\u{25B8}").size(12.0), |ui| self.palette_chooser(ui)).response.on_hover_text(format!("{name}\nClick to choose another palette or change the columns"));
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::click());
+        ui.painter().rect_stroke(rect, 3.0, (1.0, Color32::GRAY), egui::StrokeKind::Inside);
+        ui.painter().line_segment([rect.left_bottom() + Vec2::new(3.0, -3.0), rect.right_top() + Vec2::new(-3.0, 3.0)], (1.5, Color32::from_rgb(0xE5, 0x48, 0x4D)));
+        let resp = resp.on_hover_text("No fill (left click) / no outline (right click)");
+        if resp.clicked() {
+            let c = self.each(|id| Command::SetFill { id, fill: Fill::None });
+            self.apply(c);
+        }
+        if resp.secondary_clicked() {
+            let c = self.each(|id| Command::SetStroke { id, stroke: None });
+            self.apply(c);
+        }
+        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                for (name, col) in self.palette_colours() {
+                    let hover = format!("{name}\n{}", colour::describe(col, &self.engine.doc));
+                    let _ = self.swatch(ui, col, hover, false);
+                }
+            });
             // The document's spot inks, at full strength.
             ui.add_space(4.0);
             let inks = self.engine.doc.inks.clone();
-            for ink in &inks {
-                let [c, m, y, k] = ink.cmyk.map(|v| (v * 100.0).round());
-                if self.swatch(ui, ink.at(1.0), format!("{} (spot ink)  ~ C{c} M{m} Y{y} K{k}\nDouble-click: edit", ink.name), true) {
-                    self.ink_dialog = Some((Some(ink.id), ink.name.clone(), ink.cmyk));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                for ink in &inks {
+                    let [c, m, y, k] = ink.cmyk.map(|v| (v * 100.0).round());
+                    if self.swatch(ui, ink.at(1.0), format!("{} (spot ink)  ~ C{c} M{m} Y{y} K{k}\nDouble-click: edit", ink.name), true) {
+                        self.ink_dialog = Some((Some(ink.id), ink.name.clone(), ink.cmyk));
+                    }
                 }
-            }
-            if ui.add_sized([20.0, 16.0], egui::Button::new("+").small()).on_hover_text("New spot colour").clicked() {
+            });
+            if ui.add_sized([16.0, 16.0], egui::Button::new("+").small()).on_hover_text("New spot colour").clicked() {
                 self.ink_dialog = Some((None, String::new(), [0.0, 0.0, 0.0, 0.0]));
             }
         });
     }
 
-    /// A palette swatch: left click sets the fill, right click the outline colour.
-    /// Returns true when double-clicked.
+    /// A palette swatch: left click sets the fill, right click the outline colour; pressing
+    /// and holding shows its shades. Returns true when double-clicked.
     fn swatch(&mut self, ui: &mut egui::Ui, col: Color, hover: String, spot: bool) -> bool {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
         let r = if resp.hovered() { rect.expand(1.5) } else { rect };
-        ui.painter().rect_filled(r, 4.0, color32(col));
-        ui.painter().rect_stroke(r, 4.0, (1.0, if resp.hovered() { Color32::WHITE } else { Color32::from_white_alpha(28) }), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(r, 2.0, color32(col));
+        ui.painter().rect_stroke(r, 2.0, (1.0, if resp.hovered() { Color32::WHITE } else { Color32::from_white_alpha(28) }), egui::StrokeKind::Inside);
         if spot {
             // Spot swatches carry a white corner mark, as in CorelDRAW's palettes.
             let c = rect.right_bottom();
             ui.painter().add(egui::Shape::convex_polygon(vec![c, c - egui::vec2(7.0, 0.0), c - egui::vec2(0.0, 7.0)], Color32::WHITE, (1.0, Color32::DARK_GRAY)));
         }
+        if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.press_start_time().is_some_and(|t| i.time - t > 0.45)) && self.fills.shades.is_none() {
+            self.fills.shades = Some((col, rect.left_top() - egui::vec2(6.0, 0.0)));
+        }
         let double = resp.double_clicked();
-        let resp = resp.on_hover_text(format!("{hover}\nLeft click: fill (or the selected characters), right click: outline"));
-        if resp.clicked() && self.restyle_selection(|s| s.color = Some(col)) {
-            return false;
-        }
-        if resp.clicked() && self.color_mesh_node(col) {
-            return false;
-        }
-        if resp.clicked() && self.color_fill_stop(col) {
-            return false;
-        }
-        if resp.clicked() {
-            let cmd = self.each(|id| Command::SetFill { id, fill: Fill::Solid(col) });
-            self.apply(cmd);
+        let resp = resp.on_hover_text(format!("{hover}\nLeft click: fill (or the selected characters), right click: outline\nCtrl+click: mix a little of it in\nPress and hold: shades of this colour"));
+        // Ctrl+click mixes a tenth of the colour into what is there, as in CorelDRAW.
+        let mix = ui.input(|i| i.modifiers.command);
+        if resp.clicked() && self.fills.shades.is_none() {
+            if mix { self.mix_colour(col, false) } else { self.paint_fill(col) }
         }
         if resp.secondary_clicked() {
-            let doc = &self.engine.doc;
-            let cmd = Command::Batch(
-                self.sel
-                    .iter()
-                    .filter_map(|&id| doc.find(id))
-                    .map(|s| {
-                        let width = s.stroke.as_ref().map_or(0.5, |st| st.width);
-                        Command::SetStroke { id: s.id, stroke: Some(Stroke { color: col, ..s.stroke.clone().unwrap_or(Stroke::solid(col, width)) }) }
-                    })
-                    .collect(),
-            );
-            self.apply(cmd);
+            if mix { self.mix_colour(col, true) } else { self.paint_outline(col) }
         }
         double
     }
@@ -2640,7 +2842,10 @@ impl App {
         let chars = self.selected_runs();
         if !typing {
             let hint = if styled { "Text. Typing here replaces the mixed styles with plain text. Double-click the text to type on the canvas." } else { "Text (Enter for a new line). Double-click the text to type on the canvas." };
-            ui.add(egui::TextEdit::multiline(&mut text).desired_rows(1).desired_width(180.0)).on_hover_text(hint);
+            // Scrolls rather than grows: a long paragraph must not make the property bar as tall as itself.
+            egui::ScrollArea::vertical().id_salt("text_field").max_height(24.0).min_scrolled_height(24.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut text).desired_rows(1).desired_width(180.0)).on_hover_text(hint);
+            });
             if text != *old_text {
                 spans.clear();
             }
@@ -2714,6 +2919,7 @@ impl App {
             for (label, tip, on, set) in [
                 ("U", "Underline", first.underline, (|s: &mut curvexa_core::text::TextSpan, v: bool| s.underline = v) as fn(&mut curvexa_core::text::TextSpan, bool)),
                 ("S", "Strikethrough", first.strike, |s: &mut curvexa_core::text::TextSpan, v: bool| s.strike = v),
+                ("O", "Overline", first.overline, |s: &mut curvexa_core::text::TextSpan, v: bool| s.overline = v),
             ] {
                 if ui.add(egui::Button::selectable(on, label)).on_hover_text(tip).clicked() {
                     self.restyle_selection(|s| set(s, !on));
@@ -2759,6 +2965,14 @@ impl App {
             let mut v: Vec<f64> = tabs.split([' ', ',', ';']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v * MM / scale).collect();
             v.sort_by(f64::total_cmp);
             para.tabs = v;
+        }
+        let mut rules = !(para.no_start.is_empty() && para.no_end.is_empty());
+        if ui.checkbox(&mut rules, "Break rules").on_hover_text("Paragraph text: characters that may not start a line, and characters that may not end one").changed() {
+            (para.no_start, para.no_end) = if rules { ("!%),.:;?]}\u{00BB}".into(), "([{\u{00AB}".into()) } else { Default::default() };
+        }
+        if rules {
+            ui.add(egui::TextEdit::singleline(&mut para.no_start).desired_width(70.0)).on_hover_text("No line starts with one of these characters");
+            ui.add(egui::TextEdit::singleline(&mut para.no_end).desired_width(40.0)).on_hover_text("No line ends with one of these characters");
         }
         let geometry = Geometry::Text { text, font: font.clone(), size, spans, align, wrap, para };
         if shape.geometry != geometry {
@@ -2929,29 +3143,7 @@ impl App {
             Fill::Fountain(f) => fountain_props(ui, f),
             Fill::Pattern(p) => self.pattern_props(ui, p),
             Fill::Mesh(m) => self.mesh_props(ui, m, first.id),
-            Fill::Texture(t) => {
-                ComboBox::from_id_salt("texture_kind").selected_text(t.kind.name()).width(70.0).show_ui(ui, |ui| {
-                    for k in curvexa_core::texture::KINDS {
-                        ui.selectable_value(&mut t.kind, k, k.name());
-                    }
-                });
-                for c in [&mut t.a, &mut t.b] {
-                    if let Some(n) = rgb_edit(ui, *c) {
-                        *c = n;
-                    }
-                }
-                ui.add(DragValue::new(&mut t.seed).range(0..=32767)).on_hover_text("Texture number: each gives a different texture");
-                let mut mm = t.scale / MM;
-                if ui.add(DragValue::new(&mut mm).range(0.1..=500.0).speed(0.1).suffix(" mm")).on_hover_text("Feature size").changed() {
-                    t.scale = mm * MM;
-                }
-                ui.add(DragValue::new(&mut t.angle).range(-360.0..=360.0).suffix("°")).on_hover_text("Angle");
-                let mut soft = (t.softness * 100.0).round();
-                if ui.add(DragValue::new(&mut soft).range(0.0..=100.0).suffix("%")).on_hover_text("Softness: lowers the contrast").changed() {
-                    t.softness = soft / 100.0;
-                }
-                ui.add(DragValue::new(&mut t.detail).range(1..=8)).on_hover_text("Detail: layers of finer texture");
-            }
+            Fill::Texture(t) => texture_props(ui, t),
         }
         if mesh_for {
             // Each object gets a 2 x 2 mesh over its own area, in its current colour.
@@ -3206,6 +3398,20 @@ impl App {
                     self.sel.clear();
                 }
             }
+            // The Document palette: every colour the drawing uses, as CorelDRAW keeps at the bottom.
+            let rev = self.engine.rev();
+            if self.fills.document.0 != rev {
+                self.fills.document = (rev, curvexa_core::edit::colours_of(self.engine.doc.shapes()));
+            }
+            let room = ((ui.available_width() - 30.0) / 18.0).max(0.0) as usize;
+            if room > 0 && !self.fills.document.1.is_empty() {
+                ui.separator();
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for col in self.fills.document.1.iter().copied().take(room).collect::<Vec<_>>() {
+                    let hover = format!("Document palette: {}", self.colour_label(col));
+                    self.swatch(ui, col, hover, matches!(col, Color::Spot { .. }));
+                }
+            }
         });
     }
 
@@ -3254,15 +3460,22 @@ impl App {
                 sep(ui);
                 ui.spinner();
             }
+            // Messages and hints give way to the print check and the fill and outline at the right.
+            let room = ui.available_width() - 500.0;
+            let brief = |ui: &mut egui::Ui, t: String| {
+                if room > 60.0 {
+                    ui.allocate_ui(Vec2::new(room, 16.0), |ui| ui.add(egui::Label::new(small(t)).truncate()));
+                }
+            };
             if !self.status.is_empty() {
                 sep(ui);
-                ui.label(small(self.status.clone()));
+                brief(ui, self.status.clone());
             } else {
                 // What the modifier keys do with this tool, as CorelDRAW's status bar hints.
                 use canvas::Tool as T;
                 let hint = match self.tool {
                     T::Pick => "Shift: add to selection \u{00B7} Ctrl: constrain \u{00B7} Alt: select inside",
-                    T::Shape => "Shift: more nodes \u{00B7} Double-click: add or delete a node",
+                    T::Shape => "Drag a node, a handle or the curve \u{00B7} Shift or a box: more nodes \u{00B7} Double-click: add or delete a node",
                     T::Rect | T::Ellipse => "Ctrl: square or circle \u{00B7} Shift: draw from the centre",
                     T::InteractiveFill => "Drag across the object \u{00B7} Ctrl: radial \u{00B7} Double-click the arrow: add a colour \u{00B7} Right-click a colour: remove",
                     T::Transparency => "Drag across the object \u{00B7} Ctrl: radial",
@@ -3273,7 +3486,7 @@ impl App {
                 };
                 if !hint.is_empty() {
                     sep(ui);
-                    ui.label(small(hint.into()));
+                    brief(ui, hint.into());
                 }
             }
             // Live preflight, as CorelDRAW's status-bar warning: rerun once a second.
@@ -3331,45 +3544,51 @@ impl App {
             }
             // The selection's fill and outline, as CorelDRAW shows them at the right.
             if let Some((fill, stroke)) = chips {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let chip = |ui: &mut egui::Ui, c: Option<Color32>, ring: bool| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 14.0), Sense::hover());
-                        match c {
-                            Some(c) if ring => {
-                                ui.painter().rect_stroke(r.shrink(1.0), 3.0, (3.0, c), egui::StrokeKind::Inside);
-                            }
-                            Some(c) => {
-                                ui.painter().rect_filled(r, 3.0, c);
-                            }
-                            None => {
-                                ui.painter().rect_stroke(r, 3.0, (1.0, MUTED), egui::StrokeKind::Inside);
-                                ui.painter().line_segment([r.left_bottom(), r.right_top()], (1.0, Color32::from_rgb(0xE5, 0x48, 0x4D)));
-                            }
-                        }
-                    };
-                    let width = stroke.as_ref().map_or("none".to_string(), |s| format!("{:.2} pt", s.width));
-                    ui.label(small(width));
-                    chip(ui, stroke.as_ref().map(|s| color32(s.color)), true);
-                    ui.label(small("Outline".into()));
-                    sep(ui);
-                    let f = match &fill {
-                        Fill::None => None,
-                        Fill::Solid(c) => Some(color32(*c)),
-                        Fill::Linear { start, .. } => Some(color32(*start)),
-                        Fill::Fountain(f) => f.stops.first().map(|s| color32(s.color)),
-                        Fill::Pattern(p) => Some(color32(p.average())),
-                        Fill::Texture(t) => Some(color32(t.average())),
-                        Fill::Mesh(m) => Some(color32(m.average())),
-                    };
-                    chip(ui, f, false);
-                    ui.label(small("Fill".into()));
-                });
+                self.status_chips(ui, &fill, &stroke);
             }
         });
     }
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let (script, n) = (shot_script(), ctx.cumulative_frame_nr());
+        if script.is_empty() {
+            return;
+        }
+        // Only the script moves the mouse: a real one over the window would spoil the run.
+        raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::MouseMoved(_) | egui::Event::PointerGone | egui::Event::Zoom(_)));
+        if n < 4 {
+            return;
+        }
+        let Some(item) = script.get(((n - 4) / 6) as usize) else { return };
+        let pt = |s: &str| {
+            let mut v = s.split(',').filter_map(|v| v.trim().parse::<f32>().ok());
+            Some(egui::pos2(v.next()?, v.next()?))
+        };
+        let (from, to) = item.split_once('>').unwrap_or((item, item));
+        let (Some(a), Some(b)) = (pt(from), pt(to)) else { return };
+        let (double, drag) = (item.ends_with(",d"), a != b);
+        // ",c" holds Ctrl for the click.
+        if item.ends_with(",c") {
+            let on = (n - 4) % 6 < 5;
+            raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers { ctrl: on, command: on, ..Default::default() }));
+        }
+        let button = if item.ends_with(",r") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        match (n - 4) % 6 {
+            0 => raw.events.push(egui::Event::PointerMoved(a)),
+            1 => raw.events.push(press(a, true)),
+            2 if drag => raw.events.push(egui::Event::PointerMoved(a + (b - a) * 0.5)),
+            2 => raw.events.push(press(a, false)),
+            3 if drag => raw.events.push(egui::Event::PointerMoved(b)),
+            3 if double => raw.events.push(press(a, true)),
+            4 if drag => raw.events.push(press(b, false)),
+            4 if double => raw.events.push(press(a, false)),
+            _ => {}
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ui_style::set_centre(ctx.content_rect().center());
@@ -3381,11 +3600,20 @@ impl eframe::App for App {
             if let Some(id) = std::env::var("CURVEXA_SHOT_SELECT").ok().and_then(|v| v.parse().ok()) {
                 self.sel = vec![id];
             }
+            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen opens that dialog.
+            if let Some(t) = std::env::var("CURVEXA_SHOT_TOOL").ok().and_then(|v| TOOLS.iter().find(|t| t.1.eq_ignore_ascii_case(&v))) {
+                self.set_tool(t.0);
+            }
+            match std::env::var("CURVEXA_SHOT_OPEN").as_deref() {
+                Ok("fill") => self.open_fill_dialog(),
+                Ok("pen") => self.open_pen_dialog(),
+                _ => {}
+            }
         }
 
         // A property edit or drag ends when nothing is held and no field has focus.
         let idle = !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused().is_none());
-        if self.engine.previewing() && idle && matches!(self.drag, Drag::None) {
+        if self.engine.previewing() && idle && matches!(self.drag, Drag::None) && !self.fill_dialog_open() {
             self.engine.commit();
         }
 
@@ -3440,7 +3668,7 @@ impl eframe::App for App {
         let tools = if self.view.workspace.toolbox_right { egui::Panel::right("tools") } else { egui::Panel::left("tools") };
         tools.resizable(false).exact_size(46.0).frame(bar(PANEL, 0, 0)).show(ui, |ui| self.toolbox_ui(ui));
         if self.view.workspace.palette {
-            egui::Panel::right("palette").resizable(false).exact_size(34.0).frame(bar(ui_style::BG, 6, 0)).show(ui, |ui| self.palette(ui));
+            egui::Panel::right("palette").resizable(false).exact_size(14.0 + self.fills.columns as f32 * 18.0).frame(bar(ui_style::BG, 6, 0)).show(ui, |ui| self.palette(ui));
         }
         if self.view.workspace.objects {
             let docker = if self.view.workspace.docker_left { egui::Panel::left("objects") } else { egui::Panel::right("objects") };
@@ -3448,6 +3676,9 @@ impl eframe::App for App {
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas_ui(ui));
         self.ink_dialog_ui(&ctx);
+        self.shades_popup(&ctx);
+        self.fill_dialog_ui(&ctx);
+        self.pen_dialog_ui(&ctx);
         self.about_ui(&ctx);
         self.press_ui(&ctx);
         self.prepress_dialogs(&ctx);

@@ -178,7 +178,7 @@ fn svg_stroke(st: &curvexa_core::Stroke) -> String {
         Cap::Square => a.push_str(" stroke-linecap=\"square\""),
     }
     match st.join {
-        Join::Miter => {}
+        Join::Miter => a.push_str(&format!(" stroke-miterlimit=\"{:.2}\"", st.miter_ratio())),
         Join::Round => a.push_str(" stroke-linejoin=\"round\""),
         Join::Bevel => a.push_str(" stroke-linejoin=\"bevel\""),
     }
@@ -785,6 +785,7 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                     curvexa_core::Join::Round => LineJoinStyle::RoundJoin,
                     curvexa_core::Join::Bevel => LineJoinStyle::BevelJoin,
                 });
+                c.set_miter_limit(st.miter_ratio() as f32);
                 c.set_dash_pattern(st.dash_lengths().iter().map(|&d| d as f32), 0.0);
                 write_path(&mut c, &line);
                 c.stroke();

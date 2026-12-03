@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   curvexa-cli ps <in> <out.ps>                           PostScript level 3
   curvexa-cli proof <in> <out.png> <profile.icc> [dpi]   soft proof: the page as that press prints it
   curvexa-cli collect <in> <out-folder> [--pdfx p.icc]   package: drawing, PDF, profile, fonts, bitmaps, report
-  curvexa-cli cdr <in> <out.cdr> [version]              CorelDRAW file (version 7 to 27; default 14, opens in X4 and later)
+  curvexa-cli cdr <in> <out.cdr> [version]              CDR file (version 7 to 27; default 14)
   curvexa-cli script <in.cvx|cdr|new> <script.rhai> <out.cvx|png|svg|pdf|cdr> [--select all]
                                                          run a script (\"new\": an empty A4 page); --select all starts with every object selected
   curvexa-cli trace <image> <out.cvx|svg|pdf|png> [--preset logo|lineart|detailed|clipart|low|high] [--colours n] [--centreline] [--keep]
@@ -180,7 +180,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["cdr", input, out, ref rest @ ..] if rest.len() <= 1 => {
             let version: u16 = rest.first().map_or(Ok(curvexa_io::cdr_write::DEFAULT_VERSION), |s| s.parse()).map_err(|_| "version must be a number")?;
             if !curvexa_io::cdr_write::versions().contains(&version) {
-                return Err(format!("CorelDRAW version {version} can't be written (use {:?})", curvexa_io::cdr_write::versions()));
+                return Err(format!("CDR version {version} can't be written (use {:?})", curvexa_io::cdr_write::versions()));
             }
             let (bytes, report) = curvexa_io::cdr_write::export(&load(input)?, version);
             eprintln!("{}", report.summary());

@@ -77,6 +77,23 @@ impl App {
             }
             self.apply(curvexa_core::Command::Batch(cmds));
         }
+        if ui.add_enabled(!texts.is_empty(), egui::Button::new("Insert Placeholder Text")).on_hover_text("Fills the selected paragraph text with lorem ipsum, to judge a layout before the words exist").clicked() {
+            let cmds: Vec<curvexa_core::Command> = texts
+                .iter()
+                .filter_map(|(id, g)| {
+                    let mut geometry = g.clone();
+                    let curvexa_core::Geometry::Text { text, spans, wrap: Some(_), .. } = &mut geometry else { return None };
+                    (*text, *spans) = (PLACEHOLDER.into(), vec![]);
+                    Some(curvexa_core::Command::SetGeometry { id: *id, geometry })
+                })
+                .collect();
+            if cmds.is_empty() {
+                self.status = "Insert Placeholder Text needs paragraph text (Text > Convert Text makes it)".into();
+            }
+            self.apply(curvexa_core::Command::Batch(cmds));
+        }
+
+
         if ui.add_enabled(!texts.is_empty(), egui::Button::new("Align to Baseline Grid")).on_hover_text("First baselines onto the baseline grid, lines a whole number of grid steps apart (the grid's spacing when it is shown, else 14 pt)").clicked() {
             let g = self.view.baseline.unwrap_or(14.0);
             let doc = &self.engine.doc;
@@ -122,6 +139,16 @@ impl App {
         });
         if ui.add_enabled(fitted.is_some(), egui::Button::new("Straighten Text")).clicked() {
             self.apply(Command::FitTextToPath { text: fitted.unwrap(), path: None, offset: 0.0 });
+        }
+        for (label, tip, across) in [("Mirror Text ↔", "Text on a path runs back from the path's end, mirrored", true), ("Mirror Text ↕", "Text on a path hangs on the other side of the path", false)] {
+            if ui.add_enabled(fitted.is_some(), egui::Button::new(label)).on_hover_text(tip).clicked() {
+                if let Some(mut geometry) = fitted.and_then(|t| self.engine.doc.find(t)).map(|s| s.geometry.clone()) {
+                    if let Geometry::Text { para, .. } = &mut geometry {
+                        if across { para.path_mirror_h ^= true } else { para.path_mirror_v ^= true }
+                    }
+                    self.apply(Command::SetGeometry { id: fitted.unwrap(), geometry });
+                }
+            }
         }
     }
 
@@ -399,3 +426,6 @@ mod tests {
         assert!(!text.is_empty(), "overflow arrived");
     }
 }
+
+/// Text > Insert Placeholder Text.
+const PLACEHOLDER: &str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.";

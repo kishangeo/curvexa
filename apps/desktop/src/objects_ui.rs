@@ -14,6 +14,8 @@ use kurbo::{Affine, BezPath, Point};
 pub struct ObjectsState {
     /// Selected nodes (object, element index), Shape tool.
     pub nodes: Vec<(ShapeId, usize)>,
+    /// Elastic mode: picked nodes farther from the dragged one move less.
+    pub elastic: bool,
     /// Shape tool: Stretch percentage and Rotate angle for the picked nodes.
     pub node_scale: f64,
     pub node_turn: f64,
@@ -26,7 +28,7 @@ pub struct ObjectsState {
 
 impl Default for ObjectsState {
     fn default() -> Self {
-        ObjectsState { nodes: vec![], order_pick: None, corners: None, reduce_mm: 0.2, node_scale: 150.0, node_turn: 15.0 }
+        ObjectsState { nodes: vec![], elastic: false, order_pick: None, corners: None, reduce_mm: 0.2, node_scale: 150.0, node_turn: 15.0 }
     }
 }
 
@@ -228,6 +230,16 @@ impl App {
             let cmd = self.each(|id| Command::BreakClone { id });
             self.apply(cmd);
         }
+        // Select Master / Select Clones: the other end of the clone links of the selection.
+        let links = &self.engine.doc.clones;
+        let master: Vec<_> = links.iter().filter(|l| self.sel.contains(&l.1)).map(|l| l.0).collect();
+        let clones: Vec<_> = links.iter().filter(|l| self.sel.contains(&l.0)).map(|l| l.1).collect();
+        if ui.add_enabled(!master.is_empty(), egui::Button::new("Select Master")).on_hover_text("The original this clone follows").clicked() {
+            self.sel = master;
+        }
+        if ui.add_enabled(!clones.is_empty(), egui::Button::new("Select Clones")).on_hover_text("Every clone of the selected original").clicked() {
+            self.sel = clones;
+        }
     }
 
     pub fn object_menu_more2(&mut self, ui: &mut egui::Ui) {
@@ -299,11 +311,7 @@ impl App {
             return;
         }
         let Some((id, p, idx)) = self.node_target() else {
-            if self.sel.iter().any(|id| matches!(self.engine.doc.find(*id).map(|s| &s.geometry), Some(Geometry::Path(_)))) {
-                ui.weak("Click a node to pick it (Shift adds)");
-                ui.separator();
-            }
-            return;
+            return self.shape_tool_hint(ui);
         };
         let mut new: Option<BezPath> = None;
         let mut extracted: Option<BezPath> = None;
@@ -344,11 +352,33 @@ impl App {
             new = Some(rest);
             extracted = Some(out);
         }
+        let piece = nodes::segment(&p, &idx);
+        if ui.add_enabled(piece.is_some(), egui::Button::new("Copy Segment")).on_hover_text("The curve between the first and last picked node, as an object of its own").clicked() {
+            (new, extracted) = (Some(p.clone()), piece.clone());
+        }
+        if ui.add_enabled(piece.is_some() && !idx.contains(&0), egui::Button::new("Cut Segment")).on_hover_text("Takes that stretch out of the curve as an object of its own").clicked() {
+            // The curve breaks at both ends of the stretch; the stretch itself leaves.
+            let (a, z) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
+            let els = p.elements();
+            let mut rest = BezPath::new();
+            els[..=a].iter().for_each(|e| rest.push(*e));
+            if let Some(q) = els[z].end_point().filter(|_| z + 1 < els.len()) {
+                rest.move_to(q);
+                els[z + 1..].iter().filter(|e| !matches!(e, kurbo::PathEl::ClosePath) || a == 0).for_each(|e| rest.push(*e));
+            }
+            (new, extracted) = (Some(rest), piece);
+        }
         if ui.add_enabled(idx.len() >= 2, egui::Button::new("Align ↔")).on_hover_text("Line the nodes up horizontally").clicked() {
             new = Some(nodes::align(&p, &idx, true));
         }
         if ui.add_enabled(idx.len() >= 2, egui::Button::new("Align ↕")).on_hover_text("Line the nodes up vertically").clicked() {
             new = Some(nodes::align(&p, &idx, false));
+        }
+        if ui.add_enabled(idx.len() >= 3, egui::Button::new("Distribute ↔")).on_hover_text("Space the picked nodes evenly across").clicked() {
+            new = Some(nodes::distribute(&p, &idx, true));
+        }
+        if ui.add_enabled(idx.len() >= 3, egui::Button::new("Distribute ↕")).on_hover_text("Space the picked nodes evenly down").clicked() {
+            new = Some(nodes::distribute(&p, &idx, false));
         }
         // Stretch and rotate the picked nodes about their centre.
         if idx.len() >= 2 {
@@ -362,6 +392,13 @@ impl App {
                 if ui.button("Rotate").on_hover_text("Turn the picked nodes about their centre (counter-clockwise)").clicked() {
                     new = Some(nodes::transform_nodes(&p, &idx, about(kurbo::Affine::rotate(-self.objects.node_turn.to_radians()))));
                 }
+                if ui.button("\u{21D4}").on_hover_text("Reflect the picked nodes left to right").clicked() {
+                    new = Some(nodes::transform_nodes(&p, &idx, about(kurbo::Affine::scale_non_uniform(-1.0, 1.0))));
+                }
+                if ui.button("\u{21D5}").on_hover_text("Reflect the picked nodes top to bottom").clicked() {
+                    new = Some(nodes::transform_nodes(&p, &idx, about(kurbo::Affine::scale_non_uniform(1.0, -1.0))));
+                }
+                ui.checkbox(&mut self.objects.elastic, "Elastic").on_hover_text("Elastic mode: dragging one of several picked nodes moves the others less the farther away they are, so the curve stretches like rubber");
             }
         }
         if ui.button("Reduce").on_hover_text("Fewer nodes, the shape kept within the tolerance").clicked() {

@@ -369,6 +369,7 @@ fn draw_shape(pm: &mut Pixmap, shape: &curvexa_core::Shape, ts: Transform, mask:
                 curvexa_core::Join::Round => tiny_skia::LineJoin::Round,
                 curvexa_core::Join::Bevel => tiny_skia::LineJoin::Bevel,
             },
+            miter_limit: s.miter_ratio() as f32,
             ..Default::default()
         };
         let dash = s.dash_lengths();

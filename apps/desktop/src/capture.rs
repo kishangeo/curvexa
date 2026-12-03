@@ -45,8 +45,68 @@ pub fn screen() -> Result<Vec<u8>, String> {
     Err("screen capture is only built for Windows so far".into())
 }
 
+/// The colour of the screen pixel under the mouse, wherever it is (Edit Fill's eyedropper).
+#[cfg(windows)]
+pub fn pixel_under_cursor() -> Option<[u8; 3]> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok()?;
+        let dc = GetDC(None);
+        let c = GetPixel(dc, p.x, p.y).0;
+        ReleaseDC(None, dc);
+        (c != 0xFFFF_FFFF).then_some([c as u8, (c >> 8) as u8, (c >> 16) as u8])
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pixel_under_cursor() -> Option<[u8; 3]> {
+    None
+}
+
+/// The default printer's paper and printable area, in points: paper width and height, the
+/// printable part's left and top offsets, its width and height. None without a printer.
+#[cfg(windows)]
+pub fn printable() -> Option<[f64; 6]> {
+    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, GetDeviceCaps, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, VERTRES};
+    use windows::Win32::Graphics::Printing::GetDefaultPrinterW;
+    use windows::core::{PCWSTR, PWSTR, w};
+    unsafe {
+        let mut name = [0u16; 512];
+        let mut len = name.len() as u32;
+        if !GetDefaultPrinterW(Some(PWSTR(name.as_mut_ptr())), &mut len).as_bool() {
+            return None;
+        }
+        let dc = CreateDCW(w!("WINSPOOL"), PCWSTR(name.as_ptr()), PCWSTR::null(), None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let cap = |i| GetDeviceCaps(Some(dc), i) as f64;
+        let (kx, ky) = (72.0 / cap(LOGPIXELSX).max(1.0), 72.0 / cap(LOGPIXELSY).max(1.0));
+        let out = [cap(PHYSICALWIDTH) * kx, cap(PHYSICALHEIGHT) * ky, cap(PHYSICALOFFSETX) * kx, cap(PHYSICALOFFSETY) * ky, cap(HORZRES) * kx, cap(VERTRES) * ky];
+        let _ = DeleteDC(dc);
+        (out[0] > 0.0 && out[1] > 0.0).then_some(out)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn printable() -> Option<[f64; 6]> {
+    None
+}
+
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn printer_and_pixel_queries_answer() {
+        // With a default printer: the printable part lies inside the paper.
+        let p = super::printable();
+        eprintln!("printable area: {p:?}");
+        assert!(p.is_none_or(|p| p[2] + p[4] <= p[0] + 1.0 && p[3] + p[5] <= p[1] + 1.0), "{p:?}");
+        let _ = super::pixel_under_cursor();
+    }
+
     #[test]
     fn captures_the_desktop() {
         let png = super::screen().unwrap();

@@ -369,6 +369,51 @@ pub enum Effect {
     Pixelate { size: u32 },
 }
 
+/// Auto Adjust: the darkest and lightest half per cent of the picture become black and white.
+pub fn auto_adjust(b: &Bitmap) -> Bitmap {
+    let mut hist = [0usize; 256];
+    let mut n = 0;
+    for p in b.rgba.chunks_exact(4).filter(|p| p[3] > 0) {
+        hist[(p[0] as usize * 299 + p[1] as usize * 587 + p[2] as usize * 114) / 1000] += 1;
+        n += 1;
+    }
+    let clip = n / 200;
+    let edge = |it: &mut dyn Iterator<Item = usize>| -> Option<usize> {
+        let mut seen = 0;
+        for v in it {
+            seen += hist[v];
+            if seen > clip {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let (Some(lo), Some(hi)) = (edge(&mut (0..256)), edge(&mut (0..256).rev())) else { return b.clone() };
+    if hi <= lo {
+        return b.clone();
+    }
+    adjust(b, &Adjust::Levels { black: lo as f64 / 255.0, white: hi as f64 / 255.0, gamma: 1.0 })
+}
+
+/// Dust and Scratch: each pixel takes the median of its 3 x 3 neighbourhood, per channel.
+pub fn dust_and_scratch(b: &Bitmap) -> Bitmap {
+    let mut out = b.clone();
+    for y in 0..b.h {
+        for x in 0..b.w {
+            for c in 0..3 {
+                let mut v = [0u8; 9];
+                for (k, (dx, dy)) in (-1i64..=1).flat_map(|dy| (-1i64..=1).map(move |dx| (dx, dy))).enumerate() {
+                    let (sx, sy) = ((x as i64 + dx).clamp(0, b.w as i64 - 1), (y as i64 + dy).clamp(0, b.h as i64 - 1));
+                    v[k] = b.rgba[((sy as u32 * b.w + sx as u32) * 4) as usize + c];
+                }
+                v.sort_unstable();
+                out.rgba[((y * b.w + x) * 4) as usize + c] = v[4];
+            }
+        }
+    }
+    out
+}
+
 pub fn effect(b: &Bitmap, e: &Effect) -> Bitmap {
     let img = || image::RgbaImage::from_raw(b.w, b.h, b.rgba.clone()).unwrap();
     let back = |i: image::RgbaImage| Bitmap { w: i.width(), h: i.height(), rgba: i.into_raw() };
@@ -823,6 +868,19 @@ mod tests {
             [v, v, 255 - v, 255]
         }).collect();
         Bitmap { w, h, rgba }
+    }
+
+    #[test]
+    fn auto_adjust_and_dust_removal() {
+        // A flat grey picture between 100 and 150 stretches to the full range.
+        let rgba: Vec<u8> = (0..400u32).flat_map(|i| { let v = 100 + (i % 51) as u8; [v, v, v, 255] }).collect();
+        let a = auto_adjust(&Bitmap { w: 20, h: 20, rgba });
+        let (lo, hi) = (a.rgba.chunks(4).map(|p| p[0]).min().unwrap(), a.rgba.chunks(4).map(|p| p[0]).max().unwrap());
+        assert!(lo < 8 && hi > 247, "{lo} {hi}");
+        // One white speck on black is gone.
+        let mut speck = Bitmap { w: 5, h: 5, rgba: [0, 0, 0, 255].repeat(25) };
+        speck.rgba[12 * 4..12 * 4 + 3].copy_from_slice(&[255, 255, 255]);
+        assert!(dust_and_scratch(&speck).rgba.chunks(4).all(|p| p[0] == 0));
     }
 
     #[test]

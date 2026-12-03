@@ -5,7 +5,7 @@
 
 use crate::canvas::Tool;
 use crate::{App, MM};
-use curvexa_core::perfect::{self, ArcKind, FAMILIES};
+use curvexa_core::perfect::{self, FAMILIES};
 use curvexa_core::{Command, Geometry, Shape};
 use eframe::egui::{self, DragValue};
 use kurbo::{Affine, Rect};
@@ -87,24 +87,39 @@ impl App {
             }
             _ => {}
         }
-        // Ellipses: pie or arc.
+        // Ellipses, pies and arcs: the three buttons and the two angles of CorelDRAW's property bar.
+        // The object stays an ellipse underneath, so it can be changed back or re-cut at any time.
         let doc = &self.engine.doc;
-        let ell: Vec<(curvexa_core::ShapeId, f64, f64)> = self.sel.iter().filter_map(|&id| match doc.find(id)?.geometry {
-            Geometry::Ellipse { rx, ry } => Some((id, rx, ry)),
+        let ell: Vec<(curvexa_core::ShapeId, f64, f64, Option<(f64, f64, bool)>)> = self.sel.iter().filter_map(|&id| match doc.find(id)?.geometry {
+            Geometry::Ellipse { rx, ry } => Some((id, rx, ry, None)),
+            Geometry::Pie { rx, ry, start, end, arc } => Some((id, rx, ry, Some((start, end, arc)))),
             _ => None,
         }).collect();
-        if self.tool == Tool::Pick && !ell.is_empty() {
-            let (mut a, mut b) = self.shapes.pie;
-            ui.label("From");
-            ui.add(DragValue::new(&mut a).range(-360.0..=360.0).suffix("°"));
-            ui.label("to");
-            ui.add(DragValue::new(&mut b).range(-360.0..=360.0).suffix("°"));
-            self.shapes.pie = (a, b);
-            for (label, kind) in [("Pie", ArcKind::Pie), ("Arc", ArcKind::Arc)] {
-                if ui.button(label).on_hover_text("Turns the ellipse into a curve: a wedge (pie) or just its edge (arc)").clicked() {
-                    let cmds = ell.iter().map(|&(id, rx, ry)| Command::SetGeometry { id, geometry: Geometry::Path(perfect::pie(rx, ry, a, b, kind)) }).collect();
-                    self.apply(Command::Batch(cmds));
+        if matches!(self.tool, Tool::Pick | Tool::Shape | Tool::Ellipse) && !ell.is_empty() {
+            let now = ell[0].3;
+            let (mut a, mut b) = now.map_or(self.shapes.pie, |n| (n.0, n.1));
+            let mut kind: Option<Option<bool>> = None;
+            for (label, k, tip) in [("Ellipse", None, "The whole ellipse"), ("Pie", Some(false), "A wedge between the two angles"), ("Arc", Some(true), "Only the curved edge between the two angles")] {
+                if ui.add(egui::Button::selectable(now.map(|n| n.2) == k, label)).on_hover_text(tip).clicked() {
+                    kind = Some(k);
                 }
+            }
+            ui.label("From");
+            let ca = ui.add(DragValue::new(&mut a).range(-360.0..=360.0).suffix("°")).on_hover_text("Starting angle (0 = right, anticlockwise)").changed();
+            ui.label("to");
+            let cb = ui.add(DragValue::new(&mut b).range(-360.0..=360.0).suffix("°")).on_hover_text("Ending angle").changed();
+            let swap = ui.button("\u{21C4}").on_hover_text("Change direction: the other part of the ellipse").clicked();
+            if swap {
+                (a, b) = (b, a);
+            }
+            self.shapes.pie = (a, b);
+            let kind = kind.or(((ca || cb || swap) && now.is_some()).then(|| now.map(|n| n.2)));
+            if let Some(k) = kind {
+                let cmds = ell
+                    .iter()
+                    .map(|&(id, rx, ry, _)| Command::SetGeometry { id, geometry: k.map_or(Geometry::Ellipse { rx, ry }, |arc| Geometry::Pie { rx, ry, start: a, end: b, arc }) })
+                    .collect();
+                self.apply(Command::Batch(cmds));
             }
             ui.separator();
         }
