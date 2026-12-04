@@ -22,6 +22,7 @@ mod extras_ui;
 mod wizards_ui;
 mod pages_ui;
 mod thesaurus_ui;
+mod update_ui;
 mod ui_style;
 mod options_ui;
 mod encode_ui;
@@ -296,6 +297,7 @@ pub struct App {
     pub options_open: bool,
     pub palette: palette_ui::Palette,
     pub thesaurus: thesaurus_ui::Thesaurus,
+    pub updates: update_ui::Updates,
     pub library: library_ui::LibraryState,
     /// Help > About is open; its logo texture once loaded.
     about: bool,
@@ -382,6 +384,7 @@ impl Default for App {
             options_open: false,
             palette: Default::default(),
             thesaurus: Default::default(),
+            updates: Default::default(),
             library: Default::default(),
             about: false,
             logo: None,
@@ -2571,12 +2574,14 @@ impl App {
                 ui.separator();
                 for (label, url) in [
                     ("Curvexa Website", "https://curvexa.vercel.app/"),
-                    ("Check for Updates", "https://github.com/kishangeo/curvexa/releases/latest"),
                     ("Report a Problem", "https://github.com/kishangeo/curvexa/issues/new"),
                 ] {
                     if ui.button(label).clicked() {
                         curvexa_core::dirs::open_url(url);
                     }
+                }
+                if ui.button("Check for Updates...").on_hover_text("Ask GitHub whether a newer Curvexa is out").clicked() {
+                    self.check_for_updates();
                 }
                 ui.separator();
                 if ui.button("About Curvexa").clicked() {
@@ -3600,13 +3605,14 @@ impl eframe::App for App {
             if let Some(id) = std::env::var("CURVEXA_SHOT_SELECT").ok().and_then(|v| v.parse().ok()) {
                 self.sel = vec![id];
             }
-            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen opens that dialog.
+            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates opens that window.
             if let Some(t) = std::env::var("CURVEXA_SHOT_TOOL").ok().and_then(|v| TOOLS.iter().find(|t| t.1.eq_ignore_ascii_case(&v))) {
                 self.set_tool(t.0);
             }
             match std::env::var("CURVEXA_SHOT_OPEN").as_deref() {
                 Ok("fill") => self.open_fill_dialog(),
                 Ok("pen") => self.open_pen_dialog(),
+                Ok("updates") => self.check_for_updates(),
                 _ => {}
             }
         }
@@ -3694,6 +3700,7 @@ impl eframe::App for App {
         self.extras_windows(&ctx);
         self.page_sorter(&ctx);
         self.thesaurus_window(&ctx);
+        self.updates_window(&ctx);
         self.options_window(&ctx);
         self.encode_window(&ctx);
         self.palette_window(&ctx);

@@ -10,6 +10,7 @@
 
 pub mod ai;
 pub mod thesaurus;
+pub mod update;
 
 use curvexa_core::text::Align;
 use curvexa_core::{Color, Command, Document, Engine, Fill, Geometry, Shape, ShapeId, Stroke};
