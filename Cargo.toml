@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/core", "crates/render", "crates/io", "crates/trace", "crates/script", "apps/cli", "apps/desktop"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 authors = ["Kishan Tiwari <kishantiwari@iitkgp.ac.in>"]
 license = "MIT"

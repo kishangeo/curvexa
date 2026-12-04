@@ -8,8 +8,8 @@ authors:
     email: kishantiwari@iitkgp.ac.in
 license: MIT
 doi: 10.5281/zenodo.24713830
-version: 0.1.2
-date-released: 2026-12-03
+version: 0.1.3
+date-released: 2026-12-04
 repository-code: "https://github.com/kishangeo/curvexa"
 url: "https://curvexa.vercel.app"
 keywords:
