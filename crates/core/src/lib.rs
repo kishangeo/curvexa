@@ -1061,6 +1061,12 @@ impl Guide {
         let (p, d) = self.line();
         d.cross(q - p).abs()
     }
+
+    /// The point of the guideline nearest `q`.
+    pub fn nearest(&self, q: Point) -> Point {
+        let (p, d) = self.line();
+        p + d * d.dot(q - p)
+    }
 }
 
 impl Page {
@@ -2752,6 +2758,8 @@ mod tests {
         assert!((e.doc.find(parts[0]).unwrap().bbox().x1 - e.doc.find(parts[1]).unwrap().bbox().x0 - 10.0).abs() < 1.5);
         // A vertical guide at x = 50 tilted 45 degrees about (50, 0) passes through (40, 10).
         let g = Guide { vertical: true, pos: 50.0, angle: 45.0, ..Default::default() };
+        let q = g.nearest(Point::new(60.0, 0.0));
+        assert!(g.distance(q) < 1e-9 && (q - Point::new(60.0, 0.0)).hypot() > 1.0);
         assert!(g.distance(Point::new(40.0, 10.0)) < 1e-9 && (Guide { vertical: true, pos: 50.0, ..Default::default() }).distance(Point::new(40.0, 10.0)) == 10.0);
     }
 

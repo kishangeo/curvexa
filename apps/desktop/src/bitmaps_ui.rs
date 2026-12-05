@@ -60,6 +60,8 @@ pub struct BitmapDialogs {
     kernel: Option<([f64; 25], f64, f64)>,
     /// Straighten: angle, crop, and the preview made for them.
     straighten: Option<(f64, bool, Option<((f64, bool), egui::TextureHandle)>)>,
+    /// Prep and Stretch: the edge width in mm (None = 20 mm).
+    wrap: Option<f64>,
     /// The bitmap (first selected) and document revision the previews were made from.
     source: Option<(Option<curvexa_core::ShapeId>, u64)>,
 }
@@ -197,6 +199,34 @@ impl App {
             })
             .collect();
         self.apply(Command::Batch(cmds));
+    }
+
+    /// Prep and Stretch: each selected bitmap grows by `mm` on every side, the edge mirrored
+    /// or stretched from the picture, so the picture itself stays where it was.
+    fn wrap_edges(&mut self, mm: f64, mirror: bool) {
+        let cmds: Vec<Command> = self
+            .selected_images()
+            .iter()
+            .filter_map(|s| {
+                let Geometry::Image { w, .. } = s.geometry else { return None };
+                let b = Bitmap::of(s)?;
+                let k = w / b.w as f64; // the picture's own units per pixel
+                let c = s.transform.as_coeffs();
+                let scale = c[0].hypot(c[1]).max(1e-9); // page points per picture unit
+                let e = (mm * crate::MM / scale / k).round().max(1.0) as u32;
+                let out = bitmap::wrap_edges(&b, e, mirror);
+                let geometry = Geometry::Image { w: out.w as f64 * k, h: out.h as f64 * k, png: out.png().into() };
+                let d = e as f64 * k;
+                let by = s.transform * Affine::translate((-d, -d)) * s.transform.inverse();
+                Some([Command::SetGeometry { id: s.id, geometry }, Command::Transform { id: s.id, by }])
+            })
+            .flatten()
+            .collect();
+        if cmds.is_empty() {
+            self.status = "Select a bitmap first".into();
+        } else {
+            self.apply(Command::Batch(cmds));
+        }
     }
 
     /// The selection drawn into one bitmap at `dpi`, replacing it.
@@ -384,6 +414,19 @@ impl App {
             if ui.button("Auto Adjust").on_hover_text("Stretches the tones so the darkest parts are black and the lightest white").clicked() {
                 self.each_bitmap(bitmap::auto_adjust);
             }
+            ui.menu_button("Prep and Stretch", |ui| {
+                ui.label("Edges for wrapping a canvas frame");
+                let mut mm = self.bitmap_dialogs.wrap.unwrap_or(20.0);
+                if ui.add(egui::DragValue::new(&mut mm).range(1.0..=200.0).suffix(" mm")).on_hover_text("Edge width on every side").changed() {
+                    self.bitmap_dialogs.wrap = Some(mm);
+                }
+                if ui.button("Mirror Edges").on_hover_text("The edge is the picture reflected").clicked() {
+                    self.wrap_edges(mm, true);
+                }
+                if ui.button("Stretch Edges").on_hover_text("The edge repeats the picture's outermost pixels").clicked() {
+                    self.wrap_edges(mm, false);
+                }
+            });
             if ui.button("Dust and Scratch").on_hover_text("Removes specks and thin scratches (3 x 3 median)").clicked() {
                 self.each_bitmap(bitmap::dust_and_scratch);
             }

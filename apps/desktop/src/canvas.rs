@@ -1809,6 +1809,12 @@ impl App {
         }
         let nearest = |v: f64, cands: Vec<f64>| cands.into_iter().filter(|c| (c - v).abs() < tol).min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs())).unwrap_or(v);
         let mut out = iso_pt.unwrap_or_else(|| Point::new(nearest(p.x, xs), nearest(p.y, ys)));
+        if self.snap_guides && out == p {
+            // Angled guidelines: the nearest point on the closest one within reach.
+            if let Some(g) = page.guides.iter().filter(|g| g.angle != 0.0 && g.distance(p) < tol).min_by(|a, b| a.distance(p).total_cmp(&b.distance(p))) {
+                out = g.nearest(p);
+            }
+        }
         if self.snap_objects {
             // Object points snap both axes at once and win over the grid and guides.
             let mut best = tol;

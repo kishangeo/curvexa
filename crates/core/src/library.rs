@@ -42,6 +42,20 @@ pub struct Table {
     /// Cell margins: the room between a cell's border and its text (None = from the text size).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<f64>,
+    /// Pictures in cells, each fitted inside its cell's margins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<CellImage>,
+}
+
+/// A picture in a table cell: its size in pixels (for the proportions) and the PNG.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellImage {
+    pub row: usize,
+    pub col: usize,
+    pub w: f64,
+    pub h: f64,
+    #[serde(with = "crate::b64")]
+    pub png: std::sync::Arc<[u8]>,
 }
 
 impl Table {
@@ -81,6 +95,7 @@ impl Table {
             header: None,
             fills: vec![],
             margin: None,
+            images: vec![],
         }
     }
 
@@ -92,6 +107,8 @@ impl Table {
             r.resize(c, String::new());
         }
         self.merges.retain(|m| m.2 < self.rows.len() && m.3 < c && m.0 <= m.2 && m.1 <= m.3);
+        let r = self.rows.len();
+        self.images.retain(|i| i.row < r && i.col < c);
     }
 
     pub fn insert_row(&mut self, at: usize) {
@@ -220,9 +237,21 @@ impl Table {
                 };
                 frame.stroke = (self.border_width > 0.0).then(|| Stroke::solid(self.border, self.border_width));
                 out.push(frame);
+                let pad = self.margin.unwrap_or((self.size * 0.3).max(2.0));
+                if let Some(i) = self.images.iter().find(|i| (i.row, i.col) == (r, c)) {
+                    // As large as fits inside the margins, keeping its proportions, centred.
+                    let room = cell.inset(-pad);
+                    let k = (room.width() / i.w).min(room.height() / i.h).max(0.0);
+                    let (w, h) = (i.w * k, i.h * k);
+                    if w > 0.0 && h > 0.0 {
+                        let at = (room.center().x - w / 2.0, room.center().y - h / 2.0);
+                        let mut s = Shape::new(Geometry::Image { w, h, png: i.png.clone() }, Affine::translate(at));
+                        s.stroke = None;
+                        out.push(s);
+                    }
+                }
                 let t = &self.cells[r][c];
                 if !t.is_empty() {
-                    let pad = self.margin.unwrap_or((self.size * 0.3).max(2.0));
                     let geometry = Geometry::Text { text: t.clone(), font: self.font.clone(), size: self.size, spans: vec![], align: text::Align::Left, wrap: Some((cell.width() - 2.0 * pad).max(1.0)), para: Default::default() };
                     let mut s = Shape::new(geometry, Affine::translate((cell.x0 + pad, cell.y0 + pad + self.size * 0.85)));
                     (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
@@ -430,6 +459,19 @@ mod tests {
         let id = e.apply(Command::InsertTable { page: 0, layer: 0, at: Point::new(20.0, 20.0), table: t }).unwrap()[0];
         assert_eq!(e.doc.tables[0].id, id);
         assert!(e.doc.find(id).unwrap().bbox().width() > 40.0);
+    }
+
+    #[test]
+    fn pictures_fit_their_cells() {
+        // A 2 x 1 table, 100 x 40: each cell 50 x 40; a 4:1 picture in cell (0, 1), margins 5.
+        let mut t = Table::new(1, 1, 2, 100.0, 40.0, "Arial");
+        t.margin = Some(5.0);
+        t.images.push(CellImage { row: 0, col: 1, w: 400.0, h: 100.0, png: std::sync::Arc::from(&[0u8][..]) });
+        let pic = t.draw().into_iter().find(|s| matches!(s.geometry, Geometry::Image { .. })).unwrap();
+        let b = pic.bbox();
+        assert!((b.width() - 40.0).abs() < 1e-9 && (b.height() - 10.0).abs() < 1e-9 && (b.center().x - 75.0).abs() < 1e-9);
+        t.delete_col(1);
+        assert!(t.images.is_empty());
     }
 
     #[test]

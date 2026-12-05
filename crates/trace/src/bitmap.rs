@@ -414,6 +414,22 @@ pub fn dust_and_scratch(b: &Bitmap) -> Bitmap {
     out
 }
 
+/// Prep and Stretch: the picture with an edge `e` pixels wide all round, for wrapping
+/// round a canvas frame. The edge mirrors the picture, or repeats its outermost pixels.
+pub fn wrap_edges(b: &Bitmap, e: u32, mirror: bool) -> Bitmap {
+    let (w, h) = (b.w + 2 * e, b.h + 2 * e);
+    let at = |v: i64, n: i64| if !mirror { v.clamp(0, n - 1) } else if v < 0 { (-1 - v).min(n - 1) } else if v >= n { (2 * n - 1 - v).max(0) } else { v };
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h as i64 {
+        let sy = at(y - e as i64, b.h as i64) as u32;
+        for x in 0..w as i64 {
+            let i = ((sy * b.w + at(x - e as i64, b.w as i64) as u32) * 4) as usize;
+            rgba.extend_from_slice(&b.rgba[i..i + 4]);
+        }
+    }
+    Bitmap { w, h, rgba }
+}
+
 pub fn effect(b: &Bitmap, e: &Effect) -> Bitmap {
     let img = || image::RgbaImage::from_raw(b.w, b.h, b.rgba.clone()).unwrap();
     let back = |i: image::RgbaImage| Bitmap { w: i.width(), h: i.height(), rgba: i.into_raw() };
@@ -868,6 +884,16 @@ mod tests {
             [v, v, 255 - v, 255]
         }).collect();
         Bitmap { w, h, rgba }
+    }
+
+    #[test]
+    fn wrap_edges_mirror_or_repeat() {
+        let b = Bitmap { w: 2, h: 1, rgba: vec![10, 0, 0, 255, 20, 0, 0, 255] };
+        let m = wrap_edges(&b, 2, true);
+        assert_eq!((m.w, m.h), (6, 5));
+        assert_eq!(m.rgba.chunks(4).take(6).map(|p| p[0]).collect::<Vec<_>>(), vec![20, 10, 10, 20, 20, 10]);
+        let r = wrap_edges(&b, 2, false);
+        assert_eq!(r.rgba.chunks(4).take(6).map(|p| p[0]).collect::<Vec<_>>(), vec![10, 10, 10, 20, 20, 20]);
     }
 
     #[test]
