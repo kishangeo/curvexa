@@ -2749,7 +2749,43 @@ impl App {
     fn property_bar(&mut self, ui: &mut egui::Ui) {
         // One row that scrolls sideways when it is too long, instead of wrapping onto a second
         // row: wrapping moved the canvas and palette down as soon as something was selected.
-        egui::ScrollArea::horizontal().id_salt("property_bar").auto_shrink([false, true]).show(ui, |ui| self.property_bar_row(ui));
+        let jump = egui::Id::unique("property_bar_jump");
+        let mut area = egui::ScrollArea::horizontal().id_salt("property_bar").auto_shrink([false, true]);
+        if let Some(x) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(jump)) {
+            area = area.horizontal_scroll_offset(x);
+        }
+        let out = area.show(ui, |ui| self.property_bar_row(ui));
+        // More controls past an edge: a fade with an arrow there (the scroll bar only shows on hover).
+        // A click on the arrow scrolls a screenful; the mouse wheel scrolls too.
+        let (r, x, room) = (out.inner_rect, out.state.clamped_offset().x, out.content_size.x - out.inner_rect.width());
+        for (more, right) in [(x > 1.0, false), (x < room - 1.0, true)] {
+            if !more {
+                continue;
+            }
+            // A solid strip under the arrow at the very edge, faded in over `fade` before it.
+            let (solid_w, fade) = (18.0, 24.0);
+            let (s0, s1, f0, f1) = if right { (r.max.x - solid_w, r.max.x, r.max.x - solid_w - fade, r.max.x - solid_w) } else { (r.min.x, r.min.x + solid_w, r.min.x + solid_w + fade, r.min.x + solid_w) };
+            let bg = ui_style::PANEL;
+            let strip = egui::Rect::from_x_y_ranges(s0.min(s1)..=s0.max(s1), r.y_range());
+            ui.painter().rect_filled(strip, 0.0, bg);
+            let mut mesh = egui::Mesh::default();
+            // f0 is the clear side, f1 meets the solid strip.
+            mesh.colored_vertex(egui::pos2(f0, r.min.y), egui::Color32::TRANSPARENT);
+            mesh.colored_vertex(egui::pos2(f1, r.min.y), bg);
+            mesh.colored_vertex(egui::pos2(f1, r.max.y), bg);
+            mesh.colored_vertex(egui::pos2(f0, r.max.y), egui::Color32::TRANSPARENT);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(mesh);
+            let hit = ui.interact(strip, egui::Id::unique(("property_bar_more", right)), egui::Sense::click()).on_hover_text("More controls: click, or scroll with the mouse wheel");
+            let colour = if hit.hovered() { ui_style::ACCENT } else { ui.visuals().strong_text_color() };
+            ui.painter().text(strip.center(), egui::Align2::CENTER_CENTER, if right { "›" } else { "‹" }, egui::FontId::proportional(20.0), colour);
+            if hit.clicked() {
+                let to = (x + if right { r.width() * 0.8 } else { -r.width() * 0.8 }).clamp(0.0, room);
+                ui.ctx().data_mut(|d| d.insert_temp(jump, to));
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     fn property_bar_row(&mut self, ui: &mut egui::Ui) {

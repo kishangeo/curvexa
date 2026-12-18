@@ -356,17 +356,11 @@ impl App {
         if ui.add_enabled(piece.is_some(), egui::Button::new("Copy Segment")).on_hover_text("The curve between the first and last picked node, as an object of its own").clicked() {
             (new, extracted) = (Some(p.clone()), piece.clone());
         }
-        if ui.add_enabled(piece.is_some() && !idx.contains(&0), egui::Button::new("Cut Segment")).on_hover_text("Takes that stretch out of the curve as an object of its own").clicked() {
-            // The curve breaks at both ends of the stretch; the stretch itself leaves.
-            let (a, z) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
-            let els = p.elements();
-            let mut rest = BezPath::new();
-            els[..=a].iter().for_each(|e| rest.push(*e));
-            if let Some(q) = els[z].end_point().filter(|_| z + 1 < els.len()) {
-                rest.move_to(q);
-                els[z + 1..].iter().filter(|e| !matches!(e, kurbo::PathEl::ClosePath) || a == 0).for_each(|e| rest.push(*e));
+        if ui.add_enabled(piece.is_some(), egui::Button::new("Cut Segment")).on_hover_text("Takes that stretch out of the curve as an object of its own").clicked() {
+            match nodes::cut_segment(&p, &idx) {
+                Some(rest) if !rest.elements().is_empty() => (new, extracted) = (Some(rest), piece),
+                _ => self.status = "That is the whole curve: nothing would be left to cut it from".into(),
             }
-            (new, extracted) = (Some(rest), piece);
         }
         if ui.add_enabled(idx.len() >= 2, egui::Button::new("Align ↔")).on_hover_text("Line the nodes up horizontally").clicked() {
             new = Some(nodes::align(&p, &idx, true));

@@ -394,6 +394,42 @@ pub fn segment(p: &BezPath, idx: &[usize]) -> Option<BezPath> {
     Some(out)
 }
 
+/// Cut Segment: `p` without the stretch between the first and last of nodes `idx`
+/// (see [`segment`]). An open curve keeps what lies on either side of it (a stretch at
+/// an end just trims the curve); a closed one opens there, keeping the rest as one curve.
+pub fn cut_segment(p: &BezPath, idx: &[usize]) -> Option<BezPath> {
+    segment(p, idx)?;
+    let els = p.elements();
+    let (a, z) = (*idx.iter().min()?, *idx.iter().max()?);
+    // The subpath holding the stretch: its MoveTo at `s`, its last drawing element at `e`.
+    let s = (0..=a).rev().find(|&i| matches!(els[i], PathEl::MoveTo(_)))?;
+    let e = (z..els.len()).take_while(|&i| i == z || !matches!(els[i], PathEl::MoveTo(_) | PathEl::ClosePath)).last()?;
+    let closed = matches!(els.get(e + 1), Some(PathEl::ClosePath));
+    let next = if closed { e + 2 } else { e + 1 };
+    let mut out = BezPath::new();
+    els[..s].iter().for_each(|el| out.push(*el));
+    let start = els[s].end_point()?;
+    if closed {
+        // From the stretch's end round past the start (closing it with a line if needed) to its beginning.
+        out.move_to(els[z].end_point()?);
+        els[z + 1..=e].iter().for_each(|el| out.push(*el));
+        if els[e].end_point()? != start {
+            out.line_to(start);
+        }
+        els[s + 1..=a].iter().for_each(|el| out.push(*el));
+    } else {
+        if a > s {
+            els[s..=a].iter().for_each(|el| out.push(*el));
+        }
+        if z < e {
+            out.move_to(els[z].end_point()?);
+            els[z + 1..=e].iter().for_each(|el| out.push(*el));
+        }
+    }
+    els[next.min(els.len())..].iter().for_each(|el| out.push(*el));
+    Some(out)
+}
+
 /// Nodes `idx` spaced evenly between the outermost two, across (`horizontal`) or down.
 pub fn distribute(p: &BezPath, idx: &[usize], horizontal: bool) -> BezPath {
     let mut els = p.elements().to_vec();
@@ -742,6 +778,19 @@ mod tests {
         let s = segment(&uneven, &[1, 2]).unwrap();
         assert_eq!(s.elements(), &[PathEl::MoveTo(Point::new(10.0, 5.0)), PathEl::LineTo(Point::new(70.0, 9.0))]);
         assert!(segment(&uneven, &[2]).is_none());
+        // Cut Segment: a stretch at the start trims it; one in the middle leaves two pieces.
+        let ends = |q: &BezPath| q.elements().iter().map(|e| e.end_point().map(|p| (p.x, p.y))).collect::<Vec<_>>();
+        assert_eq!(ends(&cut_segment(&uneven, &[0, 1]).unwrap()), vec![Some((10.0, 5.0)), Some((70.0, 9.0)), Some((100.0, 0.0))]);
+        let mid = cut_segment(&uneven, &[1, 2]).unwrap();
+        assert_eq!(mid.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), 2);
+        assert!(cut_segment(&uneven, &[0, 3]).unwrap().elements().is_empty());
+        // A closed square cut on its top side opens into one curve round the other three.
+        let mut sq = BezPath::new();
+        sq.move_to((0.0, 0.0));
+        [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].iter().for_each(|&q| sq.line_to(q));
+        sq.close_path();
+        let open = cut_segment(&sq, &[0, 1]).unwrap();
+        assert_eq!(ends(&open), vec![Some((10.0, 0.0)), Some((10.0, 10.0)), Some((0.0, 10.0)), Some((0.0, 0.0))]);
     }
 
     #[test]

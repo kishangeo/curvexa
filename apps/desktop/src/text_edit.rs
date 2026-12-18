@@ -157,6 +157,10 @@ impl App {
     /// Stops typing; text left empty is deleted.
     pub fn end_text_edit(&mut self) {
         let Some(ed) = self.text_edit.take() else { return };
+        // The typing hint goes with the typing.
+        if self.status.starts_with("Typing into text") {
+            self.status.clear();
+        }
         if self.drag_is_text() {
             self.drag = Drag::None;
         }
