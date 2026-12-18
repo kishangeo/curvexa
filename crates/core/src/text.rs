@@ -457,6 +457,17 @@ fn with_drop_cap(spans: &[TextSpan], size: f64, line_height: f64, n: u32) -> (Ve
 
 // Limitation: caret lookup is O(chars x glyphs) per run and ligatures put inner carets after the ligature; fine for artistic text.
 fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+    // On a path, centred or right-aligned text is moved along the path by the room left over
+    // (measured off the path first: ponytail, shapes twice, fine for path-length text).
+    if let Some(f) = para.on_path.as_ref().filter(|_| align != Align::Left) {
+        let flat = Para { on_path: None, ..para.clone() };
+        let w = shape_spans(spans, font, size, line_height, Align::Left, &flat).1.iter().filter(|c| c.1 == 0).map(|c| c.0).fold(0.0, f64::max);
+        let len = f.samples().last().map_or(0.0, |s| s.1);
+        let spare = len - f.offset - w;
+        let offset = f.offset + if align == Align::Center { spare / 2.0 } else { spare };
+        let moved = Para { on_path: Some(OnPath { path: f.path.clone(), offset }), ..para.clone() };
+        return shape_spans(spans, font, size, line_height, Align::Left, &moved);
+    }
     let db = fonts();
     let n_out = spans.len();
     let (spans, origin) = with_drop_cap(spans, size, line_height, para.drop_cap);
@@ -784,6 +795,11 @@ mod tests {
         let under = TextSpan { underline: true, ..run("HHHH") };
         let p = layout_para(&[under], "Arial", 100.0, 120.0, Align::Left, &para)[0].bounding_box();
         assert!(p.height() > 200.0 && p.width() < 120.0, "{p:?}");
+        // Centred on that 1000 pt path, the text sits round its middle; right-aligned, at its end.
+        let mid = layout_para(&[run("HH")], "Arial", 100.0, 120.0, Align::Center, &para)[0].bounding_box();
+        assert!(((mid.y0 + mid.y1) / 2.0 - 500.0).abs() < 5.0, "{mid:?}");
+        let end = layout_para(&[run("HH")], "Arial", 100.0, 120.0, Align::Right, &para)[0].bounding_box();
+        assert!((end.y1 - 1000.0).abs() < 15.0, "{end:?}");
     }
 
     #[test]
