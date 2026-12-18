@@ -814,6 +814,10 @@ mod tests {
         let spans = vec![run("aaaa extra\u{AD}ordinary")];
         let wrapped = wrap_para(&spans, "Arial", 10.0, w("aaaa extra-"), &Para::default());
         assert_eq!(plain(&wrapped), "aaaa extra\u{2028}ordinary");
+        // A hard hyphen inside a word breaks the same way; a leading one ("-5") does not.
+        let hard = wrap_para(&[run("aaaa extra-ordinary")], "Arial", 10.0, w("aaaa extra-"), &Para::default());
+        assert_eq!(plain(&hard), "aaaa extra\u{2028}ordinary");
+        assert_eq!(plain(&wrap_para(&[run("aaaa -ordinary")], "Arial", 10.0, w("aaaa -"), &Para::default())), "aaaa\u{0085}-ordinary");
         let c = carets(&wrapped, "Arial", 10.0, 12.0, Align::Left);
         assert_eq!(c.last().unwrap().1, 1, "two lines");
         let two = layout(&wrapped, "Arial", 10.0, 12.0, Align::Left)[0].bounding_box();
@@ -931,6 +935,8 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
             ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
             ' ' => last_break = Some((i, "\u{0085}")),
             '\u{AD}' => last_break = Some((i, "\u{2028}")),
+            // After a hyphen inside a word ("well-known"); "\u{2028}" shows as that hyphen.
+            '-' if i > 0 && chars[i - 1].is_alphanumeric() && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) => last_break = Some((i, "\u{2028}")),
             _ => {
                 // The right indent narrows every line.
                 let (wl, wr) = room(visual);
