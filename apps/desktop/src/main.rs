@@ -3388,7 +3388,7 @@ impl App {
                 }
                 resp.on_hover_text("Active layer: new objects go here. Eye shows or hides it, the lock locks it");
                 for s in layer.shapes.iter().rev() {
-                    let kind = s.geometry.kind_name();
+                    let kind = self.engine.doc.kind_name(s);
                     let (rect, resp) = list_row(ui, 24.0, self.sel.contains(&s.id), Sense::click());
                     let eye = egui::Rect::from_min_size(rect.min + Vec2::new(22.0, 3.0), Vec2::splat(18.0));
                     let lock = eye.translate(Vec2::new(20.0, 0.0));
@@ -3507,7 +3507,7 @@ impl App {
                     let s = doc.find(*id);
                     let layer = self.locate(*id).map_or(String::new(), |(p, l)| doc.pages[p].layers[l].name.clone());
                     chips = s.map(|s| (s.fill.clone(), s.stroke.clone()));
-                    format!("{} on {layer}", s.map_or("Object", |s| s.geometry.kind_name()))
+                    format!("{} on {layer}", s.map_or("Object", |s| doc.kind_name(s)))
                 }
                 many => format!("{} objects selected", many.len()),
             };

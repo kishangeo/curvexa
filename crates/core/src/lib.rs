@@ -1281,6 +1281,18 @@ impl Document {
         self.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.shapes)
     }
 
+    /// What `s` is, for lists and the status bar: tables and symbol instances by name,
+    /// though they are drawn as groups.
+    pub fn kind_name(&self, s: &Shape) -> &'static str {
+        if self.tables.iter().any(|t| t.id == s.id) {
+            "Table"
+        } else if self.symbol_uses.iter().any(|u| u.1 == s.id) {
+            "Symbol"
+        } else {
+            s.geometry.kind_name()
+        }
+    }
+
     pub fn find(&self, id: ShapeId) -> Option<&Shape> {
         // Objects on master layers too, so they can be edited after Move to Master Layer.
         self.shapes().chain(self.master.iter().flat_map(|l| &l.shapes)).find(|s| s.id == id)

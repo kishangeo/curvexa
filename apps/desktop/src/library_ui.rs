@@ -261,8 +261,12 @@ impl App {
         let Some(mut t) = self.table_of_selection() else { return };
         let before = t.clone();
         let mut open = true;
-        crate::ui_style::window("Table").default_width(420.0).open(&mut open).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+        crate::ui_style::window("Table").default_width(420.0).max_width(460.0)
+            // Low on the right of the canvas, clear of the table being edited (which the window
+            // would otherwise cover, opening in the canvas's middle).
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .default_pos(ctx.content_rect().max - egui::vec2(260.0, 40.0)).open(&mut open).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{} rows × {} columns", t.rows.len(), t.cols.len()));
                 if ui.button("+ Row").clicked() {
                     let n = t.rows.len();
@@ -291,7 +295,7 @@ impl App {
                     }
                 });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Text size");
                 ui.add(DragValue::new(&mut t.size).range(4.0..=72.0).suffix(" pt"));
                 ui.label("Border");
@@ -306,7 +310,7 @@ impl App {
                     t.header = head.then_some(Color::cmyk(0.0, 0.0, 0.0, 0.15));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let m = &mut self.library.merge;
                 ui.label("Merge rows");
                 ui.add(DragValue::new(&mut m.0).range(1..=t.rows.len()));
@@ -324,7 +328,7 @@ impl App {
                 }
             });
             // Table > Insert and Delete, on the rows and columns chosen on the line above.
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let m = self.library.merge;
                 let (r0, r1) = (m.0.min(m.2).clamp(1, t.rows.len()) - 1, m.0.max(m.2).clamp(1, t.rows.len()) - 1);
                 let (c0, c1) = (m.1.min(m.3).clamp(1, t.cols.len()) - 1, m.1.max(m.3).clamp(1, t.cols.len()) - 1);
@@ -349,7 +353,7 @@ impl App {
                     (c0..=c1).rev().for_each(|c| t.delete_col(c));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let m = self.library.merge;
                 let (r, c) = (m.0.min(m.2).clamp(1, t.rows.len()) - 1, m.1.min(m.3).clamp(1, t.cols.len()) - 1);
                 ui.label(format!("Split the cell in row {}, column {}", r + 1, c + 1));
@@ -361,7 +365,7 @@ impl App {
                 }
                 ui.weak("Table tool: click a cell to choose it");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let m = self.library.merge;
                 let (r, c) = (m.0.min(m.2).clamp(1, t.rows.len()) - 1, m.1.min(m.3).clamp(1, t.cols.len()) - 1);
                 ui.label("Picture in that cell");
@@ -381,7 +385,7 @@ impl App {
                     t.images.retain(|i| (i.row, i.col) != (r, c));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let m = self.library.merge;
                 ui.label("Those cells' background");
                 crate::edit_ui::cmyk_edit(ui, &mut self.library.cell_fill);
@@ -395,7 +399,7 @@ impl App {
                     t.fills.retain(|f| !cells.contains(&(f.0, f.1)));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Even sizes:");
                 let (w, h) = t.size();
                 if ui.button("Columns").clicked() {
