@@ -558,7 +558,20 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                 for (on, y, thick) in [(span.underline, baseline + 0.12 * glyph_size, 0.06), (span.strike, baseline - 0.3 * glyph_size, 0.05), (span.overline, baseline - 0.92 * glyph_size, 0.06)] {
                     if on && x > start {
                         let h = thick * glyph_size;
-                        path.extend(kurbo::Rect::new(start, y - h / 2.0, x, y + h / 2.0).path_elements(0.1));
+                        match &on_path {
+                            // On a path the bar bends with it: short slices, each placed like a glyph (slightly overlapping).
+                            Some((samples, offset)) => {
+                                let step = (glyph_size * 0.2).max(0.5);
+                                let mut a = start;
+                                while a < x {
+                                    let b = (a + step).min(x);
+                                    let t = along(samples, *offset, (a + b) / 2.0, (para.path_mirror_h, para.path_mirror_v));
+                                    path.extend((t * kurbo::Rect::new(a, y - h / 2.0, b + step * 0.1, y + h / 2.0).to_path(0.1)).iter());
+                                    a = b;
+                                }
+                            }
+                            None => path.extend(kurbo::Rect::new(start, y - h / 2.0, x, y + h / 2.0).path_elements(0.1)),
+                        }
                     }
                 }
                 for (b, _) in piece.char_indices() {
@@ -763,6 +776,14 @@ mod tests {
         let under = TextSpan { underline: true, ..run("HH") };
         let u = layout(&[under], "Arial", 100.0, 120.0, Align::Left)[0].bounding_box();
         assert!(u.y1 > 10.0 && plain.y1 < 1.0, "the bar hangs below the baseline");
+        // On a path running straight down, the underline runs down with the text.
+        let mut down = BezPath::new();
+        down.move_to((0.0, 0.0));
+        down.line_to((0.0, 1000.0));
+        let para = Para { on_path: Some(OnPath { path: down, offset: 0.0 }), ..Default::default() };
+        let under = TextSpan { underline: true, ..run("HHHH") };
+        let p = layout_para(&[under], "Arial", 100.0, 120.0, Align::Left, &para)[0].bounding_box();
+        assert!(p.height() > 200.0 && p.width() < 120.0, "{p:?}");
     }
 
     #[test]
