@@ -137,6 +137,10 @@ fn main() -> eframe::Result {
             }
             if let Some(p) = std::env::args().nth(1) {
                 app.open_path(PathBuf::from(p));
+            } else {
+                // Screenshots show it only when asked for (CURVEXA_SHOT_OPEN=welcome).
+                let shot = std::env::var_os("CURVEXA_SHOT").is_some();
+                app.files.welcome = if shot { std::env::var("CURVEXA_SHOT_OPEN").is_ok_and(|v| v == "welcome") } else { files_ui::welcome_at_start() };
             }
             Ok(Box::new(app))
         }),
@@ -566,6 +570,15 @@ fn holds_content(s: &curvexa_core::Shape) -> bool {
 }
 
 const OUTLINE_ONLY: &str = "Bitmaps and PowerClips cannot be shaped or combined (their contents would be lost)";
+
+/// Opens a drawing as [`load_any`] does, adding it to the recent drawings when it opens.
+fn load_opened(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), String> {
+    let r = load_any(p);
+    if r.is_ok() {
+        files_ui::remember(p);
+    }
+    r
+}
 
 fn is_corel(p: &std::path::Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cdr") || e.eq_ignore_ascii_case("cmx"))
@@ -1501,7 +1514,7 @@ impl App {
     }
 
     fn open_path(&mut self, p: PathBuf) {
-        let r = load_any(&p);
+        let r = load_opened(&p);
         self.opened(r);
     }
 
@@ -1511,7 +1524,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.status = format!("Opening {}...", p.display());
         std::thread::spawn(move || {
-            let _ = tx.send(load_any(&p));
+            let _ = tx.send(load_opened(&p));
         });
         self.opening = Some(rx);
     }
@@ -1798,6 +1811,7 @@ impl App {
                 self.saved = self.engine.rev();
                 files_ui::clear_backup();
                 self.status = format!("Saved {}", path.display());
+                files_ui::remember(&path);
                 self.path = Some(path);
             }
             Err(e) => self.status = format!("Save failed: {e}"),
@@ -2081,6 +2095,7 @@ impl App {
                 if ui.button("Open...    Ctrl+O").clicked() {
                     self.open_dialog();
                 }
+                self.recent_menu(ui);
                 if ui.button("Save       Ctrl+S").clicked() {
                     self.save(false);
                 }

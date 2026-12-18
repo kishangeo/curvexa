@@ -1,6 +1,7 @@
 //! Files and pages: bitmap export with options, SVG and text import,
 //! duplicate page, page background, page orientation, document properties,
-//! hyperlinks, templates, automatic backup and recovery, and new windows.
+//! hyperlinks, templates, automatic backup and recovery, new windows, recent files
+//! and the Welcome screen.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::App;
@@ -57,11 +58,13 @@ pub struct FilesState {
     /// An unsaved drawing left behind by a crash, offered back once.
     pub recover: Option<PathBuf>,
     checked: bool,
+    /// The Welcome screen, shown at start-up when no drawing was opened.
+    pub welcome: bool,
 }
 
 impl Default for FilesState {
     fn default() -> Self {
-        FilesState { export: None, info: false, background: None, link: None, templates: None, template_name: None, last_backup: None, recover: None, checked: false }
+        FilesState { export: None, info: false, background: None, link: None, templates: None, template_name: None, last_backup: None, recover: None, checked: false, welcome: false }
     }
 }
 
@@ -86,10 +89,135 @@ fn orphaned_backup(autosave_secs: u64) -> Option<PathBuf> {
     })
 }
 
+/// How many drawings File > Open Recent remembers.
+const RECENT: usize = 10;
+
+/// The drawings opened or saved lately, newest first, from `list` (one path a line).
+fn parse_recent(list: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for p in list.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from) {
+        if !out.contains(&p) && out.len() < RECENT {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The recent drawings that still exist.
+pub fn recent() -> Vec<PathBuf> {
+    let list = app_dir("recent.txt").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    parse_recent(&list).into_iter().filter(|p| p.exists()).collect()
+}
+
+/// Puts `p` at the top of the recent drawings.
+pub fn remember(p: &std::path::Path) {
+    // Screenshot runs leave the list alone.
+    let Some(f) = app_dir("recent.txt").filter(|_| std::env::var_os("CURVEXA_SHOT").is_none()) else { return };
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let old = std::fs::read_to_string(&f).unwrap_or_default();
+    let list = parse_recent(&format!("{}\n{old}", p.display()));
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+    let _ = std::fs::write(f, list.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
+}
+
+/// Whether the Welcome screen shows at start-up (Tools > Options can't turn it off; its own box can).
+pub fn welcome_at_start() -> bool {
+    app_dir("no-welcome").is_none_or(|f| !f.exists())
+}
+
+fn set_welcome_at_start(on: bool) {
+    let Some(f) = app_dir("no-welcome") else { return };
+    if on {
+        let _ = std::fs::remove_file(f);
+    } else {
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+        let _ = std::fs::write(f, "");
+    }
+}
+
+/// A recent drawing's name for a menu: file name, then its folder.
+fn recent_label(p: &std::path::Path) -> (String, String) {
+    let name = p.file_name().map_or("?".into(), |n| n.to_string_lossy().into_owned());
+    (name, p.parent().map(|d| d.display().to_string()).unwrap_or_default())
+}
+
 /// The field that marks a page-background rectangle.
 const BACKGROUND_FIELD: &str = "Page background";
 
 impl App {
+    fn show_templates(&mut self) {
+        let found = app_dir("templates").and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cvx")).collect()).unwrap_or_default();
+        self.files.templates = Some(found);
+    }
+
+    /// File > Open Recent.
+    pub fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        let list = recent();
+        ui.add_enabled_ui(!list.is_empty(), |ui| {
+            ui.menu_button("Open Recent", |ui| {
+                for p in list {
+                    let (name, folder) = recent_label(&p);
+                    if ui.button(name).on_hover_text(folder).clicked() && self.confirm_discard() {
+                        self.open_path_bg(p);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The Welcome screen: start a drawing, open one, or pick up a recent one.
+    fn welcome_window(&mut self, ctx: &egui::Context) {
+        if !self.files.welcome {
+            return;
+        }
+        let mut open = true;
+        let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
+        crate::ui_style::window("Welcome to Curvexa").open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
+            ui.weak(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("New Document").clicked() {
+                    act = Some(Box::new(|a: &mut App| a.files.welcome = false));
+                }
+                if ui.button("Open...").clicked() {
+                    act = Some(Box::new(|a: &mut App| a.open_dialog()));
+                }
+                if ui.button("New from Template...").clicked() {
+                    act = Some(Box::new(|a: &mut App| {
+                        a.files.welcome = false;
+                        a.show_templates();
+                    }));
+                }
+            });
+            ui.add_space(8.0);
+            ui.strong("Recent drawings");
+            let list = recent();
+            if list.is_empty() {
+                ui.weak("Drawings you open or save are listed here.");
+            }
+            for p in list {
+                let (name, folder) = recent_label(&p);
+                if ui.add(egui::Button::new(name).frame(false)).on_hover_text(&folder).clicked() {
+                    act = Some(Box::new(move |a: &mut App| a.open_path_bg(p)));
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.hyperlink_to("What's new", "https://curvexa.vercel.app/download#whats-new");
+                let mut on = welcome_at_start();
+                if ui.checkbox(&mut on, "Show at start-up").changed() {
+                    set_welcome_at_start(on);
+                }
+            });
+        });
+        if let Some(f) = act {
+            f(self);
+        }
+        if !open {
+            self.files.welcome = false;
+        }
+    }
+
     pub fn files_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("New Window").on_hover_text("Another Curvexa window, for another drawing").clicked() {
             if let Ok(exe) = std::env::current_exe() {
@@ -97,8 +225,7 @@ impl App {
             }
         }
         if ui.button("New from Template...").clicked() {
-            let found = app_dir("templates").and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cvx")).collect()).unwrap_or_default();
-            self.files.templates = Some(found);
+            self.show_templates();
         }
         if ui.button("Save as Template...").clicked() {
             self.files.template_name = Some(String::new());
@@ -243,6 +370,7 @@ impl App {
 
     pub fn files_windows(&mut self, ctx: &egui::Context) {
         self.numbering_window(ctx);
+        self.welcome_window(ctx);
         self.backup_tick(ctx);
         self.export_window(ctx);
         self.info_window(ctx);
@@ -605,5 +733,18 @@ mod tests {
         assert_eq!((page.w, page.h), (596, 842), "A4 at 72 dpi");
         assert_eq!(page.rgba[3], 255, "white background");
         let _ = MM;
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    #[test]
+    fn recent_list_is_newest_first_without_repeats() {
+        let l = parse_recent("a.cvx\n\nb.cvx\na.cvx\n");
+        assert_eq!(l, vec![PathBuf::from("a.cvx"), PathBuf::from("b.cvx")]);
+        let many: String = (0..15).map(|i| format!("{i}.cvx\n")).collect();
+        assert_eq!(parse_recent(&many).len(), RECENT);
     }
 }
