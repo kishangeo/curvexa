@@ -69,7 +69,7 @@ fn tall(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Screenshot mode: CURVEXA_SHOT_CLICKS="x,y;x,y,d;x,y,r;x,y,c;x,y>x2,y2" plays a click, a double-click,
-/// a right-click, a Ctrl+click and a drag (six frames each, from frame 4) before the screenshot, so what the
+/// a right-click, a Ctrl+click and a drag (six frames each, from frame 4; "key:ctrl+1" presses a key) before the screenshot, so what the
 /// mouse does can be checked without someone at the screen.
 fn shot_script() -> Vec<String> {
     if std::env::var_os("CURVEXA_SHOT").is_none() {
@@ -3618,6 +3618,23 @@ impl eframe::App for App {
             return;
         }
         let Some(item) = script.get(((n - 4) / 6) as usize) else { return };
+        // "key:ctrl+1", "key:alt+2", "key:delete": a key press (letters, digits, delete, escape).
+        if let Some(chord) = item.strip_prefix("key:") {
+            if (n - 4) % 6 == 1 {
+                let parts: Vec<&str> = chord.split('+').collect();
+                let has = |m: &str| parts.contains(&m);
+                let modifiers = egui::Modifiers { ctrl: has("ctrl"), command: has("ctrl"), alt: has("alt"), shift: has("shift"), ..Default::default() };
+                let name = parts.last().copied().unwrap_or("");
+                if let Some(key) = egui::Key::from_name(name).or_else(|| egui::Key::from_name(&name.to_uppercase())) {
+                    raw.events.push(egui::Event::ModifiersChanged(modifiers));
+                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+                }
+            } else if (n - 4) % 6 == 3 {
+                raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::default()));
+            }
+            return;
+        }
         let pt = |s: &str| {
             let mut v = s.split(',').filter_map(|v| v.trim().parse::<f32>().ok());
             Some(egui::pos2(v.next()?, v.next()?))
