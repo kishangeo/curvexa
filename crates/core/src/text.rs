@@ -532,6 +532,8 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                 }
                 let start = x;
                 let mut glyph_x: Vec<(usize, f64)> = vec![];
+                // Jumps over objects in this run, as (from, to).
+                let mut jumps: Vec<(f64, f64)> = vec![];
                 let mut path = BezPath::new();
                 let mut buf = rustybuzz::UnicodeBuffer::new();
                 buf.push_str(piece);
@@ -557,7 +559,9 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     // A jump over an object in the middle: on past it (or a space's width if there is none).
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(GAP_JUMP)) {
                         let gap = if para.frame_width > 0.0 { para.wrap_room_gap(line, line_height, size, para.frame_width).1 } else { None };
-                        x = gap.map_or(x + 0.25 * glyph_size, |g| g.1);
+                        let to = gap.map_or(x + 0.25 * glyph_size, |g| g.1);
+                        jumps.push((x, to));
+                        x = to;
                         continue;
                     }
                     let gx = x + pos.x_offset as f64 * scale;
@@ -606,7 +610,16 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                                     a = b;
                                 }
                             }
-                            None => path.extend(kurbo::Rect::new(start, y - h / 2.0, x, y + h / 2.0).path_elements(0.1)),
+                            None => {
+                                // Not across a jump over an object.
+                                let mut a = start;
+                                for &(j0, j1) in jumps.iter().chain([(x, x)].iter()) {
+                                    if j0 > a {
+                                        path.extend(kurbo::Rect::new(a, y - h / 2.0, j0, y + h / 2.0).path_elements(0.1));
+                                    }
+                                    a = j1;
+                                }
+                            }
                         }
                     }
                 }
@@ -884,6 +897,14 @@ mod tests {
                 assert!(c.0 <= 121.0 || c.0 >= 179.0, "char {i} {:?} at {c:?}", chars[i]);
             }
         }
+        // An underline stops at the object and picks up after it.
+        let under: Vec<TextSpan> = spans.iter().map(|s| TextSpan { underline: true, ..s.clone() }).collect();
+        let out = layout_para(&under, "Arial", 10.0, 12.0, Align::Left, &para);
+        let inside = out.iter().flat_map(|p| p.segments()).any(|s| {
+            let b = s.bounding_box();
+            b.x0 < 170.0 && b.x1 > 130.0 && b.y1 < 30.0
+        });
+        assert!(!inside, "nothing drawn over the object");
         // Below the object, lines are whole again.
         assert!(!plain(&spans).split(['\u{0085}', '\n']).nth(5).unwrap().contains(GAP_JUMP));
     }
