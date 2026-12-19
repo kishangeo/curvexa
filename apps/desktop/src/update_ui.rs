@@ -25,6 +25,8 @@ pub struct Updates {
     getting: Option<(Arc<Mutex<f32>>, Slot<PathBuf>)>,
     /// What the download or Store update came to, when it failed or finished.
     note: Option<Result<String, String>>,
+    /// Checked at start-up: the window opens only if there is a newer version.
+    quiet: bool,
     /// Closing for the installer: no "discard changes?" question (asked already).
     pub closing: bool,
 }
@@ -78,18 +80,44 @@ fn this_window() -> isize {
     0
 }
 
+/// The switch for checking at start-up: this file exists (off unless the user turns it on).
+fn at_start_file() -> Option<PathBuf> {
+    Some(curvexa_core::dirs::config()?.join("check_updates_at_start"))
+}
+
+pub fn check_at_start() -> bool {
+    at_start_file().is_some_and(|f| f.exists())
+}
+
+fn set_check_at_start(on: bool) {
+    if let Some(f) = at_start_file() {
+        let _ = if on { std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, b"")) } else { std::fs::remove_file(&f) };
+    }
+}
+
 impl App {
     pub fn check_for_updates(&mut self) {
         self.updates = Updates { open: true, pending: Some(spawn(update::latest)), ..Default::default() };
     }
 
+    /// At start-up: says nothing unless a newer version is out.
+    pub fn check_for_updates_quietly(&mut self) {
+        self.updates = Updates { quiet: true, pending: Some(spawn(update::latest)), ..Default::default() };
+    }
+
     pub fn updates_window(&mut self, ctx: &egui::Context) {
         let u = &mut self.updates;
-        if !u.open {
-            return;
-        }
         if let Some(r) = u.pending.as_ref().and_then(|s| s.lock().unwrap().take()) {
             (u.result, u.pending) = (Some(r), None);
+            if std::mem::take(&mut u.quiet) {
+                u.open = matches!(&u.result, Some(Ok(r)) if update::is_newer(&r.version, env!("CARGO_PKG_VERSION")));
+            }
+        }
+        if u.quiet {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        if !u.open {
+            return;
         }
         let mut install: Option<PathBuf> = None;
         if let Some(r) = u.getting.as_ref().and_then(|g| g.1.lock().unwrap().take()) {
@@ -162,6 +190,10 @@ impl App {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                     again = ui.button("Try Again").clicked();
                 }
+            }
+            let mut at_start = check_at_start();
+            if ui.checkbox(&mut at_start, "Check when Curvexa starts").on_hover_text("Off: Curvexa only goes online when you choose Check for Updates").changed() {
+                set_check_at_start(at_start);
             }
             ui.weak("Asks api.github.com for the latest release; nothing else is sent.");
         });

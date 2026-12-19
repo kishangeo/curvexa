@@ -135,6 +135,10 @@ fn main() -> eframe::Result {
             if let Some(o) = options_ui::load() {
                 app.set_options(&o);
             }
+            // Only when the user turned it on (never in screenshot runs).
+            if update_ui::check_at_start() && std::env::var_os("CURVEXA_SHOT").is_none() {
+                app.check_for_updates_quietly();
+            }
             if let Some(p) = std::env::args().nth(1) {
                 app.open_path(PathBuf::from(p));
             } else {
