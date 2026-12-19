@@ -49,9 +49,10 @@ fn text_nodes(g: &Geometry) -> Vec<Point> {
     let line_h = para.line_height(size);
     let carets = text::carets_para(&runs, font, size, line_h, align, &para);
     let lines = carets.last().map_or(1, |c| c.1 + 1);
+    let y = para.baselines(lines, line_h, size);
     // How far each character has been moved already.
     let moved = runs.iter().flat_map(|s| s.text.chars().map(move |_| (s.offset_x * s.size.unwrap_or(size), -s.shift)));
-    carets.iter().zip(moved).map(|(&(x, line), (dx, dy))| Point::new(x + dx, para.line_place(line, lines, line_h).1 + dy)).collect()
+    carets.iter().zip(moved).map(|(&(x, line), (dx, dy))| Point::new(x + dx, y[line] + dy)).collect()
 }
 
 /// The object after its node `idx` is dragged to `q` (its own space). `step` keeps angles to

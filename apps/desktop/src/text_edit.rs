@@ -34,15 +34,17 @@ struct Layout {
     size: f64,
     /// Distance between baselines.
     line_h: f64,
-    /// Paragraph settings (for columns) and how many lines there are.
+    /// Paragraph settings (for columns) and each line's baseline.
     para: text::Para,
-    lines: usize,
+    baselines: Vec<f64>,
+    /// How far right of the frame's left edge the text's origin is.
+    left: f64,
     transform: Affine,
 }
 
 impl Layout {
     fn line_y(&self, line: usize) -> f64 {
-        self.para.line_place(line, self.lines, self.line_h).1
+        self.baselines[line]
     }
 
     /// Top and bottom of the caret before character `i`.
@@ -61,16 +63,16 @@ impl Layout {
     }
 
     fn index_at(&self, q: Point) -> usize {
-        let line = self.para.line_at(q.x, q.y + 0.85 * self.size, self.lines, self.line_h);
+        let line = self.para.line_at(q.x + self.left, q.y + 0.85 * self.size, self.baselines.len(), self.line_h, self.size);
         self.index_on_line(line, q.x)
     }
 
     /// Whether local point `q` is over the text (with a margin, so empty text can be hit).
     fn contains(&self, q: Point) -> bool {
         let (x0, x1) = self.carets.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| (a.min(c.0), b.max(c.0)));
-        let last = self.carets.last().map_or(0, |c| c.1);
+        let bottom = self.baselines.iter().copied().fold(0.0, f64::max);
         let m = 0.3 * self.size;
-        q.x >= x0 - m && q.x <= x1 + m && q.y >= -0.95 * self.size && q.y <= self.line_y(last) + 0.35 * self.size
+        q.x >= x0 - m && q.x <= x1 + m && q.y >= -0.95 * self.size && q.y <= bottom + 0.35 * self.size
     }
 }
 
@@ -115,7 +117,8 @@ impl App {
         let line_h = para.line_height(size);
         let carets = text::carets_para(&shown, font, size, line_h, align, &para);
         let lines = carets.last().map_or(1, |c| c.1 + 1);
-        Some(Layout { runs: text::runs(text, spans), carets, size, line_h, para, lines, transform: outer * s.transform })
+        let (baselines, left) = (para.baselines(lines, line_h, size), align.origin(para.frame_width));
+        Some(Layout { runs: text::runs(text, spans), carets, size, line_h, para, baselines, left, transform: outer * s.transform })
     }
 
     /// Starts typing into text `id`, with the caret nearest page point `at`

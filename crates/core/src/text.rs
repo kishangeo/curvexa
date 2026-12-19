@@ -177,6 +177,17 @@ pub enum Align {
 }
 
 impl Align {
+    /// How far right of the left edge of a frame `width` wide the text's origin is.
+    pub fn origin(self, width: f64) -> f64 {
+        match self {
+            Align::Left => 0.0,
+            Align::Center => width / 2.0,
+            Align::Right => width,
+        }
+    }
+}
+
+impl Align {
     pub fn is_left(&self) -> bool {
         *self == Align::Left
     }
@@ -321,54 +332,100 @@ impl Para {
         ((width - self.gutter * (n - 1.0)) / n).max(1.0)
     }
 
-    /// Lines in each column, for `lines` lines in all.
-    pub fn per_column(&self, lines: usize, line_h: f64) -> usize {
+    /// Rows in each column, for `lines` lines in all of type `size`. Even columns grow
+    /// to make up for rows an object takes.
+    pub fn per_column(&self, lines: usize, line_h: f64, size: f64) -> usize {
         let n = self.cols();
         if n == 1 {
-            return lines.max(1);
+            return usize::MAX;
         }
-        if self.frame_height > 0.0 { ((self.frame_height / line_h).floor() as usize).max(1) } else { lines.div_ceil(n).max(1) }
+        if self.frame_height > 0.0 {
+            return ((self.frame_height / line_h).floor() as usize).max(1);
+        }
+        let mut per = lines.div_ceil(n).max(1);
+        while per < MAX_ROWS && self.free_rows(per, line_h, size) < lines {
+            per += 1;
+        }
+        per
     }
 
-    /// Where line `line` of `lines` goes: its column's shift across, and its baseline.
-    pub fn line_place(&self, line: usize, lines: usize, line_h: f64) -> (f64, f64) {
-        let per = self.per_column(lines, line_h);
-        let (col, row) = (line / per, line % per);
-        (col as f64 * (self.column_width(self.frame_width) + self.gutter), row as f64 * line_h)
+    /// Lines of type `size` that fit in the frame's columns of `per` rows, beside and
+    /// between the objects text wraps round.
+    pub fn free_rows(&self, per: usize, line_h: f64, size: f64) -> usize {
+        (0..self.cols()).map(|col| (0..per).filter(|&row| self.room_at((col, row), line_h, size).is_some()).count()).sum()
     }
 
-    /// The line at local point (`x`, `y`) (`y` measured from the first baseline's line top).
-    pub fn line_at(&self, x: f64, y: f64, lines: usize, line_h: f64) -> usize {
-        let per = self.per_column(lines, line_h);
-        let step = self.column_width(self.frame_width) + self.gutter;
-        let col = if self.cols() > 1 { ((x / step).floor().max(0.0) as usize).min(self.cols() - 1) } else { 0 };
-        let row = ((y / line_h).floor().max(0.0) as usize).min(per - 1);
-        (col * per + row).min(lines.saturating_sub(1))
+    /// The first place (column, row) at or after `at` with room for text.
+    fn next_place(&self, mut at: (usize, usize), per: usize, line_h: f64, size: f64) -> (usize, usize) {
+        for _ in 0..MAX_ROWS {
+            if at.1 >= per {
+                at = (at.0 + 1, 0);
+            }
+            if self.room_at(at, line_h, size).is_some() {
+                break;
+            }
+            at.1 += 1;
+        }
+        at
     }
 
-    /// Room on line `line` of a frame `width` wide, beside objects text wraps round:
-    /// (extra left indent, right end). An object on the left half pushes the line's
-    /// start past it; one on the right half ends the line before it.
-    // Limitation: single column only.
-    pub fn wrap_room(&self, line: usize, line_h: f64, size: f64, width: f64) -> (f64, f64) {
-        self.wrap_room_gap(line, line_h, size, width).0
+    /// The column and row of each of `lines` lines: rows an object leaves no room on are skipped.
+    fn places(&self, lines: usize, line_h: f64, size: f64) -> Vec<(usize, usize)> {
+        let per = self.per_column(lines, line_h, size);
+        let mut at = (0, 0);
+        (0..lines)
+            .map(|_| {
+                let here = self.next_place(at, per, line_h, size);
+                at = (here.0, here.1 + 1);
+                here
+            })
+            .collect()
     }
 
-    /// As [`Para::wrap_room`], plus the gap an object in the middle leaves: text
-    /// runs on both sides of it, jumping from the gap's start to its end.
-    pub fn wrap_room_gap(&self, line: usize, line_h: f64, size: f64, width: f64) -> ((f64, f64), Option<(f64, f64)>) {
-        let (top, bottom) = (line as f64 * line_h - size, line as f64 * line_h + 0.3 * size);
+    /// How far right of the frame's left edge column `col` starts.
+    fn column_x(&self, col: usize) -> f64 {
+        col as f64 * (self.column_width(self.frame_width) + self.gutter)
+    }
+
+    /// The baseline of each of `lines` lines of type `size`, down from the first row's.
+    pub fn baselines(&self, lines: usize, line_h: f64, size: f64) -> Vec<f64> {
+        self.places(lines, line_h, size).iter().map(|p| p.1 as f64 * line_h).collect()
+    }
+
+    /// The line at local point (`x`, `y`) (`x` from the frame's left edge, `y` from the first row's top).
+    pub fn line_at(&self, x: f64, y: f64, lines: usize, line_h: f64, size: f64) -> usize {
+        let places = self.places(lines, line_h, size);
+        let step = self.column_x(1);
+        let last = places.last().map_or(0, |p| p.0);
+        let col = if self.cols() > 1 { ((x / step).floor().max(0.0) as usize).min(last) } else { 0 };
+        let row = (y / line_h).floor().max(0.0) as usize;
+        // The last line at or above the point, or its column's first.
+        places.iter().rposition(|p| p.0 == col && p.1 <= row).or_else(|| places.iter().position(|p| p.0 == col)).unwrap_or(0)
+    }
+
+    /// Room on row `row` of column `col`, beside objects text wraps round, from the
+    /// column's left edge: (extra left indent, right end), plus the gap an object in
+    /// the middle leaves (text runs on both sides of it, jumping from the gap's start
+    /// to its end). An object on the left half pushes the line's start past it; one on
+    /// the right half ends the line before it. None: no room worth using.
+    fn room_at(&self, (col, row): (usize, usize), line_h: f64, size: f64) -> Option<Room> {
+        let width = if self.frame_width > 0.0 { self.column_width(self.frame_width) } else { 0.0 };
         let (mut left, mut right) = (0.0f64, width);
-        let mut gap: Option<(f64, f64)> = None;
-        if self.columns > 1 {
-            return ((left, right), None);
+        if self.wrap_around.is_empty() || width <= 0.0 {
+            return Some(((left, right), None));
         }
+        let (top, bottom) = (row as f64 * line_h - size, row as f64 * line_h + 0.3 * size);
+        let cx = self.column_x(col);
+        // Room for a few words.
+        let enough = 3.0 * size;
+        let mut gap: Option<(f64, f64)> = None;
         for &[x0, y0, x1, y1] in &self.wrap_around {
+            let (x0, x1) = (x0 - cx, x1 - cx);
             if y1 <= top || y0 >= bottom || x1 <= 0.0 || x0 >= width {
                 continue;
             }
-            // Room for a few words on both sides: the text straddles it.
-            if x0 >= 3.0 * size && width - x1 >= 3.0 * size {
+            // Room on both sides: the text straddles it.
+            if x0 >= enough && width - x1 >= enough {
                 gap = Some(gap.map_or((x0, x1), |(a, b)| (a.min(x0), b.max(x1))));
             } else if (x0 + x1) / 2.0 < width / 2.0 {
                 left = left.max(x1)
@@ -376,8 +433,10 @@ impl Para {
                 right = right.min(x0)
             }
         }
-        let gap = gap.filter(|g| g.0 > left && g.1 < right);
-        ((left, right), gap)
+        if (left > 0.0 || right < width) && right - left < enough {
+            return None;
+        }
+        Some(((left, right), gap.filter(|g| g.0 > left && g.1 < right)))
     }
 
     /// Where a tab at `x` jumps to.
@@ -389,6 +448,12 @@ impl Para {
         from + (((x - from + 1e-9) / TAB_STOP).floor() + 1.0) * TAB_STOP
     }
 }
+
+/// A line's left indent and right end, and the gap in it (see [`Para::room_at`]).
+type Room = ((f64, f64), Option<(f64, f64)>);
+
+/// Where looking for a row clear of objects gives up.
+const MAX_ROWS: usize = 10_000;
 
 /// Distance between tab stops: half an inch.
 pub const TAB_STOP: f64 = 36.0;
@@ -494,10 +559,12 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
     // Lines beside a drop cap start after it (set once the cap is shaped).
     let mut indent: Option<f64> = None;
     let cap_lines = if origin.len() > n_out { para.drop_cap as usize } else { 0 };
+    let lines = 1 + spans.iter().flat_map(|s| s.text.chars()).filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
+    let places = para.places(lines, line_height, size);
+    let rooms: Vec<Room> = places.iter().map(|&p| para.room_at(p, line_height, size).unwrap_or_default()).collect();
     // Where a line starts: past a drop cap beside it, the left indent, and the first-line indent in a new paragraph.
     let line_x = |line: usize, indent: Option<f64>, new_para: bool| {
-        let wrap = if para.wrap_around.is_empty() || para.frame_width <= 0.0 { 0.0 } else { para.wrap_room(line, line_height, size, para.frame_width).0 };
-        wrap + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.indent_left + if new_para { para.indent_first } else { 0.0 }
+        rooms[line].0.0 + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.indent_left + if new_para { para.indent_first } else { 0.0 }
     };
     let on_path = para.on_path.as_ref().map(|f| (f.samples(), f.offset));
     let features: Vec<rustybuzz::Feature> = para.features.iter().filter_map(|f| f.parse().ok()).collect();
@@ -584,8 +651,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     }
                     // A jump over an object in the middle: on past it (or a space's width if there is none).
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(GAP_JUMP)) {
-                        let gap = if para.frame_width > 0.0 { para.wrap_room_gap(line, line_height, size, para.frame_width).1 } else { None };
-                        let Some((_, to)) = gap else {
+                        let Some((_, to)) = rooms[line].1 else {
                             x += 0.25 * glyph_size;
                             continue;
                         };
@@ -655,20 +721,16 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
     carets.push((x, line));
     let dx = |(line, past): (usize, bool)| {
         let align = if on_path.is_some() { Align::Left } else { align };
-        // The room the text is aligned in, from the frame's left edge, and where the text ends.
-        let (w, mut room, mut end) = (para.frame_width, (0.0, para.frame_width), widths[line]);
-        if align != Align::Left && w > 0.0 && !para.wrap_around.is_empty() {
-            let (all, gap) = para.wrap_room_gap(line, line_height, size, w);
-            room = all;
-            if let Some(g) = gap {
-                if past {
-                    room.0 = g.1;
-                } else {
-                    end = jumped.get(&line).map_or(end, |j| j.0);
-                    // A short last line stays on its side of the object.
-                    if end <= g.0 {
-                        room.1 = g.0;
-                    }
+        // The room the text is aligned in, from the column's left edge, and where the text ends.
+        let (w, (mut room, gap), mut end) = (para.frame_width, rooms[line], widths[line]);
+        if let Some(g) = gap {
+            if past {
+                room.0 = g.1;
+            } else {
+                end = jumped.get(&line).map_or(end, |j| j.0);
+                // A short last line stays on its side of the object.
+                if end <= g.0 {
+                    room.1 = g.0;
                 }
             }
         }
@@ -679,11 +741,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
         }
     };
     // Columns: each line moved into its column (lines were laid out one under the other).
-    let lines = line + 1;
-    let shift = |l: usize| {
-        let (cx, y) = para.line_place(l, lines, line_height);
-        (cx, y - l as f64 * line_height)
-    };
+    let shift = |l: usize| (para.column_x(places[l].0), (places[l].1 as f64 - l as f64) * line_height);
     let mut out = vec![BezPath::new(); n_out];
     for (si, at, path) in pieces {
         let line = at.0;
@@ -1007,15 +1065,60 @@ mod tests {
         let lines = c.last().unwrap().1 + 1;
         assert!(lines >= 2, "{w:?}");
         // Lines past the first column's share start at the second column (90 pt + 20 pt gutter in).
-        let per = para.per_column(lines, 12.0);
+        let per = para.per_column(lines, 12.0, 10.0);
         let second = c.iter().find(|q| q.1 == per).unwrap();
         assert!((second.0 - 110.0).abs() < 1e-6, "{second:?}");
         // The second column's first line sits at the top again.
-        assert_eq!(para.line_place(per, lines, 12.0).1, 0.0);
-        assert_eq!(para.line_at(115.0, 1.0, lines, 12.0), per);
+        assert_eq!(para.baselines(lines, 12.0, 10.0)[per], 0.0);
+        assert_eq!(para.line_at(115.0, 1.0, lines, 12.0, 10.0), per);
         // A frame height sets how many lines a column holds.
         let tall = Para { frame_height: 24.0, ..para.clone() };
-        assert_eq!(tall.per_column(10, 12.0), 2);
+        assert_eq!(tall.per_column(10, 12.0, 10.0), 2);
+        // Centred and right-aligned lines stay in their own column.
+        for (align, origin) in [(Align::Center, 100.0), (Align::Right, 200.0)] {
+            for c in carets_para(&w, "Arial", 10.0, 12.0, align, &para) {
+                let x = c.0 + origin - if c.1 < per { 0.0 } else { 110.0 };
+                assert!((-0.01..=90.01).contains(&x), "{align:?} {c:?}");
+            }
+        }
+    }
+
+    /// Where the ink of `out` is, from the frame's left edge, must miss `hole`.
+    fn misses(out: &[BezPath], origin: f64, width: f64, hole: [f64; 4]) {
+        for b in out.iter().flat_map(|p| p.segments()).map(|s| s.bounding_box()) {
+            let (x0, x1) = (b.x0 + origin, b.x1 + origin);
+            assert!(x0 >= -1.0 && x1 <= width + 1.0, "in the frame: {b:?}");
+            assert!(x1 <= hole[0] + 1.0 || x0 >= hole[2] - 1.0 || b.y1 <= hole[1] || b.y0 >= hole[3], "clear of the object: {b:?}");
+        }
+    }
+
+    #[test]
+    fn columns_flow_round_objects() {
+        let words = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ".repeat(6);
+        // Over the gutter and part of both columns; across the whole second column; beside the first.
+        for hole in [[100.0, 20.0, 220.0, 70.0], [165.0, 30.0, 320.0, 60.0], [-10.0, -20.0, 60.0, 40.0]] {
+            for frame_height in [0.0, 240.0] {
+                for (align, origin) in [(Align::Left, 0.0), (Align::Center, 150.0), (Align::Right, 300.0)] {
+                    let para = Para { columns: 2, gutter: 20.0, frame_width: 300.0, frame_height, wrap_around: vec![hole], ..Default::default() };
+                    let w = wrap_para(&[run(&words)], "Arial", 10.0, 300.0, &para);
+                    misses(&layout_para(&w, "Arial", 10.0, 12.0, align, &para), origin, 300.0, hole);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_skips_rows_an_object_fills() {
+        let hole = [-5.0, 10.0, 290.0, 60.0];
+        let para = Para { frame_width: 300.0, wrap_around: vec![hole], ..Default::default() };
+        let words = "lorem ipsum dolor sit amet consectetur ".repeat(8);
+        let w = wrap_para(&[run(&words)], "Arial", 10.0, 300.0, &para);
+        misses(&layout_para(&w, "Arial", 10.0, 12.0, Align::Left, &para), 0.0, 300.0, hole);
+        let lines = carets_para(&w, "Arial", 10.0, 12.0, Align::Left, &para).last().unwrap().1 + 1;
+        let y = para.baselines(lines, 12.0, 10.0);
+        assert_eq!((y[0], y[1]), (0.0, 72.0), "the second line carries on below the object");
+        // Clicks above and on the object go to the first line, below it to the second.
+        assert_eq!([0.0, 40.0, 73.0].map(|y| para.line_at(5.0, y, lines, 12.0, 10.0)), [0, 0, 1]);
     }
 
     #[test]
@@ -1054,12 +1157,39 @@ pub fn wrap(spans: &[TextSpan], font: &str, size: f64, width: f64) -> Vec<TextSp
 /// As [`wrap`], with tab stops and a drop cap (the lines beside it are shorter).
 /// Lines also break at optional hyphens (U+00AD), which then show as a hyphen.
 pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &Para) -> Vec<TextSpan> {
+    let frame = Para { frame_width: width, ..para.clone() };
+    let line_h = para.line_height(size);
+    // Even columns round an object: how tall they are decides which lines are beside it, and
+    // how many lines that makes decides how tall they are.
+    // ponytail: settles in a few rounds in practice; gives up after 20, when a line may sit a row out.
+    let even = frame.cols() > 1 && para.frame_height <= 0.0 && !para.wrap_around.is_empty();
+    let mut per = if even { 1 } else { frame.per_column(1, line_h, size) };
+    for _ in 0..20 {
+        let out = wrap_rows(spans, font, size, &frame, per);
+        let lines = 1 + plain(&out).chars().filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
+        let want = if even { frame.per_column(lines, line_h, size) } else { per };
+        if want == per {
+            return out;
+        }
+        per = want;
+    }
+    wrap_rows(spans, font, size, &frame, per)
+}
+
+/// [`wrap_para`] for columns of `per` rows (`frame` has its width set).
+fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, per: usize) -> Vec<TextSpan> {
+    let line_h = frame.line_height(size);
     // In columns, lines are as wide as a column.
-    let width = if para.columns > 1 { Para { frame_width: width, ..para.clone() }.column_width(width) } else { width };
-    let room = |line: usize| if para.wrap_around.is_empty() { ((0.0, width), None) } else { para.wrap_room_gap(line, para.line_height(size), size, width) };
+    let width = frame.column_width(frame.frame_width);
+    // The line's place and the room there.
+    let room_from = |at: (usize, usize)| {
+        let at = frame.next_place(at, per, line_h, size);
+        (at, frame.room_at(at, line_h, size).unwrap_or(((0.0, width), None)))
+    };
+    let (mut at_row, mut room) = room_from((0, 0));
     // Whether the current line has already jumped its gap.
     let mut jumped = false;
-    let para = &Para { frame_width: 0.0, wrap_around: vec![], ..para.clone() };
+    let para = &Para { frame_width: 0.0, wrap_around: vec![], ..frame.clone() };
     let carets = carets_para(spans, font, size, para.line_height(size), Align::Left, para);
     let chars: Vec<char> = plain(spans).chars().collect();
     // How far the lines beside a drop cap are pushed in (where line 0's text starts).
@@ -1068,7 +1198,10 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
     let (mut line_start, mut last_break, mut visual) = (0.0, None::<(usize, &str)>, 0usize);
     for (i, ch) in chars.iter().enumerate() {
         match ch {
-            '\n' => (line_start, last_break, visual, jumped) = (0.0, None, visual + 1, false),
+            '\n' => {
+                (line_start, last_break, visual, jumped) = (0.0, None, visual + 1, false);
+                (at_row, room) = room_from((at_row.0, at_row.1 + 1));
+            }
             // Break rules: not before a character that may not start a line, nor after one that may not end it.
             ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
             ' ' => last_break = Some((i, "\u{0085}")),
@@ -1077,7 +1210,7 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
             '-' if i > 0 && chars[i - 1].is_alphanumeric() && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) => last_break = Some((i, "\u{2028}")),
             _ => {
                 // The right indent narrows every line.
-                let ((wl, wr), gap) = room(visual);
+                let ((wl, wr), gap) = room;
                 let at_x = carets[i + 1].0 - line_start + wl;
                 // Before an object in the middle: jump it at the last space (a word that won't fit before it goes after).
                 if let Some(g) = gap.filter(|g| !jumped && at_x > g.0) {
@@ -1094,6 +1227,7 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
                         jumped = false;
                         breaks.push((at, with));
                         visual += 1;
+                        (at_row, room) = room_from((at_row.0, at_row.1 + 1));
                         let beside_cap = (visual as u32) < para.drop_cap;
                         // The next line starts at the left indent (no first-line indent: same paragraph).
                         line_start = carets[at + 1].0 - para.indent_left - if beside_cap { indent } else { 0.0 };

@@ -463,7 +463,8 @@ pub fn update_text_links(doc: &mut crate::Document) {
             };
             let lh = para.line_height(*size);
             let height = if para.frame_height > 0.0 { para.frame_height } else { 10.0 * lh };
-            let cap = ((height / lh).floor().max(1.0) as usize) * para.columns.max(1) as usize;
+            let framed = text::Para { frame_width: *w, frame_height: height, ..para.clone() };
+            let cap = framed.free_rows((height / lh).floor().max(1.0) as usize, lh, *size).max(1);
             let wrapped = text::wrap_para(&rest, font, *size, *w, para);
             let carets = text::carets_para(&wrapped, font, *size, lh, text::Align::Left, &text::Para { frame_width: *w, ..para.clone() });
             let total = text::char_count(&rest);
@@ -520,11 +521,7 @@ pub fn update_text_wrap(doc: &mut crate::Document) {
             let id = s.id;
             let Geometry::Text { wrap: Some(w), para, align, .. } = &mut s.geometry else { continue };
             // From the text's origin to the frame's left edge.
-            let left = match align {
-                crate::text::Align::Left => 0.0,
-                crate::text::Align::Center => *w / 2.0,
-                crate::text::Align::Right => *w,
-            };
+            let left = align.origin(*w);
             let want: Vec<[f64; 4]> = boxes.iter().filter(|b| b.0 != id).map(|b| {
                 let r = (inv * b.1.to_path(0.1)).bounding_box();
                 [r.x0 + left, r.y0, r.x1 + left, r.y1]

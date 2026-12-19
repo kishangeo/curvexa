@@ -1266,6 +1266,9 @@ impl Document {
             return Err(format!("file version {} is newer than this build ({FORMAT_VERSION})", doc.version));
         }
         doc.format = FORMAT.into();
+        // Files from versions that measured these areas differently.
+        shaping::update_text_wrap(&mut doc);
+        shaping::update_text_links(&mut doc);
         Ok(doc)
     }
 
