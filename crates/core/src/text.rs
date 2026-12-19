@@ -227,7 +227,7 @@ pub struct Para {
     /// The frame's width (filled in when laid out, from the text's wrap width).
     #[serde(skip)]
     pub frame_width: f64,
-    /// Areas other objects keep clear (text-local x0, y0, x1, y1, y from the first baseline):
+    /// Areas other objects keep clear (x0, y0, x1, y1: x from the frame's left edge, y from the first baseline):
     /// lines beside them are shortened. Kept up to date from the document's wrap list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wrap_around: Vec<[f64; 4]>,
@@ -504,10 +504,13 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
     let mut carets: Vec<(f64, usize)> = vec![];
     let (mut x, mut line) = (line_x(0, None, true), 0usize);
     // Glyph runs as (span, line, outline), placed once every line's width is known.
-    let mut pieces: Vec<(usize, usize, BezPath)> = vec![];
+    // The flag: past the object the line jumps over.
+    let mut pieces: Vec<(usize, (usize, bool), BezPath)> = vec![];
     // The same glyphs one by one, as (line, glyph), placed with the pieces.
-    let mut placed: Vec<(usize, PlacedGlyph)> = vec![];
+    let mut placed: Vec<((usize, bool), PlacedGlyph)> = vec![];
     let mut widths: Vec<f64> = vec![0.0];
+    // Where each line that jumps an object leaves off and goes on.
+    let mut jumped: std::collections::HashMap<usize, (f64, f64)> = Default::default();
     let cap_si = if cap_lines > 0 { (0..origin.len() - 1).find(|&i| origin[i] == origin[i + 1]) } else { None };
     for (si, span) in spans.iter().enumerate() {
         let full = span.size.unwrap_or(size);
@@ -522,6 +525,29 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
             db.with_face_data(id, |data, index| {
             let Some(face) = rustybuzz::Face::from_slice(data, index) else { return false };
             let scale = glyph_size / face.units_per_em() as f64;
+            // Underline, strikethrough and overline: bars along the run from `start` to `x`.
+            let bars = |path: &mut BezPath, start: f64, x: f64, baseline: f64| {
+                for (on, y, thick) in [(span.underline, baseline + 0.12 * glyph_size, 0.06), (span.strike, baseline - 0.3 * glyph_size, 0.05), (span.overline, baseline - 0.92 * glyph_size, 0.06)] {
+                    if !on || x <= start {
+                        continue;
+                    }
+                    let h = thick * glyph_size;
+                    match &on_path {
+                        // On a path the bar bends with it: short slices, each placed like a glyph (slightly overlapping).
+                        Some((samples, offset)) => {
+                            let step = (glyph_size * 0.2).max(0.5);
+                            let mut a = start;
+                            while a < x {
+                                let b = (a + step).min(x);
+                                let t = along(samples, *offset, (a + b) / 2.0, (para.path_mirror_h, para.path_mirror_v));
+                                path.extend((t * kurbo::Rect::new(a, y - h / 2.0, b + step * 0.1, y + h / 2.0).to_path(0.1)).iter());
+                                a = b;
+                            }
+                        }
+                        None => path.extend(kurbo::Rect::new(start, y - h / 2.0, x, y + h / 2.0).path_elements(0.1)),
+                    }
+                }
+            };
             let seps: Vec<char> = span.text.chars().filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).collect();
             for (i, piece) in span.text.split(['\n', HYPHEN_BREAK, SOFT_BREAK]).enumerate() {
                 if i > 0 {
@@ -532,8 +558,8 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                 }
                 let start = x;
                 let mut glyph_x: Vec<(usize, f64)> = vec![];
-                // Jumps over objects in this run, as (from, to).
-                let mut jumps: Vec<(f64, f64)> = vec![];
+                // Where the run's part on this side of any object starts.
+                let mut part = start;
                 let mut path = BezPath::new();
                 let mut buf = rustybuzz::UnicodeBuffer::new();
                 buf.push_str(piece);
@@ -559,9 +585,14 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     // A jump over an object in the middle: on past it (or a space's width if there is none).
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(GAP_JUMP)) {
                         let gap = if para.frame_width > 0.0 { para.wrap_room_gap(line, line_height, size, para.frame_width).1 } else { None };
-                        let to = gap.map_or(x + 0.25 * glyph_size, |g| g.1);
-                        jumps.push((x, to));
-                        x = to;
+                        let Some((_, to)) = gap else {
+                            x += 0.25 * glyph_size;
+                            continue;
+                        };
+                        bars(&mut path, part, x, baseline);
+                        pieces.push((si, (line, false), std::mem::take(&mut path)));
+                        jumped.insert(line, (x, to));
+                        (x, part) = (to, to);
                         continue;
                     }
                     let gx = x + pos.x_offset as f64 * scale;
@@ -588,47 +619,19 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     } else {
                         String::new()
                     };
-                    placed.push((line, PlacedGlyph { span: origin[si], face: face_id, glyph: info.glyph_id as u16, transform: t, text, units_per_em: face.units_per_em() as u16 }));
+                    placed.push(((line, jumped.contains_key(&line)), PlacedGlyph { span: origin[si], face: face_id, glyph: info.glyph_id as u16, transform: t, text, units_per_em: face.units_per_em() as u16 }));
                     x += pos.x_advance as f64 * scale * (1.0 + span.hscale) + span.tracking * glyph_size + para.char_spacing;
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(' ')) {
                         x += para.word_spacing;
                     }
                 }
-                // Underline and strikethrough: bars under and through the run.
-                for (on, y, thick) in [(span.underline, baseline + 0.12 * glyph_size, 0.06), (span.strike, baseline - 0.3 * glyph_size, 0.05), (span.overline, baseline - 0.92 * glyph_size, 0.06)] {
-                    if on && x > start {
-                        let h = thick * glyph_size;
-                        match &on_path {
-                            // On a path the bar bends with it: short slices, each placed like a glyph (slightly overlapping).
-                            Some((samples, offset)) => {
-                                let step = (glyph_size * 0.2).max(0.5);
-                                let mut a = start;
-                                while a < x {
-                                    let b = (a + step).min(x);
-                                    let t = along(samples, *offset, (a + b) / 2.0, (para.path_mirror_h, para.path_mirror_v));
-                                    path.extend((t * kurbo::Rect::new(a, y - h / 2.0, b + step * 0.1, y + h / 2.0).to_path(0.1)).iter());
-                                    a = b;
-                                }
-                            }
-                            None => {
-                                // Not across a jump over an object.
-                                let mut a = start;
-                                for &(j0, j1) in jumps.iter().chain([(x, x)].iter()) {
-                                    if j0 > a {
-                                        path.extend(kurbo::Rect::new(a, y - h / 2.0, j0, y + h / 2.0).path_elements(0.1));
-                                    }
-                                    a = j1;
-                                }
-                            }
-                        }
-                    }
-                }
+                bars(&mut path, part, x, baseline);
                 for (b, _) in piece.char_indices() {
                     let cx = glyph_x.iter().filter(|g| g.0 >= b).map(|g| g.1).fold(f64::INFINITY, f64::min);
                     carets.push((if cx.is_finite() { cx.max(start) } else { x }, line));
                 }
                 widths[line] = x;
-                pieces.push((si, line, path));
+                pieces.push((si, (line, jumped.contains_key(&line)), path));
             }
             true
             })
@@ -650,10 +653,30 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
         }
     }
     carets.push((x, line));
-    let dx = |line: usize| match if on_path.is_some() { Align::Left } else { align } {
-        Align::Left => 0.0,
-        Align::Center => -widths[line] / 2.0,
-        Align::Right => -widths[line],
+    let dx = |(line, past): (usize, bool)| {
+        let align = if on_path.is_some() { Align::Left } else { align };
+        // The room the text is aligned in, from the frame's left edge, and where the text ends.
+        let (w, mut room, mut end) = (para.frame_width, (0.0, para.frame_width), widths[line]);
+        if align != Align::Left && w > 0.0 && !para.wrap_around.is_empty() {
+            let (all, gap) = para.wrap_room_gap(line, line_height, size, w);
+            room = all;
+            if let Some(g) = gap {
+                if past {
+                    room.0 = g.1;
+                } else {
+                    end = jumped.get(&line).map_or(end, |j| j.0);
+                    // A short last line stays on its side of the object.
+                    if end <= g.0 {
+                        room.1 = g.0;
+                    }
+                }
+            }
+        }
+        match align {
+            Align::Left => 0.0,
+            Align::Center => (room.1 - end - w) / 2.0,
+            Align::Right => room.1 - end - w,
+        }
     };
     // Columns: each line moved into its column (lines were laid out one under the other).
     let lines = line + 1;
@@ -662,22 +685,24 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
         (cx, y - l as f64 * line_height)
     };
     let mut out = vec![BezPath::new(); n_out];
-    for (si, line, path) in pieces {
+    for (si, at, path) in pieces {
+        let line = at.0;
         if para.max_lines > 0 && line >= para.max_lines {
             continue;
         }
         let (cx, cy) = shift(line);
-        out[origin[si]].extend((Affine::translate((dx(line) + cx, cy)) * path).iter());
+        out[origin[si]].extend((Affine::translate((dx(at) + cx, cy)) * path).iter());
     }
     for c in &mut carets {
-        c.0 += dx(c.1) + shift(c.1).0;
+        let past = jumped.get(&c.1).is_some_and(|j| c.0 >= j.1);
+        c.0 += dx((c.1, past)) + shift(c.1).0;
     }
     let glyphs = placed
         .into_iter()
-        .filter(|(line, _)| para.max_lines == 0 || *line < para.max_lines)
-        .map(|(line, mut g)| {
-            let (cx, cy) = shift(line);
-            g.transform = Affine::translate((dx(line) + cx, cy)) * g.transform;
+        .filter(|(at, _)| para.max_lines == 0 || at.0 < para.max_lines)
+        .map(|(at, mut g)| {
+            let (cx, cy) = shift(at.0);
+            g.transform = Affine::translate((dx(at) + cx, cy)) * g.transform;
             g
         })
         .collect();
@@ -905,6 +930,15 @@ mod tests {
             b.x0 < 170.0 && b.x1 > 130.0 && b.y1 < 30.0
         });
         assert!(!inside, "nothing drawn over the object");
+        // Centred and right-aligned text keeps clear of it too, each part in its own side.
+        for (align, origin) in [(Align::Center, 150.0), (Align::Right, 300.0)] {
+            let out = layout_para(&under, "Arial", 10.0, 12.0, align, &para);
+            for b in out.iter().flat_map(|p| p.segments()).map(|s| s.bounding_box()) {
+                let (x0, x1) = (b.x0 + origin, b.x1 + origin);
+                assert!(x0 >= -1.0 && x1 <= 301.0, "{align:?} {b:?}");
+                assert!(b.y1 >= 30.0 || x1 <= 121.0 || x0 >= 179.0, "{align:?} {b:?}");
+            }
+        }
         // Below the object, lines are whole again.
         assert!(!plain(&spans).split(['\u{0085}', '\n']).nth(5).unwrap().contains(GAP_JUMP));
     }

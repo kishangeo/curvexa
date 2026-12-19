@@ -518,10 +518,16 @@ pub fn update_text_wrap(doc: &mut crate::Document) {
         for s in page.layers.iter_mut().flat_map(|l| &mut l.shapes) {
             let inv = s.transform.inverse();
             let id = s.id;
-            let Geometry::Text { wrap: Some(_), para, .. } = &mut s.geometry else { continue };
+            let Geometry::Text { wrap: Some(w), para, align, .. } = &mut s.geometry else { continue };
+            // From the text's origin to the frame's left edge.
+            let left = match align {
+                crate::text::Align::Left => 0.0,
+                crate::text::Align::Center => *w / 2.0,
+                crate::text::Align::Right => *w,
+            };
             let want: Vec<[f64; 4]> = boxes.iter().filter(|b| b.0 != id).map(|b| {
                 let r = (inv * b.1.to_path(0.1)).bounding_box();
-                [r.x0, r.y0, r.x1, r.y1]
+                [r.x0 + left, r.y0, r.x1 + left, r.y1]
             }).collect();
             if para.wrap_around != want {
                 para.wrap_around = want;
