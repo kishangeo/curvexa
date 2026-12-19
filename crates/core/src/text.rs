@@ -349,20 +349,35 @@ impl Para {
     /// Room on line `line` of a frame `width` wide, beside objects text wraps round:
     /// (extra left indent, right end). An object on the left half pushes the line's
     /// start past it; one on the right half ends the line before it.
-    // Limitation: one run of text per line (no text on both sides of an object in the middle), single column only.
+    // Limitation: single column only.
     pub fn wrap_room(&self, line: usize, line_h: f64, size: f64, width: f64) -> (f64, f64) {
+        self.wrap_room_gap(line, line_h, size, width).0
+    }
+
+    /// As [`Para::wrap_room`], plus the gap an object in the middle leaves: text
+    /// runs on both sides of it, jumping from the gap's start to its end.
+    pub fn wrap_room_gap(&self, line: usize, line_h: f64, size: f64, width: f64) -> ((f64, f64), Option<(f64, f64)>) {
         let (top, bottom) = (line as f64 * line_h - size, line as f64 * line_h + 0.3 * size);
         let (mut left, mut right) = (0.0f64, width);
+        let mut gap: Option<(f64, f64)> = None;
         if self.columns > 1 {
-            return (left, right);
+            return ((left, right), None);
         }
         for &[x0, y0, x1, y1] in &self.wrap_around {
             if y1 <= top || y0 >= bottom || x1 <= 0.0 || x0 >= width {
                 continue;
             }
-            if (x0 + x1) / 2.0 < width / 2.0 { left = left.max(x1) } else { right = right.min(x0) }
+            // Room for a few words on both sides: the text straddles it.
+            if x0 >= 3.0 * size && width - x1 >= 3.0 * size {
+                gap = Some(gap.map_or((x0, x1), |(a, b)| (a.min(x0), b.max(x1))));
+            } else if (x0 + x1) / 2.0 < width / 2.0 {
+                left = left.max(x1)
+            } else {
+                right = right.min(x0)
+            }
         }
-        (left, right)
+        let gap = gap.filter(|g| g.0 > left && g.1 < right);
+        ((left, right), gap)
     }
 
     /// Where a tab at `x` jumps to.
@@ -429,6 +444,10 @@ pub const HYPHEN_BREAK: char = '\u{2028}';
 /// A line break [`wrap`] makes (so it is not the end of a paragraph): a
 /// space that became the end of a line.
 pub const SOFT_BREAK: char = '\u{0085}';
+
+/// A space [`wrap`] turned into a jump over an object the line straddles
+/// (text continues on the same line, past the object).
+pub const GAP_JUMP: char = '\u{E0A0}';
 
 /// The drop cap's span: the first character on its own, big enough to reach from the
 /// top of the first line to the baseline of line `n`, its baseline lowered to there.
@@ -533,6 +552,12 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     // A tab jumps to the next tab stop.
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with('\t')) {
                         x = para.next_tab(x);
+                        continue;
+                    }
+                    // A jump over an object in the middle: on past it (or a space's width if there is none).
+                    if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(GAP_JUMP)) {
+                        let gap = if para.frame_width > 0.0 { para.wrap_room_gap(line, line_height, size, para.frame_width).1 } else { None };
+                        x = gap.map_or(x + 0.25 * glyph_size, |g| g.1);
                         continue;
                     }
                     let gx = x + pos.x_offset as f64 * scale;
@@ -845,6 +870,25 @@ mod tests {
     }
 
     #[test]
+    fn text_straddles_an_object_in_the_middle() {
+        let para = Para { frame_width: 300.0, wrap_around: vec![[120.0, -20.0, 180.0, 40.0]], ..Default::default() };
+        let words = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ".repeat(4);
+        let spans = wrap_para(&[run(&words)], "Arial", 10.0, 300.0, &para);
+        assert!(plain(&spans).contains(GAP_JUMP), "{:?}", plain(&spans));
+        let carets = carets_para(&spans, "Arial", 10.0, 12.0, Align::Left, &para);
+        // Lines beside the object have text after it, and nothing inside it.
+        assert!(carets.iter().any(|c| c.1 == 0 && c.0 > 180.0));
+        let chars: Vec<char> = plain(&spans).chars().collect();
+        for (i, c) in carets.iter().enumerate().take(chars.len()) {
+            if c.1 <= 2 && chars[i] != GAP_JUMP {
+                assert!(c.0 <= 121.0 || c.0 >= 179.0, "char {i} {:?} at {c:?}", chars[i]);
+            }
+        }
+        // Below the object, lines are whole again.
+        assert!(!plain(&spans).split(['\u{0085}', '\n']).nth(5).unwrap().contains(GAP_JUMP));
+    }
+
+    #[test]
     fn optional_hyphens_break_with_a_hyphen() {
         let w = |s: &str| layout(&[run(s)], "Arial", 10.0, 12.0, Align::Left)[0].bounding_box().width();
         assert!((w("abcd") - w("ab\u{AD}cd")).abs() < 0.01, "invisible inside a line");
@@ -957,7 +1001,9 @@ pub fn wrap(spans: &[TextSpan], font: &str, size: f64, width: f64) -> Vec<TextSp
 pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &Para) -> Vec<TextSpan> {
     // In columns, lines are as wide as a column.
     let width = if para.columns > 1 { Para { frame_width: width, ..para.clone() }.column_width(width) } else { width };
-    let room = |line: usize| if para.wrap_around.is_empty() { (0.0, width) } else { para.wrap_room(line, para.line_height(size), size, width) };
+    let room = |line: usize| if para.wrap_around.is_empty() { ((0.0, width), None) } else { para.wrap_room_gap(line, para.line_height(size), size, width) };
+    // Whether the current line has already jumped its gap.
+    let mut jumped = false;
     let para = &Para { frame_width: 0.0, wrap_around: vec![], ..para.clone() };
     let carets = carets_para(spans, font, size, para.line_height(size), Align::Left, para);
     let chars: Vec<char> = plain(spans).chars().collect();
@@ -967,7 +1013,7 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
     let (mut line_start, mut last_break, mut visual) = (0.0, None::<(usize, &str)>, 0usize);
     for (i, ch) in chars.iter().enumerate() {
         match ch {
-            '\n' => (line_start, last_break, visual) = (0.0, None, visual + 1),
+            '\n' => (line_start, last_break, visual, jumped) = (0.0, None, visual + 1, false),
             // Break rules: not before a character that may not start a line, nor after one that may not end it.
             ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
             ' ' => last_break = Some((i, "\u{0085}")),
@@ -976,9 +1022,21 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
             '-' if i > 0 && chars[i - 1].is_alphanumeric() && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) => last_break = Some((i, "\u{2028}")),
             _ => {
                 // The right indent narrows every line.
-                let (wl, wr) = room(visual);
-                if carets[i + 1].0 - line_start + wl > wr.min(width - para.indent_right) {
+                let ((wl, wr), gap) = room(visual);
+                let at_x = carets[i + 1].0 - line_start + wl;
+                // Before an object in the middle: jump it at the last space (a word that won't fit before it goes after).
+                if let Some(g) = gap.filter(|g| !jumped && at_x > g.0) {
+                    if let Some((at, _)) = last_break.filter(|b| chars[b.0] == ' ') {
+                        last_break = None;
+                        breaks.push((at, "\u{E0A0}"));
+                        jumped = true;
+                        line_start = carets[at + 1].0 - g.1 + wl;
+                        continue;
+                    }
+                }
+                if at_x > wr.min(width - para.indent_right) {
                     if let Some((at, with)) = last_break.take() {
+                        jumped = false;
                         breaks.push((at, with));
                         visual += 1;
                         let beside_cap = (visual as u32) < para.drop_cap;

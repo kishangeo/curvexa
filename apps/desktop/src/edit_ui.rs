@@ -1224,7 +1224,7 @@ impl App {
                 let Some(s) = doc.find(*id) else { continue };
                 let Some((runs, font, ..)) = s.geometry.text_runs() else { continue };
                 // Count wrapped lines as lines.
-                let shown = curvexa_core::text::plain(&runs).replace([curvexa_core::text::SOFT_BREAK, curvexa_core::text::HYPHEN_BREAK], "\n");
+                let shown = curvexa_core::text::plain(&runs).replace([curvexa_core::text::SOFT_BREAK, curvexa_core::text::HYPHEN_BREAK], "\n").replace(curvexa_core::text::GAP_JUMP, " ");
                 let (w, c, l) = edit::text_stats(&shown);
                 (words, chars, lines) = (words + w, chars + c, lines + l);
                 fonts.insert(font.to_string());

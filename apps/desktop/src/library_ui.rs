@@ -63,7 +63,7 @@ impl App {
         });
         if ui.add_enabled(text.is_some(), egui::Button::new("Convert Text to Table")).on_hover_text("Lines become rows; tabs (or else commas) part the cells").clicked() {
             let (id, s) = text.unwrap();
-            let s = s.replace(['\u{0085}', '\u{2028}'], "\n");
+            let s = s.replace(['\u{0085}', '\u{2028}'], "\n").replace(curvexa_core::text::GAP_JUMP, " ");
             let cells = if s.contains('\t') { s.lines().map(|l| l.split('\t').map(str::to_string).collect()).collect() } else { curvexa_core::merge::parse_csv(&s) };
             self.replace_with_table(Some(id), cells);
         }
