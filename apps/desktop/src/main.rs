@@ -3706,7 +3706,7 @@ impl eframe::App for App {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.confirm_discard() {
+            if self.updates.closing || self.confirm_discard() {
                 // A normal close: no recovery needed next time.
                 files_ui::closing();
             } else {
