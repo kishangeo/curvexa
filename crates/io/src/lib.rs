@@ -405,6 +405,148 @@ fn write_path(c: &mut Content, path: &BezPath) {
     }
 }
 
+/// The bitmap `png` as a PDF image (with its alpha), written once however often it is used.
+/// `placed` is its width on the page in points, for the resolution limit.
+fn embed_image(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std::collections::HashMap<*const u8, Ref>, png: &[u8], placed: f64, opts: &press::PressOptions, srgb_icc: Option<Ref>) -> Option<Ref> {
+    if let Some(&id) = embedded.get(&png.as_ptr()) {
+        return Some(id);
+    }
+    // Finer than the limit as placed: fewer pixels.
+    let fit = png_size(png).filter(|_| opts.max_dpi > 0.0).and_then(|(pw, ph)| {
+        let want = (placed / 72.0 * opts.max_dpi).round() as u32;
+        (want > 0 && want < pw).then(|| (want, ((ph as f64) * want as f64 / pw as f64).round().max(1.0) as u32))
+    });
+    let (pw, ph, rgb, is_jpeg, alpha) = image_streams_with(png, fit, opts.jpeg_quality)?;
+    let id = alloc();
+    let mask = alpha.map(|a| {
+        let mid = alloc();
+        let mut m = pdf.image_xobject(mid, &a);
+        m.filter(pdf_writer::Filter::FlateDecode);
+        m.width(pw as i32).height(ph as i32).bits_per_component(8);
+        m.color_space().device_gray();
+        mid
+    });
+    let mut img = pdf.image_xobject(id, &rgb);
+    img.filter(if is_jpeg { pdf_writer::Filter::DctDecode } else { pdf_writer::Filter::FlateDecode });
+    img.width(pw as i32).height(ph as i32).bits_per_component(8);
+    match srgb_icc {
+        Some(icc) => img.color_space().icc_based(icc),
+        None => img.color_space().device_rgb(),
+    }
+    if let Some(m) = mask {
+        img.s_mask(m);
+    }
+    img.finish();
+    embedded.insert(png.as_ptr(), id);
+    Some(id)
+}
+
+/// The places an image's own unit square maps to: it fills it with its top row at y = 1, and page space here is Y down.
+fn image_matrix(shape: &curvexa_core::Shape, w: f64, h: f64) -> [f32; 6] {
+    (shape.transform * kurbo::Affine::new([w, 0.0, 0.0, -h, 0.0, h])).as_coeffs().map(|v| v as f32)
+}
+
+/// A shape's fountain, pattern or texture transparency as a soft mask: a picture in greys
+/// (white opaque, black clear), in page space. Returns the group it is drawn in.
+fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std::collections::HashMap<*const u8, Ref>, shape: &curvexa_core::Shape, opts: &press::PressOptions, srgb_icc: Option<Ref>) -> Option<Ref> {
+    let bb = shape.bbox().inflate(1.0, 1.0);
+    let bbox = pdf_writer::Rect::new(bb.x0 as f32, bb.y0 as f32, bb.x1 as f32, bb.y1 as f32);
+    let fade = shape.fade.map(|f| {
+        let (func, sh, form) = (alloc(), alloc(), alloc());
+        pdf.exponential_function(func).domain([0.0, 1.0]).c0([f.start as f32]).c1([f.end as f32]).n(1.0);
+        let (a, b) = f.ends(shape.bbox());
+        let mut shading = pdf.function_shading(sh);
+        if f.radial {
+            shading.shading_type(FunctionShadingType::Radial);
+            shading.coords([a.x, a.y, 0.0, a.x, a.y, (b - a).hypot()].map(|v| v as f32));
+        } else {
+            shading.shading_type(FunctionShadingType::Axial);
+            shading.coords([a.x, a.y, b.x, b.y].map(|v| v as f32));
+        }
+        shading.color_space().device_gray();
+        shading.function(func).extend([true, true]);
+        shading.finish();
+        let mut c = Content::new();
+        c.shading(Name(b"Sh"));
+        let data = c.finish();
+        let mut x = pdf.form_xobject(form, &data);
+        x.bbox(bbox);
+        x.group().transparency().isolated(true).color_space().device_gray();
+        x.resources().shadings().pair(Name(b"Sh"), sh);
+        form
+    });
+    let Some(pieces) = &shape.mask_pieces else { return fade };
+    let mut c = Content::new();
+    let mut images: Vec<(String, Ref)> = vec![];
+    // The fade, if there is one too, on top of the pattern.
+    let state = fade.map(|f| {
+        let gs = alloc();
+        pdf.ext_graphics(gs).soft_mask().subtype(pdf_writer::types::MaskType::Luminosity).group(f);
+        c.set_parameters(Name(b"GS"));
+        gs
+    });
+    let clipped_path = |c: &mut Content, path: &BezPath, even_odd: bool| {
+        write_path(c, path);
+        if even_odd { c.clip_even_odd() } else { c.clip_nonzero() };
+        c.end_path();
+    };
+    for p in pieces.iter() {
+        c.save_state();
+        for (clip, even_odd) in &p.clip {
+            clipped_path(&mut c, clip, *even_odd);
+        }
+        if let curvexa_core::Geometry::Image { w, h, png } = &p.geometry {
+            if let Some(id) = embed_image(pdf, alloc, embedded, png, *w * p.transform.determinant().abs().sqrt(), opts, srgb_icc) {
+                c.transform(image_matrix(p, *w, *h));
+                let name = format!("Im{}", images.len());
+                c.x_object(Name(name.as_bytes()));
+                images.push((name, id));
+            }
+        } else {
+            let grey = |col: Color| {
+                let [r, g, b] = col.to_rgb();
+                (0.2126 * r + 0.7152 * g + 0.0722 * b) as f32 * p.opacity as f32
+            };
+            // ponytail: a fountain inside a pattern tile counts as its middle colour.
+            let fill = match &p.fill {
+                Fill::None => None,
+                Fill::Solid(col) => Some(grey(*col)),
+                Fill::Linear { start, end, .. } => Some((grey(*start) + grey(*end)) / 2.0),
+                Fill::Fountain(f) => Some(f.stops.iter().map(|s| grey(s.color)).sum::<f32>() / f.stops.len().max(1) as f32),
+                Fill::Pattern(p) => Some(grey(p.average())),
+                Fill::Texture(t) => Some(grey(t.average())),
+                Fill::Mesh(m) => Some(grey(m.average())),
+            };
+            let path = p.to_path();
+            if let Some(g) = fill {
+                c.set_fill_gray(g);
+                write_path(&mut c, &curvexa_core::outline::closed_only(&path));
+                if p.even_odd { c.fill_even_odd() } else { c.fill_nonzero() };
+            }
+            if let Some(st) = &p.stroke {
+                c.set_stroke_gray(grey(st.color)).set_line_width(st.width as f32);
+                write_path(&mut c, &path);
+                c.stroke();
+            }
+        }
+        c.restore_state();
+    }
+    let form = alloc();
+    let data = c.finish();
+    let mut x = pdf.form_xobject(form, &data);
+    x.bbox(bbox);
+    x.group().transparency().isolated(true).color_space().device_gray();
+    let mut res = x.resources();
+    if let Some(gs) = state {
+        res.ext_g_states().pair(Name(b"GS"), gs);
+    }
+    let mut dict = res.x_objects();
+    for (name, id) in &images {
+        dict.pair(Name(name.as_bytes()), *id);
+    }
+    Some(form)
+}
+
 /// Multi-page PDF. CMYK colours stay CMYK, so the file is usable for print.
 pub fn to_pdf(doc: &Document) -> Vec<u8> {
     to_pdf_with(doc, &press::PressOptions::default())
@@ -551,14 +693,16 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                 }
                 texts.push(shape.clone());
             }
-            // Limitation: a fountain transparency goes to PDF as its average opacity; a soft mask would keep the fade.
-            let alpha = shape.opacity * shape.fade.map_or(1.0, |f| f.mean());
-            if alpha < 1.0 || !shape.blend.is_normal() {
+            let alpha = shape.opacity;
+            let mask = soft_mask(&mut pdf, &mut alloc, &mut embedded, &shape, opts, srgb_icc);
+            if alpha < 1.0 || mask.is_some() || !shape.blend.is_normal() {
                 let gs = alloc();
-                pdf.ext_graphics(gs)
-                    .non_stroking_alpha(alpha as f32)
-                    .stroking_alpha(alpha as f32)
-                    .blend_mode(pdf_blend(shape.blend));
+                let mut state = pdf.ext_graphics(gs);
+                state.non_stroking_alpha(alpha as f32).stroking_alpha(alpha as f32).blend_mode(pdf_blend(shape.blend));
+                if let Some(m) = mask {
+                    state.soft_mask().subtype(pdf_writer::types::MaskType::Luminosity).group(m);
+                }
+                state.finish();
                 let name = format!("GS{}", states.len());
                 c.set_parameters(Name(name.as_bytes()));
                 states.push((name, gs));
@@ -578,42 +722,9 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                 c.set_parameters(Name(name.as_bytes()));
             }
             if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
-                let known = embedded.get(&png.as_ptr()).copied();
-                let made = known.or_else(|| {
-                    // Finer than the limit as placed: fewer pixels.
-                    let fit = png_size(png).filter(|_| opts.max_dpi > 0.0).and_then(|(pw, ph)| {
-                        let k = shape.transform.determinant().abs().sqrt();
-                        let want = (*w * k / 72.0 * opts.max_dpi).round() as u32;
-                        (want > 0 && want < pw).then(|| (want, ((ph as f64) * want as f64 / pw as f64).round().max(1.0) as u32))
-                    });
-                    let (pw, ph, rgb, is_jpeg, alpha) = image_streams_with(png, fit, opts.jpeg_quality)?;
-                    let id = alloc();
-                    let mask = alpha.map(|a| {
-                        let mid = alloc();
-                        let mut m = pdf.image_xobject(mid, &a);
-                        m.filter(pdf_writer::Filter::FlateDecode);
-                        m.width(pw as i32).height(ph as i32).bits_per_component(8);
-                        m.color_space().device_gray();
-                        mid
-                    });
-                    let mut img = pdf.image_xobject(id, &rgb);
-                    img.filter(if is_jpeg { pdf_writer::Filter::DctDecode } else { pdf_writer::Filter::FlateDecode });
-                    img.width(pw as i32).height(ph as i32).bits_per_component(8);
-                    match srgb_icc {
-                        Some(icc) => img.color_space().icc_based(icc),
-                        None => img.color_space().device_rgb(),
-                    }
-                    if let Some(m) = mask {
-                        img.s_mask(m);
-                    }
-                    img.finish();
-                    embedded.insert(png.as_ptr(), id);
-                    Some(id)
-                });
+                let made = embed_image(&mut pdf, &mut alloc, &mut embedded, png, *w * shape.transform.determinant().abs().sqrt(), opts, srgb_icc);
                 if let Some(id) = made {
-                    // An image fills the unit square with its top row at y = 1; page space here is Y down.
-                    let m = (shape.transform * kurbo::Affine::new([*w, 0.0, 0.0, -*h, 0.0, *h])).as_coeffs();
-                    c.transform(m.map(|v| v as f32));
+                    c.transform(image_matrix(&shape, *w, *h));
                     let name = format!("Im{}", images.len());
                     c.x_object(Name(name.as_bytes()));
                     images.push((name, id));
@@ -905,6 +1016,41 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparency_fades_reach_pdf() {
+        let mut doc = Document::new(300.0, 300.0);
+        let square = |x: f64, y: f64, w: f64| {
+            let mut s = curvexa_core::Shape::new(curvexa_core::Geometry::Rect { w, h: 80.0, radius: 0.0 }, kurbo::Affine::translate((x, y)));
+            (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+            s
+        };
+        let fade = |radial, start, end| Some(curvexa_core::Fade { radial, angle: 0.0, start, end });
+        let checks = |w: Color, b: Color| {
+            let mut t = curvexa_core::Shape::new(curvexa_core::Geometry::Rect { w: 10.0, h: 20.0, radius: 0.0 }, kurbo::Affine::IDENTITY);
+            (t.fill, t.stroke) = (Fill::Solid(w), None);
+            let mut u = t.clone();
+            (u.fill, u.transform) = (Fill::Solid(b), kurbo::Affine::translate((10.0, 0.0)));
+            Some(Box::new(Fill::Pattern(Box::new(curvexa_core::pattern::Pattern::new(curvexa_core::pattern::Tile::Vector { shapes: vec![t, u], cell: [20.0, 20.0] }, 20.0, 20.0)))))
+        };
+        let white = Color::Rgb { r: 1.0, g: 1.0, b: 1.0 };
+        let (mut a, mut b, mut c, mut d) = (square(10.0, 10.0, 200.0), square(10.0, 100.0, 80.0), square(10.0, 200.0, 100.0), square(150.0, 200.0, 100.0));
+        a.fade = fade(false, 1.0, 0.0);
+        b.fade = fade(true, 0.0, 1.0);
+        c.mask = checks(white, Color::BLACK);
+        (d.mask, d.fade) = (checks(white, Color::BLACK), fade(false, 1.0, 0.0));
+        let mut e = square(150.0, 100.0, 100.0);
+        use curvexa_core::texture::{Kind, Texture};
+        e.mask = Some(Box::new(Fill::Texture(Texture { kind: Kind::Wood, a: white, b: Color::BLACK, scale: 40.0, seed: 2, angle: 15.0, softness: 0.0, detail: 5 })));
+        doc.pages[0].layers[0].shapes.extend([a, b, c, d, e]);
+        let pdf = to_pdf(&doc);
+        if let Ok(p) = std::env::var("CURVEXA_TEST_PDF") {
+            std::fs::write(p, &pdf).unwrap();
+        }
+        let has = |s: &[u8]| pdf.windows(s.len()).filter(|w| *w == s).count();
+        // One mask each, and the pattern mask with a fade nests one more.
+        assert_eq!(has(b"/Luminosity"), 6);
+    }
 
     #[test]
     fn texture_tiles_embed_one_image() {

@@ -775,6 +775,15 @@ mod tests {
         let (tb, tc) = (text_of(&e, b), text_of(&e, c));
         assert!(tb.starts_with('w') && tb.len() < words.len() && tc.len() < tb.len(), "b: {tb:?} c: {tc:?}");
         assert!(tc.ends_with("w79"), "the rest ends up in the last frame");
+        // An object across the first frame's middle line leaves two lines there; the rest moves on, no word lost.
+        let hole = e.apply(crate::Command::AddShape { page: 0, layer: 0, shape: Shape::new(Geometry::Rect { w: 120.0, h: 4.0, radius: 0.0 }, Affine::translate((40.0, 56.0))) }).unwrap()[0];
+        e.apply(crate::Command::SetTextWrap { id: hole, gap: Some(0.0) }).unwrap();
+        let (runs, .., para) = e.doc.find(a).unwrap().geometry.text_runs().unwrap();
+        assert_eq!(para.max_lines, 2);
+        let shown: Vec<String> = crate::text::plain(&runs).split(crate::text::SOFT_BREAK).take(2).map(String::from).collect();
+        assert_eq!(format!("{} {}", shown.join(" "), text_of(&e, b)), words.trim_end());
+        e.apply(crate::Command::SetTextWrap { id: hole, gap: None }).unwrap();
+        assert_eq!(text_of(&e, b), tb);
         // Editing the first frame's text flows on.
         e.apply(crate::Command::SetGeometry { id: a, geometry: Geometry::Text { text: "short".into(), font: "Arial".into(), size: 10.0, spans: vec![], align: crate::text::Align::Left, wrap: Some(100.0), para: crate::text::Para { frame_height: 36.0, ..Default::default() } } }).unwrap();
         assert_eq!((text_of(&e, b), text_of(&e, c)), (String::new(), String::new()));

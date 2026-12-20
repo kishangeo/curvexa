@@ -417,7 +417,7 @@ pub fn find_preset(doc: &Document, page: usize, i: usize) -> Vec<ShapeId> {
 
 /// Text geometry with `find` replaced by `with` (case-insensitive), or None if
 /// it does not occur.
-// Limitation: a match spanning two differently styled runs is not replaced.
+/// A match may span differently styled runs.
 pub fn replace_text(g: &Geometry, find: &str, with: &str) -> Option<Geometry> {
     let Geometry::Text { text: t, font, size, spans, align, wrap, para } = g else { return None };
     if find.is_empty() {
@@ -427,31 +427,26 @@ pub fn replace_text(g: &Geometry, find: &str, with: &str) -> Option<Geometry> {
     // compared), so text whose case changes its length (İ, ß ...) still matches.
     let fold = |c: char| -> String { c.to_lowercase().collect() };
     let needle: Vec<String> = find.chars().map(fold).collect();
-    let rep = |s: &str| -> String {
-        let chars: Vec<(usize, char)> = s.char_indices().collect();
-        let mut out = String::new();
-        let (mut i, mut copied) = (0, 0);
-        while i + needle.len() <= chars.len() {
-            if chars[i..i + needle.len()].iter().zip(&needle).all(|((_, c), n)| fold(*c) == *n) {
-                let start = chars[i].0;
-                out.push_str(&s[copied..start]);
-                out.push_str(with);
-                i += needle.len();
-                copied = chars.get(i).map_or(s.len(), |c| c.0);
-            } else {
-                i += 1;
-            }
+    let mut runs = text::runs(t, spans);
+    let chars: Vec<String> = text::plain(&runs).chars().map(fold).collect();
+    let mut found = vec![];
+    let mut i = 0;
+    while i + needle.len() <= chars.len() {
+        if chars[i..i + needle.len()] == needle {
+            found.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
         }
-        out.push_str(&s[copied..]);
-        out
-    };
-    let (new_text, new_spans) = if spans.is_empty() {
-        (rep(t), vec![])
-    } else {
-        let sp: Vec<text::TextSpan> = spans.iter().map(|s| text::TextSpan { text: rep(&s.text), ..s.clone() }).collect();
-        (text::plain(&sp), sp)
-    };
-    (new_text != *t || new_spans != *spans).then(|| Geometry::Text { text: new_text, font: font.clone(), size: *size, spans: new_spans, align: *align, wrap: *wrap, para: para.clone() })
+    }
+    // Last first, so the earlier places stay put. The new text looks like the first character it replaces.
+    for &at in found.iter().rev() {
+        runs = text::replace(&runs, at + 1..at + needle.len(), with);
+        runs = text::replace(&runs, at..at + 1, "");
+    }
+    let new_text = text::plain(&runs);
+    let new_spans = if spans.is_empty() { vec![] } else { runs };
+    (new_text != *t).then(|| Geometry::Text { text: new_text, font: font.clone(), size: *size, spans: new_spans, align: *align, wrap: *wrap, para: para.clone() })
 }
 
 /// A named set of properties (Object Styles). Objects that use it change when it does.
@@ -1118,6 +1113,13 @@ mod tests {
         let Some(Geometry::Text { text, .. }) = replace_text(&t.geometry, "world", "Moon") else { panic!() };
         assert_eq!(text, "Hello Moon");
         assert!(replace_text(&t.geometry, "xyz", "q").is_none());
+        // A match over two styles is replaced, in the style it starts with.
+        let run = |s: &str, bold| text::TextSpan { text: s.into(), bold, ..Default::default() };
+        let mut styled = t.geometry.clone();
+        let Geometry::Text { text, spans, .. } = &mut styled else { panic!() };
+        (*text, *spans) = ("a FeSiO3 b feSiO3".into(), vec![run("a ", false), run("Fe", true), run("SiO3 b feSiO3", false)]);
+        let Some(Geometry::Text { text, spans, .. }) = replace_text(&styled, "fesio3", "MgO") else { panic!() };
+        assert_eq!((text.as_str(), spans), ("a MgO b MgO", vec![run("a ", false), run("MgO", true), run(" b MgO", false)]));
     }
 
     #[test]
