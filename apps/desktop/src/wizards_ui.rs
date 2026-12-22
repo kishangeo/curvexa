@@ -6,7 +6,8 @@
 use crate::{App, MM};
 use curvexa_core::wizards;
 use curvexa_core::Command;
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use kurbo::Rect;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

@@ -46,7 +46,7 @@ impl App {
         crate::ui_style::window("Page Sorter").open(&mut open).default_size([720.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Thumbnail size");
-                ui.add(egui::Slider::new(&mut self.sorter.size, 80.0..=320.0));
+                ui.add(crate::ui_style::Slider::new(&mut self.sorter.size, 80.0..=320.0));
                 if ui.button("Refresh").clicked() {
                     self.sorter.made_at = None;
                 }

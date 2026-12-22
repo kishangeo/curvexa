@@ -6,7 +6,8 @@ use crate::App;
 use crate::canvas::Tool;
 use curvexa_core::technical::{self, Anchor, Connector, DimKind, Dimension, Route};
 use curvexa_core::{Command, Geometry, Shape};
-use eframe::egui::{self, ComboBox, DragValue};
+use eframe::egui::{self, ComboBox};
+use crate::ui_style::DragValue;
 use kurbo::{Affine, Point};
 
 pub struct TechState {

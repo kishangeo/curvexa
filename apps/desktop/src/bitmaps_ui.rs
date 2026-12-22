@@ -8,7 +8,8 @@ use curvexa_core::{Command, Geometry, Layer, Page, Shape};
 use curvexa_trace::bitmap::{self, Adjust, Bitmap, Effect, Mode};
 use curvexa_trace::filters;
 use curvexa_trace::outline::{self, Background, Preset, TraceOptions};
-use eframe::egui::{self, Color32, ComboBox, Slider, Vec2};
+use eframe::egui::{self, Color32, ComboBox, Vec2};
+use crate::ui_style::{DragValue, Slider};
 use kurbo::Affine;
 
 /// The open Outline Trace window.
@@ -20,6 +21,8 @@ pub struct TraceDialog {
     /// The options the preview was made with, its image and the trace's numbers.
     shown: Option<(TraceOptions, egui::TextureHandle, Vec<[u8; 3]>, usize)>,
     before: Option<egui::TextureHandle>,
+    /// The bitmap at most 400 pixels across: what the preview traces.
+    small: Option<std::sync::Arc<Bitmap>>,
     /// The preview being traced on a worker thread, with the options it uses.
     job: Option<(TraceOptions, std::sync::mpsc::Receiver<Option<(tiny_skia::Pixmap, Vec<[u8; 3]>, usize)>>)>,
 }
@@ -64,6 +67,8 @@ pub struct BitmapDialogs {
     wrap: Option<f64>,
     /// The bitmap (first selected) and document revision the previews were made from.
     source: Option<(Option<curvexa_core::ShapeId>, u64)>,
+    /// That bitmap cut down for the previews, and its full width (decoding it takes a while).
+    small: Option<(std::rc::Rc<Bitmap>, u32)>,
 }
 
 /// Screen RGB bytes of a colour.
@@ -346,7 +351,7 @@ impl App {
         }
         if ui.add_enabled(has_trace, egui::Button::new("Outline Trace...")).clicked() {
             if let Some(s) = self.selected_images().first() {
-                self.bitmap_dialogs.trace = Some(TraceDialog { id: s.id, preset: Preset::Logo, o: TraceOptions::default(), keep_original: false, shown: None, before: None, job: None });
+                self.bitmap_dialogs.trace = Some(TraceDialog { id: s.id, preset: Preset::Logo, o: TraceOptions::default(), keep_original: false, shown: None, before: None, small: None, job: None });
             }
         }
         if ui.add_enabled(has, egui::Button::new("Centreline Trace")).on_hover_text("Line art traced down the middle of each stroke").clicked() {
@@ -417,7 +422,7 @@ impl App {
             ui.menu_button("Prep and Stretch", |ui| {
                 ui.label("Edges for wrapping a canvas frame");
                 let mut mm = self.bitmap_dialogs.wrap.unwrap_or(20.0);
-                if ui.add(egui::DragValue::new(&mut mm).range(1.0..=200.0).suffix(" mm")).on_hover_text("Edge width on every side").changed() {
+                if ui.add(DragValue::new(&mut mm).range(1.0..=200.0).suffix(" mm")).on_hover_text("Edge width on every side").changed() {
                     self.bitmap_dialogs.wrap = Some(mm);
                 }
                 if ui.button("Mirror Edges").on_hover_text("The edge is the picture reflected").clicked() {
@@ -486,6 +491,7 @@ impl App {
         let source = (self.selected_images().first().map(|s| s.id), self.engine.rev());
         if self.bitmap_dialogs.source != Some(source) {
             self.bitmap_dialogs.source = Some(source);
+            self.bitmap_dialogs.small = None;
             self.clear_bitmap_previews();
         }
         self.trace_ui(ctx);
@@ -493,6 +499,15 @@ impl App {
         self.gallery_ui(ctx);
         self.tone_ui(ctx);
         self.lab_ui(ctx);
+    }
+
+    /// The first selected bitmap at most 260 pixels across, and its full width.
+    fn small_bitmap(&mut self) -> Option<(std::rc::Rc<Bitmap>, u32)> {
+        if self.bitmap_dialogs.small.is_none() {
+            let full = self.selected_images().first().and_then(Bitmap::of)?;
+            self.bitmap_dialogs.small = Some((small(&full, 260).into(), full.w));
+        }
+        self.bitmap_dialogs.small.clone()
     }
 
     /// Drops every bitmap dialog's cached preview (they are made again on the next frame).
@@ -517,8 +532,7 @@ impl App {
 
     fn gallery_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.bitmap_dialogs.gallery.take() else { return };
-        let Some(full) = self.selected_images().first().and_then(Bitmap::of) else { return };
-        let prev = small(&full, 260);
+        let Some((prev, full_w)) = self.small_bitmap() else { return };
         let show = |ctx: &egui::Context, name: &str, b: &Bitmap| tiny_skia::Pixmap::decode_png(&b.png()).ok().map(|pm| texture(ctx, name, &pm));
         if d.before.is_none() {
             d.before = show(ctx, "gallery_before", &prev);
@@ -526,7 +540,7 @@ impl App {
         let (_, _, kind) = filters::FILTERS[d.pick];
         if d.shown.as_ref().is_none_or(|s| s.0 != d.pick || s.1 != d.amount) {
             // The preview works on a small copy; the amount is in pixels of the full image, so scale it.
-            let k = prev.w as f64 / full.w as f64;
+            let k = prev.w as f64 / full_w as f64;
             let scaled = if kind.in_pixels() { (d.amount * k).max(1.0) } else { d.amount };
             d.shown = show(ctx, "gallery_after", &filters::apply(&prev, kind, scaled)).map(|t| (d.pick, d.amount, t));
         }
@@ -567,12 +581,14 @@ impl App {
     }
 
     fn lab_ui(&mut self, ctx: &egui::Context) {
-        let Some(full) = self.selected_images().first().and_then(Bitmap::of) else {
+        if self.bitmap_dialogs.lab.is_none() && self.bitmap_dialogs.straighten.is_none() {
+            return;
+        }
+        let Some((prev, _)) = self.small_bitmap() else {
             self.bitmap_dialogs.lab = None;
             self.bitmap_dialogs.straighten = None;
             return;
         };
-        let prev = small(&full, 260);
         let show = |ctx: &egui::Context, name: &str, b: &Bitmap| tiny_skia::Pixmap::decode_png(&b.png()).ok().map(|pm| texture(ctx, name, &pm));
         if let Some((mut s, mut shown)) = self.bitmap_dialogs.lab.take() {
             if shown.as_ref().is_none_or(|x| x.0 != s) {
@@ -739,7 +755,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Grid");
                     let before = n;
-                    ui.add(egui::DragValue::new(&mut n).range(1..=10).suffix(" cells"));
+                    ui.add(DragValue::new(&mut n).range(1..=10).suffix(" cells"));
                     if n != before || ui.button("Reset").clicked() {
                         nodes = filters::mesh_grid(n);
                     }
@@ -800,16 +816,16 @@ impl App {
                 egui::Grid::new("kernel").show(ui, |ui| {
                     for j in 0..5 {
                         for i in 0..5 {
-                            ui.add(egui::DragValue::new(&mut k[j * 5 + i]).speed(0.1).range(-100.0..=100.0));
+                            ui.add(DragValue::new(&mut k[j * 5 + i]).speed(0.1).range(-100.0..=100.0));
                         }
                         ui.end_row();
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Divide by");
-                    ui.add(egui::DragValue::new(&mut div).speed(0.1)).on_hover_text("0 = the sum of the kernel");
+                    ui.add(DragValue::new(&mut div).speed(0.1)).on_hover_text("0 = the sum of the kernel");
                     ui.label("Add");
-                    ui.add(egui::DragValue::new(&mut off).range(-255.0..=255.0));
+                    ui.add(DragValue::new(&mut off).range(-255.0..=255.0));
                 });
                 apply = ui.button("Apply").clicked();
             });
@@ -846,9 +862,8 @@ impl App {
     fn adjust_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.bitmap_dialogs.adjust.take() else { return };
         // Live preview on a small copy of the first selected bitmap, as in the Filter Gallery.
-        let Some(full) = self.selected_images().first().and_then(Bitmap::of) else { return };
+        let Some((prev, _)) = self.small_bitmap() else { return };
         {
-            let prev = small(&full, 260);
             let show = |name: &str, b: &Bitmap| tiny_skia::Pixmap::decode_png(&b.png()).ok().map(|pm| texture(ctx, name, &pm));
             if d.before.is_none() {
                 d.before = show("adjust_before", &prev);
@@ -906,9 +921,11 @@ impl App {
     fn trace_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.bitmap_dialogs.trace.take() else { return };
         let Some(image) = self.engine.doc.find(d.id).cloned() else { return };
-        let Some(full) = Bitmap::of(&image) else { return };
         // The preview traces a copy at most 400 px across, so it keeps up with the sliders.
-        let prev = small(&full, 400);
+        if d.small.is_none() {
+            d.small = Bitmap::of(&image).map(|b| small(&b, 400).into());
+        }
+        let Some(prev) = d.small.clone() else { return };
         if d.before.is_none() {
             let pm = tiny_skia::Pixmap::decode_png(&prev.png()).ok();
             d.before = pm.map(|pm| texture(ctx, "trace_before", &pm));

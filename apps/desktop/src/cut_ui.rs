@@ -6,7 +6,8 @@ use crate::{App, MM};
 use curvexa_core::cutting::{self, CREASE, CUT_CONTOUR, DIE_CUT};
 use curvexa_core::{Command, Shape};
 use curvexa_io::hpgl::{CutOptions, GcodeOptions};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use kurbo::Affine;
 
 #[derive(Default)]

@@ -7,7 +7,8 @@ use crate::canvas::Tool;
 use crate::{App, MM};
 use curvexa_core::perfect::{self, FAMILIES};
 use curvexa_core::{Command, Geometry, Shape};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use kurbo::{Affine, Rect};
 
 #[derive(Clone, Copy, PartialEq)]

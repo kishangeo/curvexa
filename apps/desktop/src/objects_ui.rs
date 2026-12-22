@@ -8,7 +8,8 @@ use crate::{App, MM};
 use curvexa_core::nodes::{self, Corner, NodeKind};
 use curvexa_core::shaping;
 use curvexa_core::{Color, Command, Fill, Geometry, Shape, ShapeId, Stroke};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use kurbo::{Affine, BezPath, Point};
 
 pub struct ObjectsState {

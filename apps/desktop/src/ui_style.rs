@@ -716,6 +716,39 @@ pub fn window(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
     egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER).default_pos(c)
 }
 
+/// The number typed in a box. egui would take "NaN" and "inf" too, and a drawing holding one is spoilt.
+fn number(text: &str) -> Option<f64> {
+    let plain: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '−' { '-' } else { c }).collect();
+    plain.parse().ok().filter(|v: &f64| v.abs() <= 1e9)
+}
+
+/// egui's number box and slider, reading what is typed with [`number`]: use these, not egui's own.
+pub struct DragValue;
+pub struct Slider;
+
+#[allow(clippy::new_ret_no_self)]
+impl DragValue {
+    pub fn new<N: egui::emath::Numeric>(v: &mut N) -> egui::DragValue<'_> {
+        egui::DragValue::new(v).custom_parser(number)
+    }
+}
+
+#[allow(clippy::new_ret_no_self)]
+impl Slider {
+    pub fn new<N: egui::emath::Numeric>(v: &mut N, range: std::ops::RangeInclusive<N>) -> egui::Slider<'_> {
+        egui::Slider::new(v, range).custom_parser(number)
+    }
+}
+
+#[test]
+fn only_real_numbers_can_be_typed() {
+    assert_eq!(number(" 1 000.5"), Some(1000.5));
+    assert_eq!(number("−3"), Some(-3.0));
+    for bad in ["NaN", "nan", "inf", "-infinity", "1e400", "1e300", "abc", ""] {
+        assert_eq!(number(bad), None, "{bad}");
+    }
+}
+
 /// A label with its shortcut the way this system writes it: on a Mac Ctrl is Cmd, and the
 /// two commands on Ctrl+Q use Alt, since Cmd+Q quits and Cmd+Shift+Q logs out there.
 pub fn keys(s: &str) -> String {

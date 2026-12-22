@@ -8,7 +8,8 @@ use crate::canvas::Tool;
 use crate::{App, MM, color32};
 use curvexa_core::edit::{self, Case, ObjectStyle, Query};
 use curvexa_core::{Color, Command, Fill, Geometry, Shape, ShapeId};
-use eframe::egui::{self, DragValue, Sense, Vec2};
+use eframe::egui::{self, Sense, Vec2};
+use crate::ui_style::DragValue;
 use kurbo::{Affine, Point, Rect};
 
 /// Which properties Copy Properties / Paste Special / the eyedropper carry.
@@ -773,6 +774,7 @@ impl App {
         });
         if let Some(n) = go {
             self.engine.go_to(n);
+            self.stay_on_a_page();
         }
         self.edit.history = open;
     }
@@ -1190,7 +1192,7 @@ impl App {
         match action {
             Some(Ok(with)) => self.spell_replace(&mut d, &with),
             Some(Err(what)) if what != "skip" => {
-                let r = if what == "add" { crate::spell::add(&m.word) } else { crate::spell::ignore(&m.word) };
+                let r = if what == "add" && !curvexa_core::dirs::fenced() { crate::spell::add(&m.word) } else { crate::spell::ignore(&m.word) };
                 if let Err(e) = r {
                     self.status = e;
                 }

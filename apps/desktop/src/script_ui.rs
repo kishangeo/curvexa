@@ -101,7 +101,8 @@ impl App {
         match curvexa_script::run(&self.engine.doc, self.page, self.layer, &self.sel, source) {
             Ok(out) => {
                 self.engine.replace(out.doc);
-                self.page = out.page.min(self.engine.doc.pages.len() - 1);
+                self.page = out.page;
+                self.stay_on_a_page();
                 self.sel = out.selection.into_iter().filter(|&id| self.engine.doc.find(id).is_some()).collect();
                 self.status = out.log.last().cloned().unwrap_or_else(|| format!("Ran {name}"));
                 self.scripting.log = out.log;

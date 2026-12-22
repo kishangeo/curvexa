@@ -35,6 +35,9 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 fn agent(timeout: u64) -> Result<ureq::Agent, String> {
+    if curvexa_core::dirs::fenced() {
+        return Err("no network in a test run".into());
+    }
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     Ok(ureq::AgentBuilder::new().tls_connector(std::sync::Arc::new(tls)).timeout(std::time::Duration::from_secs(timeout)).build())
 }

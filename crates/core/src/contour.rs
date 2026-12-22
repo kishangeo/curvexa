@@ -47,8 +47,8 @@ pub fn offset(path: &BezPath, d: f64, corners: Corners, even_odd: bool) -> BezPa
     let mut closed = outline::closed_only(path);
     if even_odd && !closed.elements().is_empty() {
         // The same area as plain outlines, so the non-zero offsetting below keeps its holes.
-        if let Ok(res) = linesweeper::binary_op(&closed, &closed, linesweeper::FillRule::EvenOdd, linesweeper::BinaryOp::Union) {
-            closed = res.contours().flat_map(|c| c.path.iter()).collect();
+        if let Ok(res) = crate::sweep(&closed, &closed, linesweeper::FillRule::EvenOdd, linesweeper::BinaryOp::Union) {
+            closed = res;
         }
     }
     if d.abs() < 1e-9 || closed.elements().is_empty() {

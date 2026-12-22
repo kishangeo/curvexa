@@ -9,7 +9,8 @@ use curvexa_core::extras::{self, Impact};
 use curvexa_core::{Color, Command, Geometry, Shape, ShapeId};
 use curvexa_trace::bitmap::Bitmap;
 use curvexa_trace::mosaic;
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::{DragValue, Slider};
 use kurbo::{Affine, Rect};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -233,6 +234,9 @@ impl App {
     }
 
     fn start_scan(&mut self) {
+        if curvexa_core::dirs::fenced() {
+            return;
+        }
         let slot: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>> = Arc::new(Mutex::new(None));
         let out = slot.clone();
         std::thread::spawn(move || {
@@ -274,7 +278,7 @@ impl App {
         if let Some(at) = self.extras.capture_at {
             if std::time::Instant::now() >= at {
                 self.extras.capture_at = None;
-                match crate::capture::screen() {
+                match if curvexa_core::dirs::fenced() { Err("test run".into()) } else { crate::capture::screen() } {
                     Ok(png) => self.add_picture(png),
                     Err(e) => self.status = format!("Capture failed: {e}"),
                 }
@@ -335,7 +339,7 @@ impl App {
                 ui.label("Light from");
                 ui.add(DragValue::new(&mut angle).range(-360.0..=360.0).suffix("°"));
             });
-            ui.add(egui::Slider::new(&mut strength, 0.05..=1.0).text("strength"));
+            ui.add(Slider::new(&mut strength, 0.05..=1.0).text("strength"));
             ui.weak("The shading is added over the selection as a bitmap.");
             make = ui.button("Apply").clicked();
         });
@@ -582,7 +586,7 @@ impl App {
             if !w.installed {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut w.sample).desired_width(300.0));
-                    ui.add(egui::Slider::new(&mut w.size, 10.0..=72.0).text("size"));
+                    ui.add(Slider::new(&mut w.size, 10.0..=72.0).text("size"));
                 });
             }
             let filter = w.filter.to_lowercase();

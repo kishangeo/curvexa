@@ -6,7 +6,8 @@
 use crate::{App, MM};
 use curvexa_core::Command;
 use curvexa_io::press::{self, Issue, PdfX, PressOptions, Severity};
-use eframe::egui::{self, Color32, ComboBox, DragValue};
+use eframe::egui::{self, Color32, ComboBox};
+use crate::ui_style::DragValue;
 use std::path::PathBuf;
 
 /// The open Export for Print window.

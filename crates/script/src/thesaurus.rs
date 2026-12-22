@@ -18,6 +18,9 @@ pub fn lookup(word: &str, rel: &str) -> Result<Vec<String>, String> {
     if word.is_empty() || word.len() > 60 {
         return Err("type one word or a short phrase".into());
     }
+    if curvexa_core::dirs::fenced() {
+        return Err("no network in a test run".into());
+    }
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     let agent = ureq::AgentBuilder::new().tls_connector(std::sync::Arc::new(tls)).timeout(std::time::Duration::from_secs(15)).build();
     let body = agent

@@ -7,7 +7,8 @@ use crate::{App, MM};
 use curvexa_core::brush::{self, BRUSHES, Brush};
 use curvexa_core::shaping::{self, FreeMode};
 use curvexa_core::{Color, Command, Fill, Geometry, Shape, ShapeId};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use kurbo::{Affine, Point, Vec2};
 
 /// What the Shape Builder's highlight was found for: document revision, page, layer, selection.

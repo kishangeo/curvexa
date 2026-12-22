@@ -6,7 +6,8 @@ use crate::canvas::Tool;
 use crate::{App, MM};
 use curvexa_core::library::{Symbol, Table};
 use curvexa_core::{Color, Command, Geometry, Shape, ShapeId};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use kurbo::{Point, Rect};
 
 pub struct LibraryState {

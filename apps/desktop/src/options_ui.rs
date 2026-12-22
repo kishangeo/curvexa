@@ -3,7 +3,8 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::{App, MM};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

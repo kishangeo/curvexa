@@ -8,7 +8,8 @@ use crate::{App, MM, PAGE_SIZES};
 use curvexa_core::cms::{Cms, INTENTS, Intent};
 use curvexa_core::separations::{Plate, plate_page, plates, proof_page};
 use curvexa_core::{Color, Command, Page};
-use eframe::egui::{self, ComboBox, DragValue};
+use eframe::egui::{self, ComboBox};
+use crate::ui_style::DragValue;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -251,6 +252,9 @@ impl App {
             return;
         }
         let p = path.display().to_string();
+        if curvexa_core::dirs::fenced() {
+            return;
+        }
         let r = if cfg!(windows) {
             // Not every viewer prints on command (Edge does not): then it opens, to print from there.
             let file = p.replace('\'', "''");

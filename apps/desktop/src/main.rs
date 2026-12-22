@@ -5,6 +5,13 @@
 // debug builds keep the console for their messages).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Tests must never wait for a person: their file dialogs and questions answer themselves.
+#[cfg(test)]
+extern crate self as rfd;
+#[cfg(test)]
+pub use monkey::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
+#[cfg(test)]
+mod monkey;
 mod canvas;
 mod text_edit;
 mod press_ui;
@@ -40,7 +47,8 @@ mod fill_ui;
 mod shape_tool;
 
 use canvas::{Drag, Tool};
-use eframe::egui::{self, Color32, ComboBox, DragValue, Key, Modifiers, Sense, Vec2};
+use eframe::egui::{self, Color32, ComboBox, Key, Modifiers, Sense, Vec2};
+use crate::ui_style::{DragValue, Slider};
 use kurbo::Affine;
 use curvexa_core::{Arrow, Cap, Color, Command, Document, Engine, Fill, Geometry, Join, ShapeId, Stroke};
 use std::path::PathBuf;
@@ -753,10 +761,28 @@ impl App {
 
     /// Apply a command, reporting errors in the status bar.
     pub fn apply(&mut self, cmd: Command) -> Vec<ShapeId> {
-        self.engine.apply(cmd).unwrap_or_else(|e| {
+        let ids = self.engine.apply(cmd).unwrap_or_else(|e| {
             self.status = e;
             vec![]
-        })
+        });
+        self.stay_on_a_page();
+        ids
+    }
+
+    /// The page and layer worked on may be gone (deleted, or undone): the last there is, then.
+    pub fn stay_on_a_page(&mut self) {
+        self.page = self.page.min(self.engine.doc.pages.len() - 1);
+        self.layer = self.layer.min(self.engine.doc.pages[self.page].layers.len() - 1);
+    }
+
+    pub fn undo(&mut self) {
+        self.engine.undo();
+        self.stay_on_a_page();
+    }
+
+    pub fn redo(&mut self) {
+        self.engine.redo();
+        self.stay_on_a_page();
     }
 
     pub fn preview(&mut self, cmd: Command) {
@@ -2236,10 +2262,10 @@ impl App {
             }));
             ui.menu_button("Edit", |ui| {
                 if ui.add_enabled(self.engine.can_undo(), egui::Button::new(&*crate::ui_style::keys("Undo      Ctrl+Z"))).clicked() {
-                    self.engine.undo();
+                    self.undo();
                 }
                 if ui.add_enabled(self.engine.can_redo(), egui::Button::new(&*crate::ui_style::keys("Redo      Ctrl+Y"))).clicked() {
-                    self.engine.redo();
+                    self.redo();
                 }
                 ui.separator();
                 if ui.button(&*crate::ui_style::keys("Cut       Ctrl+X")).clicked() {
@@ -2804,7 +2830,7 @@ impl App {
             });
             for (label, v) in ["C", "M", "Y", "K"].iter().zip(&mut cmyk) {
                 let mut pct = *v * 100.0;
-                ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).text(*label).suffix("%"));
+                ui.add(Slider::new(&mut pct, 0.0..=100.0).text(*label).suffix("%"));
                 *v = pct / 100.0;
             }
             let preview = Color::Cmyk { c: cmyk[0], m: cmyk[1], y: cmyk[2], k: cmyk[3] };
@@ -3106,7 +3132,7 @@ impl App {
         let mut tabs = para.tabs.iter().map(|t| format!("{}", (t * scale / MM * 10.0).round() / 10.0)).collect::<Vec<_>>().join(" ");
         let resp = ui.add(egui::TextEdit::singleline(&mut tabs).desired_width(80.0).hint_text("tabs (mm)")).on_hover_text("Tab stops in mm from the line start, e.g. 20 45 80. Empty: every 12.7 mm");
         if resp.changed() {
-            let mut v: Vec<f64> = tabs.split([' ', ',', ';']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| *v > 0.0).map(|v| v * MM / scale).collect();
+            let mut v: Vec<f64> = tabs.split([' ', ',', ';']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| *v > 0.0 && *v < 1e9).map(|v| v * MM / scale).collect();
             v.sort_by(f64::total_cmp);
             para.tabs = v;
         }
@@ -3529,7 +3555,7 @@ impl App {
             if ui.add_enabled(n > 1, egui::Button::new("−").small()).on_hover_text("Delete this page").clicked() {
                 self.apply(Command::DeletePage { page: self.page });
             }
-            for i in 0..n {
+            for i in 0..self.engine.doc.pages.len() {
                 let name = &self.engine.doc.pages[i].name;
                 let label = if name.is_empty() { format!("Page {}", i + 1) } else { format!("{}: {name}", i + 1) };
                 let tab = ui.selectable_label(self.page == i, label).on_hover_text("Double-click to rename");
@@ -3832,10 +3858,8 @@ impl eframe::App for App {
         }
 
         // Keep indices and selection valid after undo, page deletion and so on.
-        let doc = &self.engine.doc;
-        self.page = self.page.min(doc.pages.len() - 1);
-        self.layer = self.layer.min(doc.pages[self.page].layers.len() - 1);
-        let page = &doc.pages[self.page];
+        self.stay_on_a_page();
+        let page = &self.engine.doc.pages[self.page];
         self.sel.retain(|&id| page.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == id)));
         if self.sel != self.pivot_for {
             // A new selection gets its centre as the pivot again.

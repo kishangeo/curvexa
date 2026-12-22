@@ -7,7 +7,8 @@ use crate::{App, MM};
 use curvexa_core::edit::QUICK_CORRECT;
 use curvexa_core::text::Para;
 use curvexa_core::{Command, Geometry, ShapeId};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::DragValue;
 use std::collections::HashMap;
 
 /// OpenType features offered, with their tags.

@@ -7,7 +7,8 @@
 use crate::App;
 use curvexa_core::{Color, Command, Fill, Geometry, Shape};
 use curvexa_trace::bitmap::{self, Bitmap};
-use eframe::egui::{self, DragValue};
+use eframe::egui::{self};
+use crate::ui_style::{DragValue, Slider};
 use kurbo::{Affine, Rect};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -275,7 +276,7 @@ impl App {
 
     pub fn files_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("New Window").on_hover_text("Another Curvexa window, for another drawing").clicked() {
-            if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe) = std::env::current_exe().ok().filter(|_| !curvexa_core::dirs::fenced()) {
                 let _ = std::process::Command::new(exe).spawn();
             }
         }
@@ -462,7 +463,7 @@ impl App {
             });
             ui.add_enabled(e.format != "jpg", egui::Checkbox::new(&mut e.transparent, "Transparent background"));
             if e.format == "jpg" {
-                ui.add(egui::Slider::new(&mut e.quality, 10..=100).text("JPEG quality"));
+                ui.add(Slider::new(&mut e.quality, 10..=100).text("JPEG quality"));
             }
             if matches!(e.format, "png" | "gif") {
                 ui.horizontal(|ui| {

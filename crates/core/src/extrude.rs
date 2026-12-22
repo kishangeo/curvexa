@@ -227,17 +227,19 @@ pub fn faces(base: &Shape, kind: Kind, vp: Point, depth: f64, colours: &Faces, r
         outline.move_to(sub.segs[0].p0);
         sub.segs.iter().for_each(|c| outline.curve_to(c.p1, c.p2, c.p3));
         outline.close_path();
+        // Which side is out: tested at every piece, but told from the way round for long
+        // outlines (text), where that test took minutes.
+        // Limitation: a long outline that crosses itself has some faces lit from the wrong side.
+        let turns = (sub.segs.len() > 200).then(|| outline.area() < 0.0);
         for seg in &sub.segs {
-            // Quarters, so round sides shade smoothly.
-            for t in 0..4 {
-                let c: CubicBez = seg.subsegment(t as f64 / 4.0..(t + 1) as f64 / 4.0);
+            for c in side_pieces(seg, bounds) {
                 let e = c.p3 - c.p0;
                 if e.hypot() < 1e-9 {
                     continue;
                 }
                 let mid = c.eval(0.5);
                 let mut n2 = Vec2::new(e.y, -e.x) / e.hypot();
-                if outline.winding(mid + n2 * 1e-3) != 0 {
+                if turns.unwrap_or_else(|| outline.winding(mid + n2 * 1e-3) != 0) {
                     n2 = -n2; // point the normal out of the shape
                 }
                 let mut curve = BezPath::new();
@@ -267,11 +269,20 @@ pub fn faces(base: &Shape, kind: Kind, vp: Point, depth: f64, colours: &Faces, r
     all.into_iter().flat_map(|x| x.2).collect()
 }
 
+/// A stretch of outline in quarters, so round sides shade smoothly; one too short for that to
+/// show (brush strokes have thousands) stays whole.
+fn side_pieces(seg: &CubicBez, bounds: kurbo::Rect) -> Vec<CubicBez> {
+    let reach = (seg.p1 - seg.p0).hypot() + (seg.p2 - seg.p1).hypot() + (seg.p3 - seg.p2).hypot();
+    let n = if reach < bounds.width().hypot(bounds.height()) / 200.0 { 1 } else { 4 };
+    (0..n).map(|t| seg.subsegment(t as f64 / n as f64..(t + 1) as f64 / n as f64)).collect()
+}
+
 /// A bevel `width` wide around the front of `path`: one facet per stretch of
 /// the outline, sloping at 45 degrees, painted by `paint` from its 3D normal,
 /// clipped to the band between the outline and its inset.
 fn bevel_faces(path: &BezPath, width: f64, even_odd: bool, look: &Shape, paint: impl Fn(V3) -> Fill) -> Vec<Shape> {
     let inner = crate::contour::offset(path, -width, crate::contour::Corners::Miter, even_odd);
+    let bounds = path.bounding_box();
     let mut band = crate::outline::closed_only(path);
     band.extend(inner.iter());
     let mut out = vec![];
@@ -280,13 +291,16 @@ fn bevel_faces(path: &BezPath, width: f64, even_odd: bool, look: &Shape, paint: 
         outline.move_to(sub.segs[0].p0);
         sub.segs.iter().for_each(|c| outline.curve_to(c.p1, c.p2, c.p3));
         outline.close_path();
+        let turns = (sub.segs.len() > 200).then(|| outline.area() < 0.0);
         let inward = |q: Point, d: Vec2| {
             let n = Vec2::new(d.y, -d.x) / d.hypot().max(1e-12);
+            if let Some(t) = turns {
+                return if t { n } else { -n };
+            }
             if outline.winding(q + n * 1e-3) != 0 { n } else { -n }
         };
         for seg in &sub.segs {
-            for t in 0..4 {
-                let c: CubicBez = seg.subsegment(t as f64 / 4.0..(t + 1) as f64 / 4.0);
+            for c in side_pieces(seg, bounds) {
                 let e = c.p3 - c.p0;
                 if e.hypot() < 1e-9 {
                     continue;
@@ -321,6 +335,32 @@ fn bevel_faces(path: &BezPath, width: f64, even_odd: bool, look: &Shape, paint: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_outlines_are_lit_as_short_ones_are() {
+        // One circle in 40 pieces (tested piece by piece) and in 400 (told from its direction).
+        let circle = |n: usize, way: f64| {
+            let mut p = BezPath::new();
+            for i in 0..n {
+                let a = way * i as f64 / n as f64 * std::f64::consts::TAU;
+                let q = Point::new(50.0 + 40.0 * a.cos(), 50.0 + 40.0 * a.sin());
+                if i == 0 { p.move_to(q) } else { p.line_to(q) }
+            }
+            p.close_path();
+            Shape::new(Geometry::Path(p), Affine::IDENTITY)
+        };
+        let shade = Faces::Shade { from: Color::cmyk(0.0, 0.0, 0.0, 0.0), to: Color::cmyk(0.0, 0.0, 0.0, 1.0) };
+        // The shade of the side face whose middle is furthest left.
+        let left = |s: &Shape| {
+            let f = faces(s, Kind::Parallel, Point::new(80.0, 20.0), 0.3, &shade, [0.0; 3], &Light::default(), 0.0);
+            let side = f.iter().filter(|f| f.bbox().width() < 60.0).min_by(|a, b| a.bbox().center().x.total_cmp(&b.bbox().center().x)).unwrap();
+            match side.fill { Fill::Solid(c) => c.to_rgb()[0], _ => panic!() }
+        };
+        for way in [1.0, -1.0] {
+            let (short, long) = (left(&circle(40, way)), left(&circle(400, way)));
+            assert!((short - long).abs() < 0.1, "{short} {long}");
+        }
+    }
 
     fn square() -> Shape {
         let mut sq = Shape::new(Geometry::Rect { w: 100.0, h: 100.0, radius: 0.0 }, Affine::IDENTITY);

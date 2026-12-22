@@ -57,6 +57,9 @@ pub fn script_from(reply: &Value) -> Result<String, String> {
 
 /// Asks Claude for a script. Blocks for the network round trip (run it off the UI thread).
 pub fn draft(description: &str, api_key: &str, page_w: f64, page_h: f64) -> Result<String, String> {
+    if curvexa_core::dirs::fenced() {
+        return Err("no network in a test run".into());
+    }
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     let agent = ureq::AgentBuilder::new().tls_connector(std::sync::Arc::new(tls)).timeout(std::time::Duration::from_secs(600)).build();
     let resp = agent

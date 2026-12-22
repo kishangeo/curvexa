@@ -1454,7 +1454,6 @@ mod erase_open_tests {
 #[cfg(test)]
 mod even_odd_tests {
     use super::*;
-    use kurbo::Shape as _;
 
     #[test]
     fn erasing_an_even_odd_ring_keeps_its_hole() {

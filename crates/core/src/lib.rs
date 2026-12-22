@@ -544,6 +544,23 @@ pub enum BoolOp {
     Xor,
 }
 
+/// Combines two closed paths. Outlines the sweep crashes on (it can, where curves nearly touch)
+/// are tried again as fine straight lines, then refused.
+pub(crate) fn sweep(a: &BezPath, b: &BezPath, fill: linesweeper::FillRule, op: linesweeper::BinaryOp) -> Result<BezPath, String> {
+    let run = |a: &BezPath, b: &BezPath| std::panic::catch_unwind(|| linesweeper::binary_op(a, b, fill, op).map(|r| r.contours().flat_map(|c| c.path.iter()).collect::<BezPath>()));
+    let lines = |p: &BezPath| {
+        let mut out = BezPath::new();
+        kurbo::flatten(p.iter(), 0.01, |e| out.push(e));
+        out
+    };
+    match run(a, b).or_else(|_| run(&lines(a), &lines(b))) {
+        Ok(Ok(p)) => Ok(p),
+        Ok(Err(linesweeper::Error::NonClosedPath(_))) => Err("shaping needs closed curves".into()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("these outlines are too tangled to combine".into()),
+    }
+}
+
 /// Boolean operation on two closed paths (non-zero fill), keeping curves.
 pub fn boolean(a: &BezPath, b: &BezPath, op: BoolOp) -> Result<BezPath, String> {
     use linesweeper::BinaryOp as B;
@@ -554,19 +571,14 @@ pub fn boolean(a: &BezPath, b: &BezPath, op: BoolOp) -> Result<BezPath, String> 
         BoolOp::Xor => B::Xor,
     };
     let (a, b) = (&close_subpaths(a), &close_subpaths(b));
-    let res = linesweeper::binary_op(a, b, linesweeper::FillRule::NonZero, op).map_err(|e| match e {
-        linesweeper::Error::NonClosedPath(_) => "shaping needs closed curves".to_string(),
-        e => e.to_string(),
-    })?;
-    Ok(res.contours().flat_map(|c| c.path.iter()).collect())
+    sweep(a, b, linesweeper::FillRule::NonZero, op)
 }
 
 /// The area `p` fills under the even-odd rule, as a path filled by the non-zero rule
 /// (overlaps cancel into holes; every other operation here reads paths as non-zero).
 pub fn untangle_even_odd(p: &BezPath) -> Result<BezPath, String> {
     let p = close_subpaths(p);
-    let res = linesweeper::binary_op(&p, &BezPath::new(), linesweeper::FillRule::EvenOdd, linesweeper::BinaryOp::Union).map_err(|e| e.to_string())?;
-    Ok(res.contours().flat_map(|c| c.path.iter()).collect())
+    sweep(&p, &BezPath::new(), linesweeper::FillRule::EvenOdd, linesweeper::BinaryOp::Union)
 }
 
 /// A shape's cached local path, with the geometry it was built from. Copies carry it
@@ -1257,8 +1269,28 @@ impl Document {
         }
     }
 
+    /// Reads the JSON. A number that had gone wrong (infinite or undefined) was saved as `null`:
+    /// it is read as 0, so one spoilt object does not cost the whole drawing.
+    fn read_json(s: &str) -> Result<Self, String> {
+        let mut fixed = std::borrow::Cow::Borrowed(s);
+        for _ in 0..5000 {
+            let e = match serde_json::from_str(&fixed) {
+                Ok(doc) => return Ok(doc),
+                Err(e) => e,
+            };
+            // The error is at the end of the word.
+            let line: usize = fixed.split_inclusive('\n').take(e.line().max(1) - 1).map(str::len).sum();
+            let end = line + e.column();
+            if !e.to_string().contains("null, expected f") || end < 4 || fixed.get(end - 4..end) != Some("null") {
+                return Err(e.to_string());
+            }
+            fixed.to_mut().replace_range(end - 4..end, "0.0 ");
+        }
+        Err("the file has too many numbers missing".into())
+    }
+
     pub fn from_json(s: &str) -> Result<Self, String> {
-        let mut doc: Document = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        let mut doc = Self::read_json(s)?;
         if doc.format != FORMAT && doc.format != OLD_FORMAT {
             return Err(format!("not an {FORMAT} file (format = {:?})", doc.format));
         }
@@ -2652,6 +2684,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_number_gone_wrong_does_not_cost_the_drawing() {
+        let mut doc = Document::new(100.0, 100.0);
+        let ok = Shape::new(Geometry::Rect { w: 9.0, h: 9.0, radius: 0.0 }, Affine::translate((5.0, 5.0)));
+        let mut bad = ok.clone();
+        bad.transform = Affine::new([1.0, 0.0, 0.0, f64::NAN, f64::INFINITY, 2.0]);
+        doc.pages[0].layers[0].shapes = vec![bad, ok.clone()];
+        let back = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(back.pages[0].layers[0].shapes[0].transform.as_coeffs(), [1.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
+        assert_eq!(back.pages[0].layers[0].shapes[1], ok);
+        assert!(Document::from_json(r#"{"format": null}"#).is_err());
+    }
+
+    #[test]
     fn json_round_trip() {
         let doc = sample();
         assert_eq!(Document::from_json(&doc.to_json()).unwrap(), doc);
@@ -3332,14 +3377,26 @@ pub mod dirs {
         Some(home()?.join(folder))
     }
 
+    /// Whether this is a test run that must touch nothing outside Curvexa: no other programs,
+    /// no network, no screen capture, no words for the system's dictionary.
+    pub fn fenced() -> bool {
+        std::env::var_os("CURVEXA_FENCED").is_some()
+    }
+
     /// Opens a web address in the system's browser.
     pub fn open_url(url: &str) {
+        if fenced() {
+            return;
+        }
         let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         let _ = std::process::Command::new(opener).arg(url).spawn();
     }
 
     /// Shows a folder in the system's file manager.
     pub fn reveal(dir: &std::path::Path) {
+        if fenced() {
+            return;
+        }
         let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         let _ = std::process::Command::new(opener).arg(dir).spawn();
     }

@@ -2,7 +2,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use kurbo::{Affine, BezPath, PathEl};
-use curvexa_core::{Color, Document, Fill, Page, gradient_line};
+use curvexa_core::{Color, Document, Fill, Page, Shape, gradient_line};
 use tiny_skia::{FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Transform};
 
 pub fn to_skia(path: &BezPath) -> Option<tiny_skia::Path> {
@@ -34,14 +34,39 @@ fn solid(c: Color) -> Paint<'static> {
 
 /// Draws a page's visible shapes with `view` mapping page points to pixels.
 pub fn draw_page(pm: &mut Pixmap, page: &Page, view: Affine) {
+    draw_pieces(pm, &page.drawn(), view);
+}
+
+/// How far a shape's outline (mitred corners, arrowheads) reaches past its path, in page units.
+fn reach(shape: &Shape) -> f64 {
+    let Some(s) = &shape.stroke else { return 0.0 };
+    let head = |a: &curvexa_core::outline::Arrow| {
+        let b = kurbo::Shape::bounding_box(&a.head);
+        b.x0.abs().max(b.x1.abs()).hypot(b.y0.abs().max(b.y1.abs()))
+    };
+    let line = s.width * if s.join == curvexa_core::Join::Miter { s.miter_ratio().max(1.0) } else { 1.0 };
+    [&s.start_arrow, &s.end_arrow].into_iter().flatten().map(head).fold(line, f64::max)
+}
+
+/// What [`Page::drawn`] gives, drawn.
+fn draw_pieces(pm: &mut Pixmap, pieces: &[(usize, Shape)], view: Affine) {
     let c = view.as_coeffs().map(|v| v as f32);
     let ts = Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]);
-    for (_, shape) in page.drawn() {
+    let scale = view.determinant().abs().sqrt();
+    let on_screen = |shape: &Shape| {
+        let r = reach(shape) * scale + 2.0;
+        view.transform_rect_bbox(shape.bbox()).inflate(r, r)
+    };
+    let all = kurbo::Rect::new(0.0, 0.0, pm.width() as f64, pm.height() as f64);
+    // The masks last made, as runs of pieces share them (bevels, PowerClips, pattern transparency).
+    let mut clipped: Option<(&[(BezPath, bool)], Option<tiny_skia::Mask>)> = None;
+    let mut seen_through: Option<(&std::sync::Arc<Vec<Shape>>, Option<tiny_skia::Mask>)> = None;
+    for (_, shape) in pieces {
         if let Some(sh) = &shape.shadow {
             // A shadow piece: its tinted, feathered silhouette, at the view's resolution.
             let c = view.as_coeffs();
             let px = (c[0] * c[3] - c[1] * c[2]).abs().sqrt();
-            if let Some((img, rect)) = shadow_image(&shape, px) {
+            if let Some((img, rect)) = shadow_image(shape, px) {
                 let place = view * Affine::translate(rect.origin().to_vec2()) * Affine::scale(1.0 / px);
                 let paint = tiny_skia::PixmapPaint { blend_mode: blend_mode(sh.blend), quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
                 pm.draw_pixmap(0, 0, img.as_ref(), &paint, skia_ts(place), None);
@@ -49,15 +74,25 @@ pub fn draw_page(pm: &mut Pixmap, page: &Page, view: Affine) {
             continue;
         }
         // PowerClip contents: a mask of the frame outlines they sit inside.
-        // Limitation: one full-size mask per clipped object; cache per clip if pages with many clipped objects get slow.
-        let mask = (!shape.clip.is_empty()).then(|| clip_mask(pm.width(), pm.height(), &shape.clip, ts)).flatten();
+        // Nothing of it in this picture. (A number gone wrong is left to the painter.)
+        let place = on_screen(shape);
+        if place.x1 < all.x0 || place.x0 > all.x1 || place.y1 < all.y0 || place.y0 > all.y1 {
+            continue;
+        }
+        if !shape.clip.is_empty() && clipped.as_ref().is_none_or(|c| c.0 != &shape.clip[..]) {
+            clipped = Some((&shape.clip, clip_mask(pm.width(), pm.height(), &shape.clip, ts)));
+        }
+        let mask = clipped.as_ref().filter(|_| !shape.clip.is_empty()).and_then(|c| c.1.as_ref());
         if !shape.clip.is_empty() && mask.is_none() {
             continue; // Clipped to nothing.
         }
         // Fountain transparency: the object drawn apart, then laid down through a gradient mask.
         let fade = shape.fade.and_then(|f| fade_mask(pm.width(), pm.height(), &f, shape.bbox(), ts));
         // Pattern or texture transparency, multiplied into the fade.
-        let fade = match (fade, shape.mask_pieces.as_ref().and_then(|p| pieces_mask(pm.width(), pm.height(), p, ts))) {
+        if let Some(p) = shape.mask_pieces.as_ref().filter(|p| seen_through.as_ref().is_none_or(|s| !std::sync::Arc::ptr_eq(s.0, p))) {
+            seen_through = Some((p, pieces_mask(pm.width(), pm.height(), p, ts)));
+        }
+        let fade = match (fade, shape.mask_pieces.as_ref().and_then(|_| seen_through.as_ref()?.1.clone())) {
             (Some(mut a), Some(b)) => {
                 for (x, y) in a.data_mut().iter_mut().zip(b.data()) {
                     *x = ((*x as u16 * *y as u16) / 255) as u8;
@@ -67,30 +102,27 @@ pub fn draw_page(pm: &mut Pixmap, page: &Page, view: Affine) {
             (a, b) => a.or(b),
         };
         if shape.opacity >= 1.0 && shape.blend.is_normal() && fade.is_none() {
-            draw_shape(pm, &shape, ts, mask.as_ref());
+            draw_shape(pm, shape, ts, mask);
         } else if shape.opacity > 0.0 {
             // Composite fill and outline together, so they do not show through each other.
             let corel = matches!(shape.blend, curvexa_core::Blend::Add | curvexa_core::Blend::Subtract | curvexa_core::Blend::Texturize);
             if mask.is_none() && fade.is_none() && !corel {
                 // Only the object's own box on screen needs a scratch image (masks, CorelDRAW's
                 // own merge modes and fades work on whole-canvas images, below).
-                let reach = shape.stroke.as_ref().map_or(0.0, |st| st.width * 4.0 + 2.0) + 2.0;
-                let c = view.as_coeffs();
-                let k = (c[0] * c[3] - c[1] * c[2]).abs().sqrt();
-                let r = view.transform_rect_bbox(shape.bbox()).inflate(reach * k, reach * k);
+                let r = place;
                 let (x0, y0) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0));
                 let (x1, y1) = (r.x1.ceil().min(pm.width() as f64), r.y1.ceil().min(pm.height() as f64));
                 if x1 <= x0 || y1 <= y0 {
                     continue;
                 }
                 let Some(mut tmp) = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32) else { continue };
-                draw_shape(&mut tmp, &shape, ts.post_translate(-x0 as f32, -y0 as f32), None);
+                draw_shape(&mut tmp, shape, ts.post_translate(-x0 as f32, -y0 as f32), None);
                 let paint = tiny_skia::PixmapPaint { opacity: shape.opacity as f32, blend_mode: blend_mode(shape.blend), ..Default::default() };
                 pm.draw_pixmap(x0 as i32, y0 as i32, tmp.as_ref(), &paint, Transform::identity(), None);
                 continue;
             }
             let Some(mut tmp) = Pixmap::new(pm.width(), pm.height()) else { continue };
-            draw_shape(&mut tmp, &shape, ts, mask.as_ref());
+            draw_shape(&mut tmp, shape, ts, mask);
             if matches!(shape.blend, curvexa_core::Blend::Add | curvexa_core::Blend::Subtract | curvexa_core::Blend::Texturize) {
                 composite_corel(pm, &tmp, shape.blend, shape.opacity, fade.as_ref());
                 continue;
@@ -166,24 +198,22 @@ fn skia_ts(a: Affine) -> Transform {
 /// Decoded image, cached by the identity of its shared bytes. The cache holds
 /// an `Arc` clone so the address cannot be reused by other bytes while cached.
 // Limitation: unbounded until 32 entries, then cleared wholesale; use an LRU if documents hold many images.
-fn decoded(png: &std::sync::Arc<[u8]>) -> Option<std::rc::Rc<Pixmap>> {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
-    thread_local! {
-        static CACHE: RefCell<HashMap<usize, (Arc<[u8]>, Rc<Pixmap>)>> = RefCell::new(HashMap::new());
-    }
+fn decoded(png: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<Pixmap>> {
+    use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}};
+    // One for all threads: the canvas's bands are drawn on new threads each time.
+    type Images = HashMap<usize, (Arc<[u8]>, Arc<Pixmap>)>;
+    static CACHE: LazyLock<Mutex<Images>> = LazyLock::new(Default::default);
     let key = png.as_ptr() as usize;
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some((_, pm)) = c.get(&key) {
-            return Some(pm.clone());
-        }
-        let pm = Rc::new(Pixmap::decode_png(png).ok()?);
-        if c.len() >= 32 {
-            c.clear();
-        }
-        c.insert(key, (png.clone(), pm.clone()));
-        Some(pm)
-    })
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, pm)) = c.get(&key) {
+        return Some(pm.clone());
+    }
+    let pm = Arc::new(Pixmap::decode_png(png).ok()?);
+    if c.len() >= 32 {
+        c.clear();
+    }
+    c.insert(key, (png.clone(), pm.clone()));
+    Some(pm)
 }
 
 fn blend_mode(b: curvexa_core::Blend) -> tiny_skia::BlendMode {
@@ -463,20 +493,33 @@ pub fn film(pm: &mut Pixmap, negative: bool, mirror: bool) {
 /// Renders the editing canvas: grey desktop, page with shadow, shapes.
 /// `view` maps page points to canvas pixels.
 pub fn render_canvas(page: &Page, view: Affine, w: u32, h: u32) -> Option<Pixmap> {
+    // Working out the pieces (contours, extrusions, blends...) is the slow part: done once for
+    // all the bands, and kept while only the view changes.
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(Page, std::sync::Arc<Vec<(usize, Shape)>>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let kept = LAST.with_borrow(|l| l.as_ref().filter(|(p, _)| p == page).map(|(_, d)| d.clone()));
+    let pieces = kept.unwrap_or_else(|| {
+        let d = std::sync::Arc::new(page.drawn());
+        LAST.set(Some((page.clone(), d.clone())));
+        d
+    });
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) as u32;
     // Small views draw on one thread; large ones in horizontal bands, one per core.
     if threads < 2 || (w as u64) * (h as u64) < 400_000 {
-        return render_band(page, view, w.max(1), h.max(1), 0);
+        return render_band(page, &pieces, view, w.max(1), h.max(1), 0);
     }
-    render_banded(page, view, w, h, threads)
+    render_banded(page, &pieces, view, w, h, threads)
 }
 
 /// Rows `top..top + h` of the canvas.
-fn render_band(page: &Page, view: Affine, w: u32, h: u32, top: u32) -> Option<Pixmap> {
+fn render_band(page: &Page, pieces: &[(usize, Shape)], view: Affine, w: u32, h: u32, top: u32) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     // The desk round the page (dark, to match the app's theme).
     pm.fill(tiny_skia::Color::from_rgba8(0x30, 0x33, 0x39, 0xFF));
-    draw_sheet(&mut pm, page, Affine::translate((0.0, -(top as f64))) * view);
+    let view = Affine::translate((0.0, -(top as f64))) * view;
+    draw_paper(&mut pm, page, view);
+    draw_pieces(&mut pm, pieces, view);
     Some(pm)
 }
 
@@ -484,7 +527,7 @@ fn render_band(page: &Page, view: Affine, w: u32, h: u32, top: u32) -> Option<Pi
 /// a margin above and below, so blurs and shadows reaching across a band's edge come out
 /// as in one piece; only its own rows are kept.
 // Limitation: a blur wider than MARGIN px can show a seam at a band edge; widen MARGIN if seen.
-fn render_banded(page: &Page, view: Affine, w: u32, h: u32, bands: u32) -> Option<Pixmap> {
+fn render_banded(page: &Page, pieces: &[(usize, Shape)], view: Affine, w: u32, h: u32, bands: u32) -> Option<Pixmap> {
     const MARGIN: u32 = 96;
     let mut pm = Pixmap::new(w, h)?;
     let band = h.div_ceil(bands);
@@ -498,7 +541,7 @@ fn render_banded(page: &Page, view: Affine, w: u32, h: u32, bands: u32) -> Optio
                         return None;
                     }
                     let (top, bottom) = (y0.saturating_sub(MARGIN), (y1 + MARGIN).min(h));
-                    render_band(page, view, w, bottom - top, top).map(|p| (y0 - top, y1 - y0, p))
+                    render_band(page, pieces, view, w, bottom - top, top).map(|p| (y0 - top, y1 - y0, p))
                 })
             })
             .collect();
@@ -516,6 +559,11 @@ fn render_banded(page: &Page, view: Affine, w: u32, h: u32, bands: u32) -> Optio
 
 /// A page as a sheet on the desk: its drop shadow, the white paper, then its objects.
 pub fn draw_sheet(pm: &mut Pixmap, page: &Page, view: Affine) {
+    draw_paper(pm, page, view);
+    draw_page(pm, page, view);
+}
+
+fn draw_paper(pm: &mut Pixmap, page: &Page, view: Affine) {
     let r = view.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, page.width, page.height));
     let fill = |pm: &mut Pixmap, r: kurbo::Rect, c: tiny_skia::Color| {
         if let Some(rect) = tiny_skia::Rect::from_ltrb(r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32) {
@@ -529,7 +577,6 @@ pub fn draw_sheet(pm: &mut Pixmap, page: &Page, view: Affine) {
         fill(pm, r.inflate(k, k) + kurbo::Vec2::new(0.0, 2.0 + k), tiny_skia::Color::from_rgba8(0, 0, 0, a));
     }
     fill(pm, r, tiny_skia::Color::WHITE);
-    draw_page(pm, page, view);
 }
 
 #[cfg(test)]
@@ -582,8 +629,8 @@ mod band_tests {
         let page = curvexa_core::library::composed(&doc, 0);
         let view = kurbo::Affine::translate((40.0, 30.0)) * kurbo::Affine::scale(2.0);
         let (w, h) = (900, 1300);
-        let whole = super::render_band(&page, view, w, h, 0).unwrap();
-        let banded = super::render_banded(&page, view, w, h, 5).unwrap();
+        let whole = super::render_band(&page, &page.drawn(), view, w, h, 0).unwrap();
+        let banded = super::render_banded(&page, &page.drawn(), view, w, h, 5).unwrap();
         assert!(whole.data() == banded.data(), "banded rendering differs");
     }
 }

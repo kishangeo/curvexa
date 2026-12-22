@@ -7,6 +7,7 @@ use crate::canvas::Tool;
 use crate::{App, MM, TOOLS};
 use curvexa_core::{Command, Geometry, Shape};
 use eframe::egui::{self, Key, Modifiers};
+use crate::ui_style::DragValue;
 use serde::{Deserialize, Serialize};
 
 /// Things a keyboard shortcut can do.
@@ -304,8 +305,8 @@ impl App {
             Action::CommandPalette => self.palette.show(),
             Action::Import => self.import_dialog(),
             Action::Print => self.print(true),
-            Action::Undo => drop(self.engine.undo()),
-            Action::Redo => drop(self.engine.redo()),
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
             Action::Repeat => self.repeat(),
             Action::Cut => {
                 self.copy();
@@ -386,7 +387,7 @@ impl App {
             if let Some(g) = &mut self.view.baseline {
                 ui.horizontal(|ui| {
                     ui.label("    Spacing");
-                    ui.add(egui::DragValue::new(g).range(2.0..=144.0).suffix(" pt"));
+                    ui.add(DragValue::new(g).range(2.0..=144.0).suffix(" pt"));
                 });
             }
             ui.checkbox(&mut self.view.pixel_grid, "Pixel Grid").on_hover_text("Shown when zoomed in far enough");
@@ -449,10 +450,10 @@ impl App {
                 for (i, g) in guides.iter_mut().enumerate() {
                     ui.label(if g.vertical { "Vertical" } else { "Horizontal" });
                     let mut mm = g.pos / MM;
-                    if ui.add(egui::DragValue::new(&mut mm).speed(0.5).suffix(" mm")).on_hover_text("Distance from the page's left or top edge").changed() {
+                    if ui.add(DragValue::new(&mut mm).speed(0.5).suffix(" mm")).on_hover_text("Distance from the page's left or top edge").changed() {
                         g.pos = mm * MM;
                     }
-                    ui.add(egui::DragValue::new(&mut g.angle).speed(0.5).range(-89.0..=89.0).suffix("°")).on_hover_text("An angled guideline: turned about the point where it was last dropped");
+                    ui.add(DragValue::new(&mut g.angle).speed(0.5).range(-89.0..=89.0).suffix("°")).on_hover_text("An angled guideline: turned about the point where it was last dropped");
                     ui.checkbox(&mut g.locked, "Lock").on_hover_text("A locked guideline cannot be dragged");
                     let mut c = g.color.unwrap_or([40, 40, 255]);
                     if ui.color_edit_button_srgb(&mut c).changed() {

@@ -9,7 +9,8 @@ use curvexa_core::fountain::Fountain;
 use curvexa_core::outline::{Cap, Join};
 use curvexa_core::pattern::{Pattern, Tile};
 use curvexa_core::{Color, Command, Fill, Stroke};
-use eframe::egui::{self, Color32, ComboBox, DragValue, Rect, Sense, Vec2, pos2, vec2};
+use eframe::egui::{self, Color32, ComboBox, Rect, Sense, Vec2, pos2, vec2};
+use crate::ui_style::DragValue;
 use kurbo::Point;
 
 /// What the fill dialogs and the palette strip keep between frames.
