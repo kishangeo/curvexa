@@ -16,8 +16,8 @@ enum Item {
 }
 
 /// Windows the palette can open (name; how they are opened is in `open_window`).
-const WINDOWS: [&str; 14] = [
-    "Options", "Page Sorter", "Thesaurus", "Calendar Wizard", "Colour Chart Creator", "File Converter", "Project Timer", "Page Number Settings", "Encode Text", "Undo History", "Find and Replace", "Fonts Used", "QuickCorrect", "Paragraph Formatting",
+const WINDOWS: [&str; 17] = [
+    "Options", "Page Sorter", "Thesaurus", "Calendar Wizard", "Colour Chart Creator", "File Converter", "Project Timer", "Page Number Settings", "Encode Text", "Undo History", "Find and Replace", "Fonts Used", "QuickCorrect", "Paragraph Formatting", "Capture Screen", "Spell Check", "Check for Updates",
 ];
 
 #[derive(Default)]
@@ -45,9 +45,15 @@ pub fn score(name: &str, q: &str) -> Option<i32> {
     Some(1000 - gaps * 3 - first.unwrap_or(0) as i32)
 }
 
+impl Palette {
+    pub fn show(&mut self) {
+        *self = Palette { open: true, ..Default::default() };
+    }
+}
+
 impl App {
     fn palette_items(&self) -> Vec<(String, String, Item)> {
-        let mut v: Vec<(String, String, Item)> = ACTIONS.iter().map(|(a, name, keys)| (name.to_string(), keys.join(", "), Item::Action(*a))).collect();
+        let mut v: Vec<(String, String, Item)> = ACTIONS.iter().map(|(a, name, _)| (name.to_string(), self.keys_of(*a), Item::Action(*a))).collect();
         // A tool that also has a shortcut action of the same name is listed once (with its keys).
         let tools: Vec<_> = TOOLS.iter().map(|(t, name, _)| (format!("{name} tool"), String::new(), Item::Tool(*t))).filter(|t| !v.iter().any(|a| a.0.eq_ignore_ascii_case(&t.0))).collect();
         v.extend(tools);
@@ -55,12 +61,12 @@ impl App {
         v
     }
 
-    fn open_window(&mut self, w: &str) {
+    fn open_window(&mut self, w: &str, ctx: &egui::Context) {
         match w {
             "Options" => self.options_open = true,
             "Page Sorter" => self.sorter.open = true,
             "Thesaurus" => self.open_thesaurus(),
-            "Calendar Wizard" => self.extras.calendar = Some((2026, 0, true, false, true)),
+            "Calendar Wizard" => self.open_calendar(),
             "Colour Chart Creator" => self.extras.chart = Some(6),
             "File Converter" => self.extras.converter = Some((None, None, 0, 300.0)),
             "Project Timer" => self.extras.timer.open = true,
@@ -71,15 +77,17 @@ impl App {
             "Fonts Used" => self.text_tools.fonts_window = true,
             "QuickCorrect" => self.text_tools.quick_window = true,
             "Paragraph Formatting" => self.text_tools.para_window = true,
+            "Capture Screen" => self.start_capture(ctx),
+            "Spell Check" => self.start_spell_check(),
+            "Check for Updates" => self.check_for_updates(),
             _ => {}
         }
     }
 
     pub fn palette_window(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)) {
-            self.palette.open = !self.palette.open;
-            self.palette.query.clear();
-            self.palette.pick = 0;
+        // The keymap opens it; the same keys close it again.
+        if self.palette.open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)) {
+            self.palette.open = false;
         }
         // Screenshot mode: CURVEXA_SHOT_PALETTE=<query> shows the palette with that search.
         if ctx.cumulative_frame_nr() == 2 {
@@ -138,7 +146,7 @@ impl App {
             match item {
                 Item::Action(a) => self.run_action(a),
                 Item::Tool(t) => self.set_tool(t),
-                Item::Window(w) => self.open_window(w),
+                Item::Window(w) => self.open_window(w, ctx),
             }
         } else if esc {
             self.palette.open = false;

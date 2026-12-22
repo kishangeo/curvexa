@@ -98,6 +98,30 @@ fn load_any(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), 
     Ok((doc, Some(p.to_path_buf()), String::new()))
 }
 
+/// `p` ending in one of `endings`, else with `.add` put after its name: Windows' save dialog adds
+/// the ending itself, Linux' does not. An error if that would replace a file nobody was asked about.
+fn with_ending(p: PathBuf, endings: &[&str], add: &str) -> Result<PathBuf, String> {
+    if p.extension().is_some_and(|e| endings.iter().any(|x| e.eq_ignore_ascii_case(x))) {
+        return Ok(p);
+    }
+    let mut name = p.into_os_string();
+    name.push(format!(".{add}"));
+    let p = PathBuf::from(name);
+    if p.exists() { Err(format!("{} is already there: type the whole name to replace it", p.display())) } else { Ok(p) }
+}
+
+/// Linux: whether `zenity` is installed, which shows the questions and, without a desktop
+/// portal, the file dialogs.
+fn has_zenity() -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("zenity").exists()))
+}
+
+/// Linux: whether the desktop offers file dialogs of its own (a portal service is installed).
+fn has_portal() -> bool {
+    let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or("/usr/local/share:/usr/share".into());
+    std::env::split_paths(&dirs).any(|d| d.join("dbus-1/services/org.freedesktop.portal.Desktop.service").exists())
+}
+
 /// What File > Export offers: (file type shown in the dialog, extension).
 const EXPORT_FORMATS: [(&str, &str); 11] = [
     ("PDF document (all pages)", "pdf"),
@@ -151,6 +175,9 @@ fn main() -> eframe::Result {
                 // Screenshots show it only when asked for (CURVEXA_SHOT_OPEN=welcome).
                 let shot = std::env::var_os("CURVEXA_SHOT").is_some();
                 app.files.welcome = if shot { std::env::var("CURVEXA_SHOT_OPEN").is_ok_and(|v| v == "welcome") } else { files_ui::welcome_at_start() };
+            }
+            if cfg!(target_os = "linux") && !has_zenity() && !has_portal() {
+                app.status = "This system has no file dialogs for Open and Save: install zenity".into();
             }
             Ok(Box::new(app))
         }),
@@ -328,6 +355,8 @@ pub struct App {
     fonts: Vec<String>,
     /// When "Discard unsaved changes?" was last asked in the status bar.
     discard_asked: Option<std::time::Instant>,
+    /// Closed while minimised with unsaved work: asks once the window is back.
+    close_when_back: Option<std::time::Instant>,
     clipboard: Vec<curvexa_core::Shape>,
     /// The inks of the document the clipboard came from.
     clipboard_inks: Vec<curvexa_core::Ink>,
@@ -411,6 +440,7 @@ impl Default for App {
             font: "Arial".into(),
             fonts: vec![],
             discard_asked: None,
+            close_when_back: None,
             clipboard: vec![],
             clipboard_inks: vec![],
             snap_grid: false,
@@ -749,7 +779,7 @@ impl App {
     fn confirm_discard(&mut self) -> bool {
         // Without zenity Linux shows no question, which reads as "no": the window could never
         // close. The status bar asks instead, and the same command again within 10 s is a yes.
-        if cfg!(target_os = "linux") && self.dirty() && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("zenity").exists())) {
+        if cfg!(target_os = "linux") && self.dirty() && !has_zenity() {
             if self.discard_asked.is_some_and(|t| t.elapsed().as_secs() < 10) {
                 return true;
             }
@@ -1816,8 +1846,11 @@ impl App {
     fn save(&mut self, save_as: bool) {
         let path = match (&self.path, save_as) {
             (Some(p), false) => p.clone(),
-            _ => match rfd::FileDialog::new().add_filter("Curvexa", &["cvx"]).set_file_name("untitled.cvx").save_file() {
-                Some(p) => p,
+            _ => match rfd::FileDialog::new().add_filter("Curvexa", &["cvx"]).set_file_name(format!("{}.cvx", self.export_name())).save_file() {
+                Some(p) => match with_ending(p, &["cvx", "odraw"], "cvx") {
+                    Ok(p) => p,
+                    Err(e) => return self.status = e,
+                },
                 None => return,
             },
         };
@@ -1849,6 +1882,12 @@ impl App {
             d = d.add_filter(name, &[ext]);
         }
         let Some(p) = d.save_file() else { return };
+        // A name without an ending is a PDF; a wrong ending is explained below.
+        let p = if p.extension().is_some() { Ok(p) } else { with_ending(p, &[], "pdf") };
+        let p = match p {
+            Ok(p) => p,
+            Err(e) => return self.status = e,
+        };
         let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         match ext.as_str() {
             "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" | "webp" => self.status = "For JPEG, TIFF, BMP, GIF or WebP use File > Export As > Bitmap..., which asks for size and quality".into(),
@@ -1862,7 +1901,10 @@ impl App {
         else {
             return;
         };
-        self.export_to(ext, p);
+        match with_ending(p, &[ext], ext) {
+            Ok(p) => self.export_to(ext, p),
+            Err(e) => self.status = e,
+        }
     }
 
     fn export_to(&mut self, ext: &str, p: PathBuf) {
@@ -2117,7 +2159,7 @@ impl App {
                 if ui.button(&*crate::ui_style::keys("Save       Ctrl+S")).clicked() {
                     self.save(false);
                 }
-                if ui.button("Save As...").clicked() {
+                if ui.button(ui_style::keys("Save As... Ctrl+Shift+S")).clicked() {
                     self.save(true);
                 }
                 if ui.add_enabled(self.path.is_some() && self.dirty(), egui::Button::new("Revert")).on_hover_text("Back to the drawing as last saved (unsaved changes are lost)").clicked() {
@@ -2127,7 +2169,7 @@ impl App {
                 if ui.button(&*crate::ui_style::keys("Import...  Ctrl+I")).clicked() {
                     self.import_dialog();
                 }
-                if ui.button(&*crate::ui_style::keys("Export...  Ctrl+E")).on_hover_text("PDF, PNG, SVG, EPS, AI, DXF, CDR and more: pick the type in the save dialog").clicked() {
+                if ui.button(&*crate::ui_style::keys("Export...  Ctrl+E")).on_hover_text(if cfg!(windows) { "PDF, PNG, SVG, EPS, AI, DXF, CDR and more: pick the type in the save dialog" } else { "PDF, PNG, SVG, EPS, AI, DXF, CDR and more: the ending you type (.png, .svg) decides the type" }).clicked() {
                     self.export_any();
                 }
                 ui.menu_button("Export As", |ui| {
@@ -2599,7 +2641,7 @@ impl App {
             ui.menu_button("Window", |ui| self.window_menu(ui));
             ui.menu_button("Help", |ui| {
                 if ui.button(&*crate::ui_style::keys("Command Palette       Ctrl+Shift+P")).on_hover_text("Find any command, tool or window by typing part of its name").clicked() {
-                    self.palette.open = true;
+                    self.palette.show();
                 }
                 if ui.button("Keyboard Shortcuts...").clicked() {
                     self.view.keys_window = true;
@@ -3697,8 +3739,30 @@ impl eframe::App for App {
             }
         }
         self.capture_due(ctx);
+        if let Some(since) = self.close_when_back {
+            // Not in the first redraw after coming back: Windows shows no dialog until that one
+            // is finished, and it would wait for the dialog's answer.
+            if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                self.close_when_back = Some(std::time::Instant::now());
+            } else if since.elapsed().as_millis() > 300 {
+                self.close_when_back = None;
+                if self.confirm_discard() {
+                    self.updates.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.updates.closing || self.confirm_discard() {
+            if self.dirty() && !self.updates.closing && ctx.input(|i| i.viewport().minimized) == Some(true) {
+                // Comes back first, then asks: asked while minimised, the question can sit unseen
+                // behind other windows.
+                for c in [egui::ViewportCommand::CancelClose, egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
+                    ctx.send_viewport_cmd(c);
+                }
+                self.close_when_back = Some(std::time::Instant::now());
+                ctx.request_repaint();
+            } else if self.updates.closing || self.confirm_discard() {
                 // A normal close: no recovery needed next time.
                 files_ui::closing();
             } else {
@@ -3821,6 +3885,18 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use curvexa_core::Shape;
+
+    #[test]
+    fn saved_names_get_their_ending() {
+        let dir = std::env::temp_dir().join(format!("curvexa-ending-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let end = |n: &str| super::with_ending(dir.join(n), &["cvx"], "cvx").map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(end("map.CVX").as_deref(), Ok("map.CVX"));
+        assert_eq!(end("fig 1.2").as_deref(), Ok("fig 1.2.cvx"));
+        std::fs::write(dir.join("map.cvx"), "x").unwrap();
+        assert!(end("map").is_err(), "never replaces a file unasked");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn spot_inks_travel_with_copied_objects() {

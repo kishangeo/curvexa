@@ -213,8 +213,7 @@ impl App {
         }
         ui.separator();
         if ui.button("Capture Screen").on_hover_text("Curvexa steps aside, the whole screen is taken after 2 s and comes in as a bitmap").clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            self.extras.capture_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(2000));
+            self.start_capture(ui.ctx());
         }
         if cfg!(windows) && ui.add_enabled(self.extras.scan.is_none(), egui::Button::new("Acquire Image (scanner or camera)...")).on_hover_text("Windows' own scanning dialog (WIA)").clicked() {
             self.start_scan();
@@ -262,6 +261,12 @@ impl App {
             }
             Err(e) => self.status = e,
         }
+    }
+
+    /// Tools > Capture Screen: Curvexa steps aside, `capture_due` does the rest.
+    pub fn start_capture(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        self.extras.capture_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(2000));
     }
 
     /// Takes the screen once Curvexa has stepped aside, then comes back.

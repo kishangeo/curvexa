@@ -147,10 +147,14 @@ impl Timer {
 }
 
 impl App {
+    pub fn open_calendar(&mut self) {
+        let y = local_now().get(..4).and_then(|y| y.parse().ok()).unwrap_or(2026);
+        self.extras.calendar = Some((y, 0, true, false, true));
+    }
+
     pub fn wizards_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("Calendar Wizard...").on_hover_text("A month or a whole year as editable objects").clicked() {
-            let y = local_now().get(..4).and_then(|y| y.parse().ok()).unwrap_or(2026);
-            self.extras.calendar = Some((y, 0, true, false, true));
+            self.open_calendar();
         }
         if ui.button("Colour Chart Creator...").on_hover_text("A swatch chart of the current palette, each labelled with its values").clicked() {
             self.extras.chart = Some(6);

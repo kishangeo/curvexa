@@ -242,18 +242,19 @@ impl App {
         }
         let p = path.display().to_string();
         let r = if cfg!(windows) {
-            let verb = if really { "-Verb Print" } else { "" };
-            std::process::Command::new("powershell").args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{}' {verb}", p.replace('\'', "''"))]).spawn()
-        } else if cfg!(target_os = "macos") {
-            if really { std::process::Command::new("lp").arg(&p).spawn() } else { std::process::Command::new("open").arg(&p).spawn() }
-        } else if really {
-            std::process::Command::new("lp").arg(&p).spawn()
+            // Not every viewer prints on command (Edge does not): then it opens, to print from there.
+            let file = p.replace('\'', "''");
+            let cmd = if really { format!("try {{ Start-Process -FilePath '{file}' -Verb Print -ErrorAction Stop }} catch {{ Start-Process -FilePath '{file}' }}") } else { format!("Start-Process -FilePath '{file}'") };
+            std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).spawn()
         } else {
-            std::process::Command::new("xdg-open").arg(&p).spawn()
+            // The viewer has the print dialog: printer, copies, paper.
+            std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&p).spawn()
         };
         self.status = match r {
-            Ok(_) => format!("{} {}", if really { "Sent to the printer:" } else { "Opened" }, p),
-            Err(e) => format!("Could not start printing: {e}"),
+            Ok(_) if really && cfg!(windows) => "Printing through your PDF viewer: if it opens the drawing, print it from there".into(),
+            Ok(_) if really => "Opened in your PDF viewer: print it from there".into(),
+            Ok(_) => format!("Opened {p}"),
+            Err(e) => format!("Could not open the PDF viewer: {e}"),
         };
     }
 

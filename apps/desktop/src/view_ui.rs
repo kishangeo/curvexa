@@ -15,6 +15,8 @@ pub enum Action {
     New,
     Open,
     Save,
+    SaveAs,
+    CommandPalette,
     Import,
     Print,
     Undo,
@@ -97,10 +99,12 @@ impl Binding {
     }
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 37] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 39] = [
     (Action::New, "New document", &["Ctrl+N"]),
     (Action::Open, "Open", &["Ctrl+O"]),
     (Action::Save, "Save", &["Ctrl+S"]),
+    (Action::SaveAs, "Save As", &["Ctrl+Shift+S"]),
+    (Action::CommandPalette, "Command Palette", &["Ctrl+Shift+P"]),
     (Action::Import, "Import", &["Ctrl+I"]),
     (Action::Print, "Print", &["Ctrl+P"]),
     (Action::Undo, "Undo", &["Ctrl+Z"]),
@@ -296,6 +300,8 @@ impl App {
             }
             Action::Open => self.open_dialog(),
             Action::Save => self.save(false),
+            Action::SaveAs => self.save(true),
+            Action::CommandPalette => self.palette.show(),
             Action::Import => self.import_dialog(),
             Action::Print => self.print(true),
             Action::Undo => drop(self.engine.undo()),
@@ -524,6 +530,11 @@ impl App {
             (self.zoom, self.pan, self.fit) = (v.zoom, v.pan, false);
         }
         self.view.manager = open;
+    }
+
+    /// The shortcut an action has now, as text ("" without one).
+    pub fn keys_of(&self, a: Action) -> String {
+        self.view.keys.iter().find(|e| e.0 == a).map_or(String::new(), |e| e.1.iter().map(Binding::text).collect::<Vec<_>>().join(", "))
     }
 
     fn keys_window(&mut self, ctx: &egui::Context) {
@@ -800,6 +811,18 @@ pub fn label_sheet(doc: &curvexa_core::Document, page: usize, l: &LabelSheet) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_makes_another_shortcut() {
+        // Ctrl+Shift+P opens the palette; it must not fall through to Print (Ctrl+P).
+        let ctx = egui::Context::default();
+        let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+        let events = vec![egui::Event::Key { key: Key::P, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let mut app = App::default();
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.run_keymap(ui.ctx()));
+        out.textures_delta.clear();
+        assert!(app.palette.open && app.status.is_empty(), "{}", app.status);
+    }
 
     #[test]
     fn bindings_read_and_write() {
