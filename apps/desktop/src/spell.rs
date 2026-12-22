@@ -113,6 +113,7 @@ mod imp {
     use super::Miss;
     use objc2_app_kit::NSSpellChecker;
     use objc2_foundation::{NSRange, NSString};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Ignored words are kept under this document tag until Curvexa closes.
     const TAG: isize = 1;
@@ -121,12 +122,30 @@ mod imp {
         Ok(NSSpellChecker::sharedSpellChecker().language().to_string())
     }
 
+    /// The system's spelling service starts on first use, and until it is up every text comes
+    /// back as correct. So a non-word is asked about until it is flagged, for up to 15 s.
+    fn ready(checker: &NSSpellChecker, lang: &NSString) -> Result<(), String> {
+        static UP: AtomicBool = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        while !UP.load(Ordering::Relaxed) {
+            // SAFETY: the word count may be null.
+            let r = unsafe { checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount(&NSString::from_str("qzxvkj"), 0, Some(lang), false, 0, std::ptr::null_mut()) };
+            UP.store(r.length > 0, Ordering::Relaxed);
+            if r.length == 0 {
+                if start.elapsed().as_secs() >= 15 {
+                    return Err("the Mac's spelling service is not answering; try again in a moment".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        Ok(())
+    }
+
     pub fn check(text: &str) -> Result<Vec<Miss>, String> {
         let checker = NSSpellChecker::sharedSpellChecker();
-        // Asking for the languages starts the system's spelling service: the first check finds
-        // nothing without it. Naming the language stops it guessing one from a short text.
-        let _ = checker.availableLanguages();
+        // Naming the language stops the checker guessing one from a short text.
         let lang = checker.language();
+        ready(&checker, &lang)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let chars = |to: usize| String::from_utf16_lossy(&wide[..to]).chars().count();
         let s = NSString::from_str(text);
