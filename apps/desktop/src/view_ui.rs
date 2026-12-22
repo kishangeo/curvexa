@@ -69,12 +69,12 @@ impl Binding {
         let parts: Vec<&str> = s.split('+').map(str::trim).collect();
         let (key, mods) = parts.split_last()?;
         let has = |m: &str| mods.iter().any(|x| x.eq_ignore_ascii_case(m));
-        Some(Binding { key: Key::from_name(key)?, ctrl: has("Ctrl"), shift: has("Shift"), alt: has("Alt") })
+        Some(Binding { key: Key::from_name(key)?, ctrl: has("Ctrl") || has("Cmd"), shift: has("Shift"), alt: has("Alt") })
     }
 
     pub fn text(&self) -> String {
         let mut s = String::new();
-        for (on, n) in [(self.ctrl, "Ctrl+"), (self.shift, "Shift+"), (self.alt, "Alt+")] {
+        for (on, n) in [(self.ctrl, if cfg!(target_os = "macos") { "Cmd+" } else { "Ctrl+" }), (self.shift, "Shift+"), (self.alt, "Alt+")] {
             if on {
                 s.push_str(n);
             }
@@ -138,7 +138,7 @@ pub const ACTIONS: [(Action, &str, &[&str]); 37] = [
 ];
 
 pub fn default_keys() -> Vec<(Action, Vec<Binding>)> {
-    ACTIONS.iter().map(|(a, _, b)| (*a, b.iter().map(|s| Binding::new(s)).collect())).collect()
+    ACTIONS.iter().map(|(a, _, b)| (*a, b.iter().map(|s| Binding::new(&crate::ui_style::keys(s))).collect())).collect()
 }
 
 fn settings_file(name: &str) -> Option<std::path::PathBuf> {
@@ -369,7 +369,7 @@ impl App {
             self.view.full = true;
         }
         ui.checkbox(&mut self.view.pixel, "Pixel View").on_hover_text("The page as pixels at 72 per inch, as it would be exported for the web");
-        if ui.button("View Manager...  Ctrl+F2").clicked() {
+        if ui.button(&*crate::ui_style::keys("View Manager...  Ctrl+F2")).clicked() {
             self.view.manager = true;
         }
         ui.menu_button("Grid", |ui| {
@@ -803,9 +803,10 @@ mod tests {
 
     #[test]
     fn bindings_read_and_write() {
-        let b = Binding::parse("Ctrl+Shift+Q").unwrap();
-        assert!(b.ctrl && b.shift && !b.alt && b.key == Key::Q);
-        assert_eq!(b.text(), "Ctrl+Shift+Q");
+        let b = Binding::parse("Ctrl+Shift+G").unwrap();
+        assert!(b.ctrl && b.shift && !b.alt && b.key == Key::G);
+        assert_eq!(b.text(), crate::ui_style::keys("Ctrl+Shift+G"));
+        assert_eq!(Binding::parse(&b.text()), Some(b));
         assert_eq!(Binding::parse("F9").unwrap().text(), "F9");
         assert!(Binding::parse("Ctrl+Nonsense").is_none());
         // Every default parses and no two commands share one.

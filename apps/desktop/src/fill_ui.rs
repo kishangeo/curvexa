@@ -970,7 +970,7 @@ impl App {
                                 }
                             }
                             chip(ui, *c, vec2(46.0, 26.0), "The new colour");
-                            let eye = ui.add(egui::Button::new("Eyedropper").sense(Sense::click_and_drag())).on_hover_text("Click, then click an object in the drawing to take its colour.\nOr press here, drag to any point on the screen (outside Curvexa too) and let go: that pixel's colour is taken");
+                            let eye = ui.add(egui::Button::new("Eyedropper").sense(Sense::click_and_drag())).on_hover_text(if cfg!(windows) { "Click, then click an object in the drawing to take its colour.\nOr press here, drag to any point on the screen (outside Curvexa too) and let go: that pixel's colour is taken" } else { "Click, then click an object in the drawing to take its colour" });
                             if eye.clicked() {
                                 d.sampling = true;
                             }

@@ -222,11 +222,11 @@ impl App {
         };
         if hint.is_empty() {
             ui.weak("The Shape tool edits the nodes of curves:");
-            if ui.button("Convert to Curves").on_hover_text("Ctrl+Q: the object becomes a curve whose nodes can be edited").clicked() {
+            if ui.button("Convert to Curves").on_hover_text(&*crate::ui_style::keys("Ctrl+Q: the object becomes a curve whose nodes can be edited")).clicked() {
                 self.to_curves();
             }
         } else {
-            ui.weak(hint);
+            ui.weak(crate::ui_style::keys(hint));
         }
         ui.separator();
     }

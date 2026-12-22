@@ -236,10 +236,10 @@ impl App {
                 ui.weak("Draw a stroke: it becomes a tapering brush stroke. Other kinds: Effects > Artistic Media");
             }
             Tool::Transparency => {
-                ui.weak("Drag across an object: opaque at the start, clear at the end (Ctrl: radial)");
+                ui.weak(&*crate::ui_style::keys("Drag across an object: opaque at the start, clear at the end (Ctrl: radial)"));
             }
             Tool::InteractiveFill => {
-                ui.weak("Drag across an object for a fountain fill from its colour to white (Ctrl: radial)");
+                ui.weak(&*crate::ui_style::keys("Drag across an object for a fountain fill from its colour to white (Ctrl: radial)"));
             }
             Tool::ContourTool => {
                 ui.weak("Drag outward from an object's edge for outside steps, inward for inside steps");

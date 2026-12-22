@@ -89,7 +89,7 @@ impl App {
             ui.label(egui::RichText::new("Edit").strong());
             egui::Grid::new("opt_edit").num_columns(2).show(ui, |ui| {
                 ui.label("Nudge distance");
-                mm(ui, &mut o.nudge_mm, 0.01, 100.0).on_hover_text("Arrow keys; Shift moves ten times as far, Ctrl a tenth");
+                mm(ui, &mut o.nudge_mm, 0.01, 100.0).on_hover_text(&*crate::ui_style::keys("Arrow keys; Shift moves ten times as far, Ctrl a tenth"));
                 ui.end_row();
                 ui.label("Duplicate offset");
                 mm(ui, &mut o.duplicate_mm, 0.0, 100.0);
@@ -113,7 +113,7 @@ impl App {
             ui.label(egui::RichText::new("Text and workspace").strong());
             ui.checkbox(&mut o.quick_correct, "QuickCorrect as you type");
             ui.checkbox(&mut o.hints, "Object data as hints under the pointer");
-            ui.checkbox(&mut o.wheel_zooms, "Mouse wheel zooms").on_hover_text("Off: the wheel and touchpad scroll the page, Shift+wheel scrolls sideways, Ctrl+wheel or a pinch zooms. On: the wheel zooms about the pointer");
+            ui.checkbox(&mut o.wheel_zooms, "Mouse wheel zooms").on_hover_text(&*crate::ui_style::keys("Off: the wheel and touchpad scroll the page, Shift+wheel scrolls sideways, Ctrl+wheel or a pinch zooms. On: the wheel zooms about the pointer"));
             ui.horizontal(|ui| {
                 ui.label("Save unsaved work for recovery every");
                 ui.add(DragValue::new(&mut o.autosave_secs).range(10..=3600).suffix(" s"));

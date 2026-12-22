@@ -176,7 +176,7 @@ impl App {
         let (mut open, mut run) = (true, false);
         crate::ui_style::window("Script Editor").default_size([560.0, 420.0]).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                run = ui.button("▶ Run").on_hover_text("Ctrl+Enter. The whole run is one undo step").clicked();
+                run = ui.button("▶ Run").on_hover_text(&*crate::ui_style::keys("Ctrl+Enter. The whole run is one undo step")).clicked();
                 if ui.button("Open...").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("Curvexa script", &["rhai"]).pick_file() {
                         src = std::fs::read_to_string(&p).unwrap_or_else(|e| format!("// {e}"));

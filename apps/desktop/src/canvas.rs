@@ -1564,28 +1564,28 @@ impl App {
     fn canvas_menu(&mut self, ui: &mut egui::Ui) {
         let has = !self.sel.is_empty();
         let item = |ui: &mut egui::Ui, on: bool, label: &str| ui.add_enabled(on, egui::Button::new(label)).clicked();
-        if item(ui, has, "Cut            Ctrl+X") {
+        if item(ui, has, &*crate::ui_style::keys("Cut            Ctrl+X")) {
             self.copy();
             self.delete_selection();
         }
-        if item(ui, has, "Copy           Ctrl+C") {
+        if item(ui, has, &*crate::ui_style::keys("Copy           Ctrl+C")) {
             self.copy();
         }
-        if item(ui, true, "Paste          Ctrl+V") {
+        if item(ui, true, &*crate::ui_style::keys("Paste          Ctrl+V")) {
             self.paste();
         }
-        if item(ui, has, "Duplicate      Ctrl+D") {
+        if item(ui, has, &*crate::ui_style::keys("Duplicate      Ctrl+D")) {
             self.duplicate();
         }
         if item(ui, has, "Delete         Del") {
             self.delete_selection();
         }
         ui.separator();
-        if item(ui, self.sel.len() > 1, "Group          Ctrl+G") {
+        if item(ui, self.sel.len() > 1, &*crate::ui_style::keys("Group          Ctrl+G")) {
             self.group();
         }
         let grouped = self.sel.iter().any(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Group(_))));
-        if item(ui, grouped, "Ungroup        Ctrl+U") {
+        if item(ui, grouped, &*crate::ui_style::keys("Ungroup        Ctrl+U")) {
             self.ungroup();
         }
         if item(ui, has, "Edit Fill...   F11") {
@@ -1594,13 +1594,13 @@ impl App {
         if item(ui, has, "Outline Pen... F12") {
             self.open_pen_dialog();
         }
-        if item(ui, has, "Convert to Curves  Ctrl+Q") {
+        if item(ui, has, &*crate::ui_style::keys("Convert to Curves  Ctrl+Q")) {
             self.to_curves();
         }
         ui.add_enabled_ui(has, |ui| {
             ui.menu_button("Order", |ui| {
                 for (label, what) in [("To Front of Page   Ctrl+Home", 0u8), ("To Back of Page    Ctrl+End", 1), ("Forward One        Ctrl+PgUp", 2), ("Back One           Ctrl+PgDn", 3)] {
-                    if ui.button(label).clicked() {
+                    if ui.button(crate::ui_style::keys(label)).clicked() {
                         self.reorder(what);
                     }
                 }
@@ -1617,7 +1617,7 @@ impl App {
                 self.zoom_to_selection();
             }
         } else {
-            if item(ui, true, "Select All          Ctrl+A") {
+            if item(ui, true, &*crate::ui_style::keys("Select All          Ctrl+A")) {
                 self.sel = self.engine.doc.pages[self.page].inside(Rect::new(-1e9, -1e9, 1e9, 1e9));
             }
             if item(ui, true, "Zoom to Page        Shift+F4") {

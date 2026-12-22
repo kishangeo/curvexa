@@ -28,6 +28,8 @@ mod options_ui;
 mod encode_ui;
 mod palette_ui;
 mod capture;
+#[cfg(target_os = "macos")]
+mod mac;
 mod objects_ui;
 mod shapes_ui;
 mod text_ui;
@@ -126,7 +128,11 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
-    eframe::run_native(
+    #[cfg(target_os = "macos")]
+    use mac::run;
+    #[cfg(not(target_os = "macos"))]
+    use eframe::run_native as run;
+    run(
         "Curvexa",
         opts,
         Box::new(|cc| {
@@ -320,6 +326,8 @@ pub struct App {
     // Settings kept across documents.
     pub font: String,
     fonts: Vec<String>,
+    /// When "Discard unsaved changes?" was last asked in the status bar.
+    discard_asked: Option<std::time::Instant>,
     clipboard: Vec<curvexa_core::Shape>,
     /// The inks of the document the clipboard came from.
     clipboard_inks: Vec<curvexa_core::Ink>,
@@ -402,6 +410,7 @@ impl Default for App {
             title: String::new(),
             font: "Arial".into(),
             fonts: vec![],
+            discard_asked: None,
             clipboard: vec![],
             clipboard_inks: vec![],
             snap_grid: false,
@@ -737,7 +746,17 @@ impl App {
         })
     }
 
-    fn confirm_discard(&self) -> bool {
+    fn confirm_discard(&mut self) -> bool {
+        // Without zenity Linux shows no question, which reads as "no": the window could never
+        // close. The status bar asks instead, and the same command again within 10 s is a yes.
+        if cfg!(target_os = "linux") && self.dirty() && !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("zenity").exists())) {
+            if self.discard_asked.is_some_and(|t| t.elapsed().as_secs() < 10) {
+                return true;
+            }
+            self.discard_asked = Some(std::time::Instant::now());
+            self.status = "Unsaved changes: do it again to discard them (install zenity to be asked in a window)".into();
+            return false;
+        }
         !self.dirty()
             || rfd::MessageDialog::new()
                 .set_title("Curvexa")
@@ -1789,12 +1808,7 @@ impl App {
     /// File > Revert: the saved file again, after asking.
     fn revert(&mut self) {
         let Some(p) = self.path.clone() else { return };
-        let ok = rfd::MessageDialog::new()
-            .set_title("Revert")
-            .set_description(format!("Discard the changes since {} was saved?", p.display()))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if ok == rfd::MessageDialogResult::Yes {
+        if self.confirm_discard() {
             self.open_path_bg(p);
         }
     }
@@ -2093,14 +2107,14 @@ impl App {
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| tall(ui, |ui| {
-                if ui.button("New        Ctrl+N").clicked() && self.confirm_discard() {
+                if ui.button(&*crate::ui_style::keys("New        Ctrl+N")).clicked() && self.confirm_discard() {
                     self.reset(Document::default(), None);
                 }
-                if ui.button("Open...    Ctrl+O").clicked() {
+                if ui.button(&*crate::ui_style::keys("Open...    Ctrl+O")).clicked() {
                     self.open_dialog();
                 }
                 self.recent_menu(ui);
-                if ui.button("Save       Ctrl+S").clicked() {
+                if ui.button(&*crate::ui_style::keys("Save       Ctrl+S")).clicked() {
                     self.save(false);
                 }
                 if ui.button("Save As...").clicked() {
@@ -2110,10 +2124,10 @@ impl App {
                     self.revert();
                 }
                 ui.separator();
-                if ui.button("Import...  Ctrl+I").clicked() {
+                if ui.button(&*crate::ui_style::keys("Import...  Ctrl+I")).clicked() {
                     self.import_dialog();
                 }
-                if ui.button("Export...  Ctrl+E").on_hover_text("PDF, PNG, SVG, EPS, AI, DXF, CDR and more: pick the type in the save dialog").clicked() {
+                if ui.button(&*crate::ui_style::keys("Export...  Ctrl+E")).on_hover_text("PDF, PNG, SVG, EPS, AI, DXF, CDR and more: pick the type in the save dialog").clicked() {
                     self.export_any();
                 }
                 ui.menu_button("Export As", |ui| {
@@ -2151,24 +2165,24 @@ impl App {
                 }
             }));
             ui.menu_button("Edit", |ui| {
-                if ui.add_enabled(self.engine.can_undo(), egui::Button::new("Undo      Ctrl+Z")).clicked() {
+                if ui.add_enabled(self.engine.can_undo(), egui::Button::new(&*crate::ui_style::keys("Undo      Ctrl+Z"))).clicked() {
                     self.engine.undo();
                 }
-                if ui.add_enabled(self.engine.can_redo(), egui::Button::new("Redo      Ctrl+Y")).clicked() {
+                if ui.add_enabled(self.engine.can_redo(), egui::Button::new(&*crate::ui_style::keys("Redo      Ctrl+Y"))).clicked() {
                     self.engine.redo();
                 }
                 ui.separator();
-                if ui.button("Cut       Ctrl+X").clicked() {
+                if ui.button(&*crate::ui_style::keys("Cut       Ctrl+X")).clicked() {
                     self.copy();
                     self.delete_selection();
                 }
-                if ui.button("Copy      Ctrl+C").clicked() {
+                if ui.button(&*crate::ui_style::keys("Copy      Ctrl+C")).clicked() {
                     self.copy();
                 }
-                if ui.add_enabled(!self.clipboard.is_empty(), egui::Button::new("Paste     Ctrl+V")).clicked() {
+                if ui.add_enabled(!self.clipboard.is_empty(), egui::Button::new(&*crate::ui_style::keys("Paste     Ctrl+V"))).clicked() {
                     self.paste();
                 }
-                if ui.button("Duplicate Ctrl+D").clicked() {
+                if ui.button(&*crate::ui_style::keys("Duplicate Ctrl+D")).clicked() {
                     self.duplicate();
                 }
                 if ui.button("Delete    Del").clicked() {
@@ -2183,13 +2197,13 @@ impl App {
                     self.sorter.open = true;
                     ui.close();
                 }
-                if ui.button("Zoom In          Ctrl++").clicked() {
+                if ui.button(&*crate::ui_style::keys("Zoom In          Ctrl++")).clicked() {
                     self.zoom_centre(1.25);
                 }
-                if ui.button("Zoom Out         Ctrl+-").clicked() {
+                if ui.button(&*crate::ui_style::keys("Zoom Out         Ctrl+-")).clicked() {
                     self.zoom_centre(0.8);
                 }
-                if ui.button("Actual Size       Ctrl+0").clicked() {
+                if ui.button(&*crate::ui_style::keys("Actual Size       Ctrl+0")).clicked() {
                     self.zoom_centre(crate::canvas::ACTUAL_ZOOM / self.zoom);
                 }
                 if ui.button("Zoom to Page      Shift+F4").clicked() {
@@ -2266,10 +2280,10 @@ impl App {
                     self.open_pen_dialog();
                 }
                 ui.separator();
-                if ui.button("Group               Ctrl+G").clicked() {
+                if ui.button(&*crate::ui_style::keys("Group               Ctrl+G")).clicked() {
                     self.group();
                 }
-                if ui.button("Ungroup             Ctrl+U").clicked() {
+                if ui.button(&*crate::ui_style::keys("Ungroup             Ctrl+U")).clicked() {
                     self.ungroup();
                 }
                 if ui.button("Ungroup All").on_hover_text("Ungroups the selection and every group inside it").clicked() {
@@ -2281,10 +2295,10 @@ impl App {
                         self.ungroup();
                     }
                 }
-                if ui.button("Combine             Ctrl+L").clicked() {
+                if ui.button(&*crate::ui_style::keys("Combine             Ctrl+L")).clicked() {
                     self.combine();
                 }
-                if ui.button("Break Apart         Ctrl+K").clicked() {
+                if ui.button(&*crate::ui_style::keys("Break Apart         Ctrl+K")).clicked() {
                     self.break_apart();
                 }
                 ui.menu_button("Cutting", |ui| self.cutting_menu(ui));
@@ -2400,7 +2414,7 @@ impl App {
                     let cmds = images.iter().map(|&(id, _)| Command::SetOverprint { id, fill: on, line: false }).collect();
                     self.apply(Command::Batch(cmds));
                 }
-                if ui.button("Convert to Curves   Ctrl+Q").clicked() {
+                if ui.button(&*crate::ui_style::keys("Convert to Curves   Ctrl+Q")).clicked() {
                     self.to_curves();
                 }
                 if ui.button("Convert All to Curves").on_hover_text("Every rectangle, ellipse, polygon and text in the document, inside groups and PowerClips too").clicked() {
@@ -2584,7 +2598,7 @@ impl App {
             });
             ui.menu_button("Window", |ui| self.window_menu(ui));
             ui.menu_button("Help", |ui| {
-                if ui.button("Command Palette       Ctrl+Shift+P").on_hover_text("Find any command, tool or window by typing part of its name").clicked() {
+                if ui.button(&*crate::ui_style::keys("Command Palette       Ctrl+Shift+P")).on_hover_text("Find any command, tool or window by typing part of its name").clicked() {
                     self.palette.open = true;
                 }
                 if ui.button("Keyboard Shortcuts...").clicked() {
@@ -2696,7 +2710,7 @@ impl App {
             self.fills.shades = Some((col, rect.left_top() - egui::vec2(6.0, 0.0)));
         }
         let double = resp.double_clicked();
-        let resp = resp.on_hover_text(format!("{hover}\nLeft click: fill (or the selected characters), right click: outline\nCtrl+click: mix a little of it in\nPress and hold: shades of this colour"));
+        let resp = resp.on_hover_text(format!("{hover}\nLeft click: fill (or the selected characters), right click: outline\n{}+click: mix a little of it in\nPress and hold: shades of this colour", ui_style::keys("Ctrl")));
         // Ctrl+click mixes a tenth of the colour into what is there, as in CorelDRAW.
         let mix = ui.input(|i| i.modifiers.command);
         if resp.clicked() && self.fills.shades.is_none() {
@@ -3546,7 +3560,7 @@ impl App {
                 };
                 if !hint.is_empty() {
                     sep(ui);
-                    brief(ui, hint.into());
+                    brief(ui, ui_style::keys(hint));
                 }
             }
             // Live preflight, as CorelDRAW's status-bar warning: rerun once a second.
@@ -3666,6 +3680,33 @@ impl eframe::App for App {
         }
     }
 
+    /// What must happen even while the window is minimised, when nothing is drawn and `ui` is
+    /// not called: closing (it asks about unsaved work) and a screen capture falling due.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        {
+            let (file, quit) = mac::asked(ctx, self.dirty());
+            if let Some(p) = file.filter(|_| self.confirm_discard()) {
+                self.files.welcome = false;
+                self.open_path_bg(p);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            if quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        self.capture_due(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.updates.closing || self.confirm_discard() {
+                // A normal close: no recovery needed next time.
+                files_ui::closing();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ui_style::set_centre(ctx.content_rect().center());
@@ -3709,14 +3750,6 @@ impl eframe::App for App {
             }
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.updates.closing || self.confirm_discard() {
-                // A normal close: no recovery needed next time.
-                files_ui::closing();
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
-        }
         let name = self.path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
         let title = format!("{}{name} - Curvexa", if self.dirty() { "*" } else { "" });
         if title != self.title {

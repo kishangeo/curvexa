@@ -88,10 +88,7 @@ fn local_now() -> String {
         format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
     }
     #[cfg(not(windows))]
-    {
-        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        format!("{} UTC (s since 1970)", s)
-    }
+    std::process::Command::new("date").arg("+%Y-%m-%d %H:%M").output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 pub fn hms(secs: u64) -> String {
@@ -152,10 +149,7 @@ impl Timer {
 impl App {
     pub fn wizards_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("Calendar Wizard...").on_hover_text("A month or a whole year as editable objects").clicked() {
-            #[cfg(windows)]
-            let y = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wYear as i32;
-            #[cfg(not(windows))]
-            let y = 2026;
+            let y = local_now().get(..4).and_then(|y| y.parse().ok()).unwrap_or(2026);
             self.extras.calendar = Some((y, 0, true, false, true));
         }
         if ui.button("Colour Chart Creator...").on_hover_text("A swatch chart of the current palette, each labelled with its values").clicked() {

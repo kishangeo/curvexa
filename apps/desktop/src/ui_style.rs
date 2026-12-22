@@ -577,7 +577,7 @@ impl App {
     pub fn toolbox_ui(&mut self, ui: &mut egui::Ui) {
         let shown = self.view.workspace.toolbox();
         let cur = self.shown_tool();
-        let tip = |t: Tool| crate::TOOLS.iter().find(|s| s.0 == t).map_or("", |s| s.2);
+        let tip = |t: Tool| keys(crate::TOOLS.iter().find(|s| s.0 == t).map_or("", |s| s.2));
         let label = |t: Tool| crate::TOOLS.iter().find(|s| s.0 == t).map_or("", |s| s.1);
         ui.add_space(6.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
@@ -714,4 +714,14 @@ pub fn set_centre(p: egui::Pos2) {
 pub fn window(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
     let c = CENTRE.lock().map(|c| *c).unwrap_or(egui::pos2(640.0, 400.0));
     egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER).default_pos(c)
+}
+
+/// A label with its shortcut the way this system writes it: on a Mac Ctrl is Cmd, and the
+/// two commands on Ctrl+Q use Alt, since Cmd+Q quits and Cmd+Shift+Q logs out there.
+pub fn keys(s: &str) -> String {
+    if cfg!(target_os = "macos") {
+        s.replace("Ctrl+Shift+Q", "Alt+Shift+Q").replace("Ctrl+Q", "Alt+Q").replace("Ctrl", "Cmd")
+    } else {
+        s.to_string()
+    }
 }

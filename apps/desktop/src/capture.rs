@@ -42,7 +42,22 @@ pub fn screen() -> Result<Vec<u8>, String> {
 
 #[cfg(not(windows))]
 pub fn screen() -> Result<Vec<u8>, String> {
-    Err("screen capture is only built for Windows so far".into())
+    // The system's own screenshot program; on Linux the first of the usual ones that works.
+    let file = std::env::temp_dir().join(format!("curvexa-screen-{}.png", std::process::id()));
+    let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("screencapture", &["-x", "-t", "png"])]
+    } else {
+        &[("gnome-screenshot", &["-f"]), ("spectacle", &["-b", "-n", "-f", "-o"]), ("grim", &[]), ("scrot", &["-o"]), ("import", &["-window", "root"])]
+    };
+    for (tool, args) in tools {
+        let done = std::process::Command::new(tool).args(*args).arg(&file).output().is_ok_and(|o| o.status.success());
+        let png = std::fs::read(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        if done && !png.is_empty() {
+            return Ok(png);
+        }
+    }
+    Err(if cfg!(target_os = "macos") { "allow Curvexa under System Settings > Privacy & Security > Screen Recording" } else { "install gnome-screenshot, spectacle, grim or scrot" }.into())
 }
 
 /// The colour of the screen pixel under the mouse, wherever it is (Edit Fill's eyedropper).

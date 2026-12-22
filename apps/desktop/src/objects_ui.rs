@@ -99,7 +99,7 @@ impl App {
     pub fn order_menu(&mut self, ui: &mut egui::Ui) {
         let has = !self.sel.is_empty();
         for (label, what) in [("To Front of Page    Ctrl+Home", 0), ("To Back of Page     Ctrl+End", 1), ("Forward One         Ctrl+PgUp", 2), ("Back One            Ctrl+PgDn", 3)] {
-            if ui.add_enabled(has, egui::Button::new(label)).clicked() {
+            if ui.add_enabled(has, egui::Button::new(crate::ui_style::keys(label))).clicked() {
                 self.reorder(what);
             }
         }

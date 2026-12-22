@@ -1037,12 +1037,17 @@ dependencies = [
  "curvexa-trace",
  "eframe",
  "embed-resource",
+ "encoding_rs",
  "kurbo",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rfd",
  "serde",
  "serde_json",
  "tiny-skia 0.12.0",
  "windows",
+ "winit",
 ]
 
 [[package]]

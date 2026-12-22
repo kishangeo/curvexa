@@ -165,7 +165,7 @@ impl App {
     }
 
     pub fn edit_menu_more(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Repeat    Ctrl+R").on_hover_text("The last change again, on the selected objects").clicked() {
+        if ui.button(&*crate::ui_style::keys("Repeat    Ctrl+R")).on_hover_text("The last change again, on the selected objects").clicked() {
             self.repeat();
         }
         if ui.button("Undo History...").clicked() {
@@ -192,7 +192,7 @@ impl App {
             if ui.button("Text").clicked() {
                 self.sel = first_text(&self.engine.doc, &all);
             }
-            if ui.button("Nodes").on_hover_text("Every node of the selected curves, with the Shape tool (Ctrl+A while it is in use)").clicked() {
+            if ui.button("Nodes").on_hover_text(&*crate::ui_style::keys("Every node of the selected curves, with the Shape tool (Ctrl+A while it is in use)")).clicked() {
                 self.set_tool(Tool::Shape);
                 self.select_all_nodes();
             }
@@ -200,7 +200,7 @@ impl App {
                 self.sel = all.iter().copied().filter(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Path(_)))).collect();
             }
         });
-        if ui.button("Find and Replace...  Ctrl+F").clicked() {
+        if ui.button(&*crate::ui_style::keys("Find and Replace...  Ctrl+F")).clicked() {
             self.open_find();
         }
         ui.menu_button("Find Preset", |ui| {
@@ -223,7 +223,7 @@ impl App {
     }
 
     pub fn object_menu_more(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Convert Outline to Object  Ctrl+Shift+Q")).on_hover_text("Each outline becomes a filled shape of its own, so it scales and cuts as artwork").clicked() {
+        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new(&*crate::ui_style::keys("Convert Outline to Object  Ctrl+Shift+Q"))).on_hover_text("Each outline becomes a filled shape of its own, so it scales and cuts as artwork").clicked() {
             self.outline_to_object();
         }
         ui.horizontal(|ui| {
@@ -1180,7 +1180,7 @@ impl App {
                 if ui.button("Ignore All").on_hover_text("Until Curvexa closes").clicked() {
                     action = Some(Err("ignore"));
                 }
-                if ui.button("Add to Dictionary").on_hover_text("Adds the word to your Windows dictionary, used by other programs too").clicked() {
+                if ui.button("Add to Dictionary").on_hover_text("Adds the word to your own dictionary, used by other programs too").clicked() {
                     action = Some(Err("add"));
                 }
             });

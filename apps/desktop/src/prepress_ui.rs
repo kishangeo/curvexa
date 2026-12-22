@@ -222,7 +222,7 @@ impl App {
         if ui.button("Print Preview").on_hover_text("Opens the press PDF in your PDF viewer").clicked() {
             self.print(false);
         }
-        if ui.button("Print...        Ctrl+P").on_hover_text("Prints through your PDF viewer").clicked() {
+        if ui.button(&*crate::ui_style::keys("Print...        Ctrl+P")).on_hover_text("Prints through your PDF viewer").clicked() {
             self.print(true);
         }
     }

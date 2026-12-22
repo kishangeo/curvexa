@@ -45,28 +45,24 @@ fn to_1252(s: &str) -> Option<Vec<u8>> {
 }
 
 fn from_page(bytes: &[u8], page: u32) -> Option<String> {
-    if page == 65001 {
-        return String::from_utf8(bytes.to_vec()).ok();
-    }
-    #[cfg(windows)]
-    {
-        use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
-        if bytes.is_empty() {
-            return Some(String::new());
-        }
-        let n = unsafe { MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
-        if n <= 0 {
-            return None;
-        }
-        let mut wide = vec![0u16; n as usize];
-        unsafe { MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut wide)) };
-        String::from_utf16(&wide).ok()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (bytes, page);
-        None
-    }
+    use encoding_rs::*;
+    let e = match page {
+        65001 => return String::from_utf8(bytes.to_vec()).ok(),
+        1250 => WINDOWS_1250,
+        1251 => WINDOWS_1251,
+        1252 => WINDOWS_1252,
+        1253 => WINDOWS_1253,
+        1254 => WINDOWS_1254,
+        1255 => WINDOWS_1255,
+        1256 => WINDOWS_1256,
+        1257 => WINDOWS_1257,
+        932 => SHIFT_JIS,
+        936 => GBK,
+        949 => EUC_KR,
+        950 => BIG5,
+        _ => return None,
+    };
+    Some(e.decode_without_bom_handling(bytes).0.into_owned())
 }
 
 impl App {
@@ -129,7 +125,6 @@ mod tests {
         // "café" saved as UTF-8 and opened as Western European.
         assert_eq!(reencode("cafÃ©", 65001).as_deref(), Some("café"));
         // Russian "Мир" saved in Windows 1251 and opened as Western European.
-        #[cfg(windows)]
         assert_eq!(reencode("Ìèð", 1251).as_deref(), Some("Мир"));
         assert!(reencode("Мир", 1251).is_none());
     }

@@ -184,7 +184,7 @@ impl App {
         if ui.add_enabled(has_code, egui::Button::new("Validate Barcode")).on_hover_text("Checks the selected barcode's data, bar width, quiet zones and colour").clicked() {
             self.validate_barcode();
         }
-        if ui.button("Options...    Ctrl+J").clicked() {
+        if ui.button(&*crate::ui_style::keys("Options...    Ctrl+J")).clicked() {
             self.options_open = true;
         }
         ui.separator();
@@ -216,7 +216,7 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             self.extras.capture_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(2000));
         }
-        if ui.add_enabled(self.extras.scan.is_none(), egui::Button::new("Acquire Image (scanner or camera)...")).on_hover_text("Windows' own scanning dialog (WIA)").clicked() {
+        if cfg!(windows) && ui.add_enabled(self.extras.scan.is_none(), egui::Button::new("Acquire Image (scanner or camera)...")).on_hover_text("Windows' own scanning dialog (WIA)").clicked() {
             self.start_scan();
         }
     }
@@ -264,8 +264,8 @@ impl App {
         }
     }
 
-    pub fn extras_windows(&mut self, ctx: &egui::Context) {
-        // A screen capture or scan finishing.
+    /// Takes the screen once Curvexa has stepped aside, then comes back.
+    pub fn capture_due(&mut self, ctx: &egui::Context) {
         if let Some(at) = self.extras.capture_at {
             if std::time::Instant::now() >= at {
                 self.extras.capture_at = None;
@@ -279,6 +279,10 @@ impl App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
+    }
+
+    pub fn extras_windows(&mut self, ctx: &egui::Context) {
+        // A scan finishing.
         if let Some(slot) = &self.extras.scan {
             let done = slot.lock().unwrap().take();
             match done {

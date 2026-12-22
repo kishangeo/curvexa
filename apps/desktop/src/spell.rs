@@ -1,6 +1,6 @@
-//! Spell checking through Windows' own spell checker (ISpellChecker), in the
-//! user's language, so Curvexa ships no dictionaries. Elsewhere it reports
-//! that spell checking is not available.
+//! Spell checking through the system's own spell checker, in the user's language, so
+//! Curvexa ships no dictionaries: ISpellChecker on Windows, NSSpellChecker on macOS,
+//! and hunspell or aspell on Linux.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 /// A word the checker flags, by character index into the checked text.
@@ -108,21 +108,144 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 mod imp {
     use super::Miss;
-    const NONE: &str = "spell checking uses the Windows spell checker and is not available on this system";
+    use objc2_app_kit::NSSpellChecker;
+    use objc2_foundation::{NSRange, NSString};
+
+    /// Ignored words are kept under this document tag until Curvexa closes.
+    const TAG: isize = 1;
+
     pub fn language() -> Result<String, String> {
-        Err(NONE.into())
+        Ok(NSSpellChecker::sharedSpellChecker().language().to_string())
     }
-    pub fn check(_: &str) -> Result<Vec<Miss>, String> {
-        Err(NONE.into())
+
+    pub fn check(text: &str) -> Result<Vec<Miss>, String> {
+        let checker = NSSpellChecker::sharedSpellChecker();
+        // Asking for the languages starts the system's spelling service: the first check finds
+        // nothing without it. Naming the language stops it guessing one from a short text.
+        let _ = checker.availableLanguages();
+        let lang = checker.language();
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let chars = |to: usize| String::from_utf16_lossy(&wide[..to]).chars().count();
+        let s = NSString::from_str(text);
+        let (mut out, mut at) = (vec![], 0);
+        while at < wide.len() {
+            // SAFETY: the word count may be null.
+            let r = unsafe { checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount(&s, at as isize, Some(&lang), false, TAG, std::ptr::null_mut()) };
+            let end = r.location.saturating_add(r.length);
+            if r.length == 0 || end > wide.len() {
+                break;
+            }
+            let guesses = checker.guessesForWordRange_inString_language_inSpellDocumentWithTag(NSRange::new(r.location, r.length), &s, Some(&lang), TAG);
+            let suggestions = guesses.map_or(vec![], |g| g.iter().take(6).map(|w| w.to_string()).collect());
+            let start = chars(r.location);
+            out.push(Miss { start, len: chars(end) - start, word: String::from_utf16_lossy(&wide[r.location..end]), suggestions, delete: false });
+            at = end;
+        }
+        Ok(out)
     }
-    pub fn add(_: &str) -> Result<(), String> {
-        Err(NONE.into())
+
+    pub fn add(word: &str) -> Result<(), String> {
+        NSSpellChecker::sharedSpellChecker().learnWord(&NSString::from_str(word));
+        Ok(())
     }
-    pub fn ignore(_: &str) -> Result<(), String> {
-        Err(NONE.into())
+
+    pub fn ignore(word: &str) -> Result<(), String> {
+        NSSpellChecker::sharedSpellChecker().ignoreWord_inSpellDocumentWithTag(&NSString::from_str(word), TAG);
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod imp {
+    use super::Miss;
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    static CHECKER: OnceLock<Option<(&str, String)>> = OnceLock::new();
+    static IGNORED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+    /// Runs the checker in the "pipe" mode hunspell and aspell share (`-a`) on `input`.
+    fn pipe(tool: &str, lang: &str, input: String) -> Option<String> {
+        let utf8: &[&str] = if tool == "aspell" { &["--encoding=utf-8"] } else { &["-i", "UTF-8"] };
+        let mut p = Command::new(tool).args(["-a", "-d", lang]).args(utf8).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut stdin = p.stdin.take()?;
+        // Written beside the reading, so a long text cannot fill both pipes and stop.
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = p.wait_with_output().ok()?;
+        let _ = writer.join();
+        let s = String::from_utf8_lossy(&out.stdout).into_owned();
+        s.starts_with("@(#)").then_some(s)
+    }
+
+    /// The first checker with a dictionary for the user's language, else for English.
+    fn open() -> Result<(&'static str, &'static str), String> {
+        let c = CHECKER.get_or_init(|| {
+            let user = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.is_empty()).unwrap_or_default();
+            let user = user.split(['.', '@']).next().unwrap_or("").to_string();
+            [user.as_str(), "en_US", "en_GB"].into_iter().filter(|l| l.len() > 1 && *l != "POSIX").find_map(|l| ["hunspell", "aspell"].into_iter().find(|t| pipe(t, l, String::new()).is_some()).map(|t| (t, l.to_string())))
+        });
+        c.as_ref().map(|(t, l)| (*t, l.as_str())).ok_or("install hunspell (or aspell) and a dictionary, for example hunspell-en-us, to check spelling".into())
+    }
+
+    pub fn language() -> Result<String, String> {
+        open().map(|(_, l)| l.to_string())
+    }
+
+    pub fn check(text: &str) -> Result<Vec<Miss>, String> {
+        let (tool, lang) = open()?;
+        // One word per line ("^" marks it as text, not a command): one answer each, a blank line after.
+        let words = words(text);
+        let input: String = words.iter().map(|(_, w)| format!("^{w}\n")).collect();
+        let reply = pipe(tool, lang, input).ok_or("the spell checker did not answer")?;
+        let ignored = IGNORED.lock().unwrap();
+        let mut out = vec![];
+        let mut at = 0;
+        for line in reply.lines().skip(1) {
+            if line.is_empty() {
+                at += 1;
+                continue;
+            }
+            let Some((start, word)) = words.get(at) else { break };
+            if !line.starts_with(['&', '#', '?']) || ignored.as_ref().is_some_and(|i| i.contains(word)) || out.last().is_some_and(|m: &Miss| m.start == *start) {
+                continue;
+            }
+            let suggestions = line.split_once(": ").map_or(vec![], |(_, s)| s.split(", ").take(6).map(str::to_string).collect());
+            out.push(Miss { start: *start, len: word.chars().count(), word: word.clone(), suggestions, delete: false });
+        }
+        Ok(out)
+    }
+
+    /// The words of a text (letters, with apostrophes inside), each with its character index.
+    fn words(text: &str) -> Vec<(usize, String)> {
+        let c: Vec<char> = text.chars().collect();
+        let mut out = vec![];
+        let mut i = 0;
+        while i < c.len() {
+            let from = i;
+            while i < c.len() && (c[i].is_alphanumeric() || (matches!(c[i], '\'' | '\u{2019}') && i > from && c.get(i + 1).is_some_and(|n| n.is_alphabetic()))) {
+                i += 1;
+            }
+            if i > from && !c[from..i].iter().any(|c| c.is_numeric()) {
+                out.push((from, c[from..i].iter().collect()));
+            }
+            i = i.max(from + 1);
+        }
+        out
+    }
+
+    pub fn add(word: &str) -> Result<(), String> {
+        let (tool, lang) = open()?;
+        pipe(tool, lang, format!("*{word}\n#\n")).map(drop).ok_or("the spell checker did not answer".into())
+    }
+
+    pub fn ignore(word: &str) -> Result<(), String> {
+        IGNORED.lock().unwrap().get_or_insert_default().insert(word.to_string());
+        Ok(())
     }
 }
 
@@ -200,15 +323,20 @@ mod grammar_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn flags_a_misspelling_with_suggestions() {
-        let Ok(lang) = super::language() else { return eprintln!("no Windows dictionary; skipped") };
+        let Ok(lang) = super::language() else { return eprintln!("no dictionary; skipped") };
         let m = super::check("The meteorite fell on teh ice.").unwrap();
         let miss = m.iter().find(|m| m.word == "teh").unwrap_or_else(|| panic!("{lang}: {m:?}"));
         assert_eq!((miss.start, miss.len), (22, 3));
         assert!(miss.suggestions.iter().any(|s| s == "the"), "{:?}", miss.suggestions);
         assert!(super::check("Iron meteorites contain nickel.").unwrap().is_empty());
+        // Two on two lines, past an accent: each at its own place.
+        let m = super::check("The caf\u{E9} on teh corner,\nand teh other, isn't open.").unwrap();
+        let at: Vec<usize> = m.iter().filter(|m| m.word == "teh").map(|m| m.start).collect();
+        assert_eq!(at, vec![12, 28], "{m:?}");
+        assert!(!m.iter().any(|m| m.word.starts_with("isn")), "{m:?}");
     }
 }
