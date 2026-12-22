@@ -3561,11 +3561,13 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         // A message stays 8 seconds after it last changed, then makes way for the tool hints
-        // (the typing note stays while text is being typed).
+        // (the typing note stays while text is being typed). Something that went wrong shows in red
+        // and stays a minute.
         let now = ui.input(|i| i.time);
+        let wrong = self.status.contains("ould not") || self.status.contains(" failed");
         if self.status != self.status_seen.0 {
             self.status_seen = (self.status.clone(), now);
-        } else if !self.status.is_empty() && self.text_edit.is_none() && now - self.status_seen.1 > 8.0 {
+        } else if !self.status.is_empty() && self.text_edit.is_none() && now - self.status_seen.1 > if wrong { 60.0 } else { 8.0 } {
             self.status.clear();
             self.status_seen.0.clear();
         }
@@ -3606,14 +3608,15 @@ impl App {
             }
             // Messages and hints give way to the print check and the fill and outline at the right.
             let room = ui.available_width() - 500.0;
-            let brief = |ui: &mut egui::Ui, t: String| {
+            let brief = |ui: &mut egui::Ui, t: egui::RichText| {
                 if room > 60.0 {
-                    ui.allocate_ui(Vec2::new(room, 16.0), |ui| ui.add(egui::Label::new(small(t)).truncate()));
+                    ui.allocate_ui(Vec2::new(room, 16.0), |ui| ui.add(egui::Label::new(t).truncate()));
                 }
             };
             if !self.status.is_empty() {
                 sep(ui);
-                brief(ui, self.status.clone());
+                let t = small(self.status.clone());
+                brief(ui, if wrong { t.color(Color32::from_rgb(0xFF, 0x7A, 0x70)) } else { t });
             } else {
                 // What the modifier keys do with this tool, as CorelDRAW's status bar hints.
                 use canvas::Tool as T;
@@ -3630,7 +3633,7 @@ impl App {
                 };
                 if !hint.is_empty() {
                     sep(ui);
-                    brief(ui, ui_style::keys(hint));
+                    brief(ui, small(ui_style::keys(hint)));
                 }
             }
             // Live preflight, as CorelDRAW's status-bar warning: rerun once a second.

@@ -1195,9 +1195,9 @@ pub fn read_cvx(bytes: &[u8]) -> Result<Document, String> {
 fn cvx(bytes: &[u8]) -> Result<Document, String> {
     if bytes.starts_with(b"PK\x03\x04") {
         use std::io::Read as _;
-        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a Curvexa file: {e}"))?;
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("the file is damaged or incomplete ({e})"))?;
         let mut s = String::new();
-        z.by_name("document.json").map_err(|e| format!("not a Curvexa file: {e}"))?.read_to_string(&mut s).map_err(|e| e.to_string())?;
+        z.by_name("document.json").map_err(|e| format!("the file is damaged or incomplete ({e})"))?.read_to_string(&mut s).map_err(|e| e.to_string())?;
         return Document::from_json(&s);
     }
     Document::from_json(&String::from_utf8_lossy(bytes))
