@@ -2,6 +2,8 @@
 # Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 #
 # Store:     .\packaging\msix\build-msix.ps1      (the defaults below are Curvexa's Partner Center identity)
+# ARM64:     add -Arch arm64 on a Windows on ARM machine (the "windows-arm" GitHub workflow does this)
+# Bundle:    .\packaging\msix\build-msix.ps1 -Bundle    (joins this version's x64 and arm64 .msix in target\msix)
 # Sideload:  .\packaging\msix\build-msix.ps1 -Sign      (self-signed; trust the .cer once, then install the .msix)
 #
 # makeappx.exe and signtool.exe come from the Windows SDK; when it is not installed they are
@@ -12,6 +14,8 @@ param(
     [string]$IdentityName = "IndianInstituteofTechnolo.Curvexa",
     [string]$Publisher = "CN=0CC56327-9D7A-4136-BA51-0C3FDD52BCAC",
     [string]$PublisherDisplayName = "Indian Institute of Technology Kharagpur, India",
+    [ValidateSet("x64", "arm64")][string]$Arch = "x64",
+    [switch]$Bundle,
     [switch]$Sign,
     [switch]$NoBuild
 )
@@ -25,7 +29,7 @@ if (-not $Version) {
     $Version = "$($m.Matches[0].Groups[1].Value).$($m.Matches[0].Groups[2].Value).$($m.Matches[0].Groups[3].Value).0"
 }
 
-if (-not $NoBuild) {
+if (-not $NoBuild -and -not $Bundle) {
     # Two jobs at a time: more runs this machine out of memory on the large CorelDRAW reader.
     cargo build --release -j 2 -p curvexa
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -54,19 +58,27 @@ function Find-SdkTool([string]$name) {
 }
 
 $out = Join-Path $root "target\msix"
+$makeappx = Find-SdkTool "makeappx.exe"
 $layout = Join-Path $out "layout"
 if (Test-Path $layout) { Remove-Item -Recurse -Force $layout }
+if ($Bundle) {
+    New-Item -ItemType Directory -Force $layout | Out-Null
+    foreach ($a in "x64", "arm64") { Copy-Item (Join-Path $out "Curvexa_$($Version)_$a.msix") $layout }
+    $msix = Join-Path $out "Curvexa_$Version.msixbundle"
+    & $makeappx bundle /d $layout /p $msix /bv $Version /o
+    if ($LASTEXITCODE -ne 0) { throw "makeappx failed" }
+} else {
 New-Item -ItemType Directory -Force "$layout\Assets" | Out-Null
 Copy-Item "target\release\curvexa.exe" $layout
 Copy-Item "packaging\msix\Assets\*" "$layout\Assets"
 $manifest = Get-Content "packaging\msix\AppxManifest.xml" -Raw
-$manifest = $manifest.Replace('$IdentityName$', $IdentityName).Replace('$Publisher$', $Publisher).Replace('$PublisherDisplayName$', $PublisherDisplayName).Replace('$Version$', $Version)
+$manifest = $manifest.Replace('$IdentityName$', $IdentityName).Replace('$Publisher$', $Publisher).Replace('$PublisherDisplayName$', $PublisherDisplayName).Replace('$Version$', $Version).Replace('$Arch$', $Arch)
 [IO.File]::WriteAllText("$layout\AppxManifest.xml", $manifest, (New-Object Text.UTF8Encoding $false))
 
-$msix = Join-Path $out "Curvexa_$($Version)_x64.msix"
-$makeappx = Find-SdkTool "makeappx.exe"
+$msix = Join-Path $out "Curvexa_$($Version)_$Arch.msix"
 & $makeappx pack /d $layout /p $msix /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx failed" }
+}
 
 if ($Sign) {
     # A self-signed certificate whose subject is the manifest's Publisher (sideloading only;

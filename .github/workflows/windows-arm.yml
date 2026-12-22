@@ -1,0 +1,69 @@
+# Builds and tests Curvexa on Windows on ARM and packs its MSIX, for the Microsoft Store
+# bundle (packaging/msix/build-msix.ps1 -Bundle joins it with the x64 package).
+# Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
+name: windows-arm
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_MIN_STACK: "67108864"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msix:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --workspace
+
+      - name: Build
+        run: cargo build --release -p curvexa -p curvexa-cli
+
+      - name: MSIX
+        shell: pwsh
+        run: ./packaging/msix/build-msix.ps1 -NoBuild -Arch arm64
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: curvexa-windows-arm64-msix
+          path: target/msix/*.msix
+          if-no-files-found: error
+
+      - name: Render check
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          target\release\curvexa-cli.exe render packaging\store\demo\poster.cvx shots\render.png
+          if (-not (Test-Path shots\render.png)) { throw "no render" }
+
+      # The machine has no graphics driver: Microsoft's OpenGL Compatibility Pack stands in for one.
+      - name: Launch check
+        shell: pwsh
+        run: |
+          winget install --id 9NQPSL29BFFF --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
+          $env:CURVEXA_SHOT = "$PWD\shots\window.png"
+          $env:CURVEXA_SHOT_SIZE = "1366x768"
+          $p = Start-Process target\release\curvexa.exe -ArgumentList "`"$PWD\packaging\store\demo\poster.cvx`"" -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); "timed out" }
+          Get-Content err.txt, out.txt -ErrorAction SilentlyContinue
+          if (-not (Test-Path shots\window.png)) { throw "no screenshot: Curvexa did not start" }
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: screenshots-windows-arm64
+          path: shots/*
+          if-no-files-found: ignore

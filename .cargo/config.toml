@@ -3,6 +3,11 @@
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-self-contained=yes"]
 
+# Visual C++ builds (the released Windows installer, ARM64): carry the C runtime inside the
+# app, so it starts on a PC without the Visual C++ Redistributable.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [env]
 # rustc needs a bigger stack for the patched TraceDraw copy (third_party) built as a local crate.
 RUST_MIN_STACK = "67108864"
