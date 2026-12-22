@@ -284,6 +284,10 @@ fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Reads an SVG into a one-page document of the drawing's size (px are 1/96 inch).
 pub fn import(src: &str) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(src))
+}
+
+fn read(src: &str) -> Result<(Document, Report), String> {
     let x = roxmltree::Document::parse(src).map_err(|e| format!("not readable SVG: {e}"))?;
     let root = x.root_element();
     if root.tag_name().name() != "svg" {

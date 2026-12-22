@@ -170,7 +170,7 @@ impl Out {
         if sw == 0 || sh == 0 {
             return;
         }
-        let mut part = Vec::with_capacity((sw * sh * 4) as usize);
+        let mut part = Vec::with_capacity(sw as usize * sh as usize * 4);
         for y in sy..sy + sh {
             let row = ((y * w + sx) * 4) as usize;
             part.extend_from_slice(&rgba[row..row + (sw * 4) as usize]);
@@ -244,7 +244,7 @@ fn select(o: Obj, st: &mut State) {
 }
 
 fn utf16(r: &Reader, at: usize, n: usize) -> String {
-    String::from_utf16_lossy(&(0..n).map(|i| r.u16(at + 2 * i)).collect::<Vec<_>>())
+    String::from_utf16_lossy(&(0..n.min(r.b.len())).map(|i| r.u16(at + 2 * i)).collect::<Vec<_>>())
 }
 
 fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
@@ -345,7 +345,7 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 let wide = kind < 85;
                 let n = r.u32(d + 16) as usize;
                 let first = d + 20;
-                let pts: Vec<Point> = (0..n).map(|i| if wide { pt32(first + i * 8) } else { pt16(first + i * 4) }).collect();
+                let pts: Vec<Point> = (0..n.min(r.b.len())).map(|i| if wide { pt32(first + i * 8) } else { pt16(first + i * 4) }).collect();
                 let k = if wide { kind } else { kind - 83 };
                 let p = match k {
                     2 => {
@@ -381,12 +381,12 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
             7 | 8 | 90 | 91 => {
                 let wide = kind < 90;
                 let (polys, count) = (r.u32(d + 16) as usize, r.u32(d + 20) as usize);
-                let counts: Vec<usize> = (0..polys).map(|i| r.u32(d + 24 + i * 4) as usize).collect();
+                let counts: Vec<usize> = (0..polys.min(r.b.len())).map(|i| r.u32(d + 24 + i * 4) as usize).collect();
                 let mut at_pt = d + 24 + polys * 4;
                 let mut all = BezPath::new();
                 let closed = matches!(kind, 8 | 91);
                 for c in counts {
-                    let pts: Vec<Point> = (0..c).map(|i| if wide { pt32(at_pt + i * 8) } else { pt16(at_pt + i * 4) }).collect();
+                    let pts: Vec<Point> = (0..c.min(r.b.len())).map(|i| if wide { pt32(at_pt + i * 8) } else { pt16(at_pt + i * 4) }).collect();
                     at_pt += c * if wide { 8 } else { 4 };
                     poly(&pts, closed).iter().for_each(|e| all.push(e));
                 }
@@ -529,16 +529,16 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
             }
             0x0324 | 0x0325 => {
                 let n = r.i16(d) as usize;
-                let pts: Vec<Point> = (0..n).map(|i| Point::new(r.i16(d + 2 + i * 4) as f64, r.i16(d + 4 + i * 4) as f64)).collect();
+                let pts: Vec<Point> = (0..n.min(r.b.len())).map(|i| Point::new(r.i16(d + 2 + i * 4) as f64, r.i16(d + 4 + i * 4) as f64)).collect();
                 out.emit(&st, poly(&pts, f == 0x0324), f == 0x0324, true);
             }
             0x0538 => {
                 let polys = r.u16(d) as usize;
-                let counts: Vec<usize> = (0..polys).map(|i| r.u16(d + 2 + i * 2) as usize).collect();
+                let counts: Vec<usize> = (0..polys.min(r.b.len())).map(|i| r.u16(d + 2 + i * 2) as usize).collect();
                 let mut p_at = d + 2 + polys * 2;
                 let mut all = BezPath::new();
                 for c in counts {
-                    let pts: Vec<Point> = (0..c).map(|i| Point::new(r.i16(p_at + i * 4) as f64, r.i16(p_at + 2 + i * 4) as f64)).collect();
+                    let pts: Vec<Point> = (0..c.min(r.b.len())).map(|i| Point::new(r.i16(p_at + i * 4) as f64, r.i16(p_at + 2 + i * 4) as f64)).collect();
                     p_at += c * 4;
                     poly(&pts, true).iter().for_each(|e| all.push(e));
                 }
@@ -593,6 +593,10 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
 
 /// Reads an EMF or WMF file into a one-page document sized to the drawing.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     let (shapes, report) = if bytes.len() > 44 && u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) == 0x464D_4520 { import_emf(bytes)? } else { import_wmf(bytes)? };
     if shapes.is_empty() {
         return Err("the metafile has nothing this program can read".into());
@@ -630,6 +634,10 @@ fn decode_dib(header: &[u8], bits: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let (w, h, top_down) = (w as u32, hh.unsigned_abs(), hh < 0);
+    // More pixels than any real picture: a damaged size.
+    if w as u64 * h as u64 > 1 << 28 || bpp > 32 {
+        return None;
+    }
     let pal_at = hsize + if comp == 3 && hsize == 40 { 12 } else { 0 };
     let pal = |i: usize| -> [u8; 4] {
         let o = pal_at + i * 4;
@@ -671,12 +679,12 @@ fn decode_dib(header: &[u8], bits: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, out))
 }
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A WMF built record by record: placeable header (1440 units an inch), a red
     /// brush, a rectangle 1 inch square at (1, 1) inch, and a polyline.
-    fn wmf() -> Vec<u8> {
+    pub fn wmf() -> Vec<u8> {
         let mut b = vec![];
         let w16 = |b: &mut Vec<u8>, v: i16| b.extend(v.to_le_bytes());
         b.extend(0x9AC6_CDD7u32.to_le_bytes());

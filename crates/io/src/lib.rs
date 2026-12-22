@@ -1142,6 +1142,12 @@ mod tests {
 /// Drawing files `load` reads, by extension.
 pub const LOADABLE: [&str; 13] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "vsdx", "psd", "dxf", "svg"];
 
+/// Runs a file reader; one that crashes on a damaged file gives an error, so the drawing
+/// already open is not lost with it.
+pub(crate) fn guarded<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| Err("the file is damaged, or of a kind Curvexa cannot read".into()))
+}
+
 /// Opens any drawing Curvexa reads as a document, with notes on what was
 /// approximated (the reader's summary and first warnings).
 pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
@@ -1183,6 +1189,10 @@ pub fn save_cvx(doc: &Document) -> Vec<u8> {
 
 /// Reads a .cvx file: the ZIP container, or the plain JSON earlier versions wrote.
 pub fn read_cvx(bytes: &[u8]) -> Result<Document, String> {
+    guarded(|| cvx(bytes))
+}
+
+fn cvx(bytes: &[u8]) -> Result<Document, String> {
     if bytes.starts_with(b"PK\x03\x04") {
         use std::io::Read as _;
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a Curvexa file: {e}"))?;
@@ -1254,3 +1264,102 @@ mod cvx_tests {
     }
 }
 
+
+#[cfg(test)]
+mod damaged_tests {
+    use super::*;
+
+    /// A damaged copy of `b`: cut short, or with a few bytes or whole numbers changed.
+    fn damage(b: &[u8], next: &mut impl FnMut() -> usize) -> Vec<u8> {
+        let mut b = b.to_vec();
+        for _ in 0..1 + next() % 4 {
+            if b.is_empty() {
+                break;
+            }
+            let at = next() % b.len();
+            match next() % 8 {
+                0 => b.truncate(at),
+                1 | 2 => b[at] = next() as u8,
+                3 => b[at] ^= 1 << (next() % 8),
+                4 | 5 => {
+                    let v = [[0xff; 4], [0; 4], [0xff, 0xff, 0xff, 0x7f], [0, 0, 0, 0x80]][next() % 4];
+                    b.iter_mut().skip(at).zip(v).for_each(|(b, v)| *b = v);
+                }
+                // A digit of a text format; and a piece repeated.
+                6 => b.iter_mut().skip(at).find(|c| c.is_ascii_digit()).into_iter().for_each(|c| *c = b"0-9.e"[next() % 5]),
+                _ => {
+                    let piece = b[at..(at + 1 + next() % 60).min(b.len())].to_vec();
+                    b.splice(at..at, piece);
+                }
+            }
+        }
+        b
+    }
+
+    /// `b`, a ZIP, with one of its files damaged.
+    fn damage_zip(b: &[u8], next: &mut impl FnMut() -> usize) -> Vec<u8> {
+        use std::io::{Read as _, Write as _};
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(b)).unwrap();
+        let (hit, mut out) = (next() % z.len(), zip::ZipWriter::new(std::io::Cursor::new(vec![])));
+        for i in 0..z.len() {
+            let (mut f, mut data) = (z.by_index(i).unwrap(), vec![]);
+            f.read_to_end(&mut data).unwrap();
+            out.start_file(f.name().unwrap().to_string(), zip::write::SimpleFileOptions::default()).unwrap();
+            out.write_all(&if i == hit { damage(&data, next) } else { data }).unwrap();
+        }
+        out.finish().unwrap().into_inner()
+    }
+
+    /// No damaged file may crash or hang a reader. CURVEXA_DAMAGE=n tries n of each kind.
+    #[test]
+    fn damaged_files_are_refused_not_crashed_on() {
+        let doc = read_cvx(include_bytes!("../../../packaging/store/demo/poster.cvx")).unwrap();
+        type Read = fn(&[u8]) -> Result<Document, String>;
+        let seeds: Vec<(&str, Vec<u8>, Read)> = vec![
+            ("cvx", save_cvx(&doc), |b| read_cvx(b)),
+            ("cdr", cdr_write::export(&doc, cdr_write::DEFAULT_VERSION).0, |b| cdr::import(b).map(|d| d.0)),
+            ("old cdr", include_bytes!("../tests/data/pantone286.cdr").to_vec(), |b| cdr::import(b).map(|d| d.0)),
+            ("cmx", cmx_write::export(&doc).0, |b| cdr::import(b).map(|d| d.0)),
+            ("pdf", to_pdf(&doc), |b| pdf_import::import(b).map(|d| d.0)),
+            ("svg", to_svg(&doc, 0).unwrap().into_bytes(), |b| svg_import::import(&String::from_utf8_lossy(b)).map(|d| d.0)),
+            ("dxf", dxf::to_dxf(&doc, 0, dxf::DEFAULT_VERSION).unwrap(), |b| dxf::import(b).map(|d| d.0)),
+            ("emf", include_bytes!("../tests/data/picture.emf").to_vec(), |b| emf::import(b).map(|d| d.0)),
+            ("emf shapes", include_bytes!("../tests/data/shapes.emf").to_vec(), |b| emf::import(b).map(|d| d.0)),
+            ("wmf", emf::tests::wmf(), |b| emf::import(b).map(|d| d.0)),
+            ("vsdx", vsdx::tests::vsdx(), |b| vsdx::import(b).map(|d| d.0)),
+            ("cgm", cgm::tests::cgm(), |b| cgm::import(b).map(|d| d.0)),
+            ("psd", psd::tests::tiny_psd(), |b| psd::import(b)),
+        ];
+        let tries = std::env::var("CURVEXA_DAMAGE").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
+        let only = std::env::var("CURVEXA_DAMAGE_ONLY").unwrap_or_default();
+        let mut bad = vec![];
+        let mut caught = 0;
+        for (kind, seed, read) in seeds.iter().filter(|s| s.0.contains(&only)) {
+            read(seed).unwrap_or_else(|e| panic!("{kind}, undamaged: {e}"));
+            let mut x = 0x2545_f491_4f6c_dd1du64;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 16) as usize
+            };
+            for n in 0..tries {
+                let b = if seed.starts_with(b"PK") && n % 4 > 0 { damage_zip(seed, &mut next) } else { damage(seed, &mut next) };
+                let t = std::time::Instant::now();
+                let doc = read(&b);
+                if doc.as_ref().is_err_and(|e| e.contains("is damaged, or")) {
+                    caught += 1;
+                }
+                // What was read is drawn too, unless its page is far larger than any paper.
+                let small = |d: &Document| d.pages[0].width.max(d.pages[0].height) < 1e5;
+                if doc.is_ok_and(|d| small(&d) && std::panic::catch_unwind(|| curvexa_render::render_page(&d, 0, 5.0)).is_err()) {
+                    bad.push(format!("{kind} {n}: crashed when drawn"));
+                } else if t.elapsed().as_secs() > 15 {
+                    bad.push(format!("{kind} {n}: took {:?}", t.elapsed()));
+                }
+            }
+        }
+        println!("{caught} crashes caught in the readers");
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}

@@ -1266,6 +1266,13 @@ impl Document {
             return Err(format!("file version {} is newer than this build ({FORMAT_VERSION})", doc.version));
         }
         doc.format = FORMAT.into();
+        // There is always a page to show and a layer to draw on.
+        if doc.pages.is_empty() {
+            return Err("the file has no pages".into());
+        }
+        for p in doc.pages.iter_mut().filter(|p| p.layers.is_empty()) {
+            p.layers.push(Layer::new("Layer 1"));
+        }
         // Files from versions that measured these areas differently.
         shaping::update_text_wrap(&mut doc);
         shaping::update_text_links(&mut doc);

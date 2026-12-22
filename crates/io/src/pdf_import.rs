@@ -143,7 +143,7 @@ impl Interp<'_> {
                     b"DeviceCMYK" => 4,
                     _ => 3,
                 };
-                if bpc != 8 || raw.len() < (w * h * comps) as usize {
+                if bpc != 8 || w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_none_or(|_| raw.len() < (w * h * comps) as usize) {
                     return None;
                 }
                 let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -199,6 +199,10 @@ impl Interp<'_> {
         for op in &ops.operations {
             let a = nums(&op.operands);
             let p = |i: usize| Point::new(a.get(i).copied().unwrap_or(0.0), a.get(i + 1).copied().unwrap_or(0.0));
+            // A path that does not say where it starts.
+            if path.elements().is_empty() && matches!(op.operator.as_str(), "l" | "c" | "v" | "y") {
+                path.move_to(cur);
+            }
             match op.operator.as_str() {
                 "q" => stack.push(gs.clone()),
                 "Q" => gs = stack.pop().unwrap_or_default(),
@@ -244,7 +248,9 @@ impl Interp<'_> {
                     cur = p(2);
                 }
                 "h" => {
-                    path.close_path();
+                    if !path.elements().is_empty() {
+                        path.close_path();
+                    }
                     cur = start;
                 }
                 "re" if a.len() == 4 => {
@@ -256,7 +262,7 @@ impl Interp<'_> {
                 }
                 "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n" => {
                     let o = op.operator.as_str();
-                    if matches!(o, "s" | "b" | "b*") {
+                    if matches!(o, "s" | "b" | "b*") && !path.elements().is_empty() {
                         path.close_path();
                     }
                     let fill = matches!(o, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
@@ -365,6 +371,10 @@ fn op_font(ops: &[lopdf::content::Operation], at: &lopdf::content::Operation) ->
 
 /// Reads a PDF (or a PDF-compatible .ai) into a document, page by page.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     let pdf = lopdf::Document::load_mem(bytes).map_err(|e| format!("not a readable PDF: {e}"))?;
     let mut doc = Document::default();
     doc.pages.clear();

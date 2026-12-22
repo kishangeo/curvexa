@@ -196,6 +196,10 @@ impl Ctx<'_> {
             let rel = row.kind.starts_with("Rel");
             let pt = |x: f64, y: f64| if rel { Point::new(x * w, y * h) } else { Point::new(x, y) };
             let to = pt(c("X"), c("Y"));
+            // A path that does not say where it starts.
+            if p.elements().is_empty() && row.kind.contains("To") && !row.kind.ends_with("MoveTo") {
+                p.move_to(cur);
+            }
             match row.kind.as_str() {
                 "MoveTo" | "RelMoveTo" => {
                     p.move_to(to);
@@ -355,6 +359,10 @@ fn rel_id<'a>(n: Node<'a, 'a>) -> Option<&'a str> {
 
 /// Reads a .vsdx into a document: one page per Visio page.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     let files = read_zip(bytes)?;
     let parse = |name: &str| files.get(name).ok_or(format!("{name} missing")).and_then(|x| roxmltree::Document::parse(x).map_err(|e| e.to_string()));
     // Masters.
@@ -412,7 +420,7 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write;
 
@@ -427,7 +435,7 @@ mod tests {
 
     /// A small .vsdx: a red-filled 2 × 1 in rectangle at (1, 1) in with text, a
     /// circle, a shape from a master (rectangle geometry, blue fill), and a group.
-    fn vsdx() -> Vec<u8> {
+    pub fn vsdx() -> Vec<u8> {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let mut put = |name: &str, body: String| {
             z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();

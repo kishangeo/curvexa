@@ -170,6 +170,10 @@ impl Report {
 
 /// A DXF drawing as a document: one page fitted round the drawing with a 10 mm margin.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     let d = dxf::Drawing::load(&mut std::io::Cursor::new(bytes)).map_err(|e| format!("not a readable DXF: {e}"))?;
     let unit = match d.header.default_drawing_units {
         Units::Inches => 25.4,

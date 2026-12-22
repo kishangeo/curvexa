@@ -47,6 +47,10 @@ impl Report {
 
 /// Reads a .cdr or .cmx file (any CorelDRAW version the reader supports).
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     crate::cdr_write::register_metafile_player();
     let (src, parsed) = tracedraw_cdr::open_bytes(bytes, "import").map_err(|e| e.to_string())?;
     let mut report = Report {

@@ -42,7 +42,7 @@ pub(crate) fn png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 /// A bitmap object of the canvas-sized `rgba` cut to `x0..x1, y0..y1`, placed at that spot.
 fn piece(rgba: &[u8], cw: u32, (x0, y0, x1, y1): (u32, u32, u32, u32), k: f64) -> Option<Shape> {
     let (w, h) = (x1.checked_sub(x0)?.max(1), y1.checked_sub(y0)?.max(1));
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let mut out = Vec::new();
     for y in y0..y0 + h {
         let row = ((y * cw + x0) * 4) as usize;
         out.extend_from_slice(rgba.get(row..row + (w * 4) as usize)?);
@@ -57,6 +57,10 @@ fn piece(rgba: &[u8], cw: u32, (x0, y0, x1, y1): (u32, u32, u32, u32), k: f64) -
 
 /// Reads a .psd into a one-page document the size of the image.
 pub fn import(bytes: &[u8]) -> Result<Document, String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<Document, String> {
     let psd = psd::Psd::from_bytes(bytes).map_err(|e| format!("not a readable Photoshop file: {e}"))?;
     let (cw, ch) = (psd.width(), psd.height());
     let k = 72.0 / resolution(bytes);
@@ -92,12 +96,12 @@ pub fn import(bytes: &[u8]) -> Result<Document, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A minimal layered PSD written by hand: 4 × 2 px at 144 ppi, one layer
     /// covering the right half in red.
-    fn tiny_psd() -> Vec<u8> {
+    pub fn tiny_psd() -> Vec<u8> {
         let mut b = vec![];
         let be16 = |b: &mut Vec<u8>, v: u16| b.extend(v.to_be_bytes());
         let be32 = |b: &mut Vec<u8>, v: u32| b.extend(v.to_be_bytes());

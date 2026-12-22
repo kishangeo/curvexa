@@ -1618,7 +1618,10 @@ impl App {
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
-            Err(_) => self.opening = None,
+            Err(_) => {
+                self.opening = None;
+                self.status = "Could not open the drawing: the file is damaged".into();
+            }
         }
     }
 

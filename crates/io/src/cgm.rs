@@ -220,6 +220,10 @@ fn poly(pts: &[Point], close: bool) -> BezPath {
 
 /// Reads a binary CGM into a document, one page per picture.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes))
+}
+
+fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     let mut st = State::default();
     let mut defaults = st.clone();
     let mut out = Out { shapes: vec![], report: Report::default() };
@@ -497,7 +501,7 @@ fn arc3(p: &mut BezPath, a: Point, m: Point, b: Point) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     struct W(Vec<u8>);
@@ -524,7 +528,7 @@ mod tests {
     /// A metafile written by hand: 16-bit integer VDC, 0.1 mm per unit (metric),
     /// direct colour, absolute widths; a red filled square, a blue line, a green
     /// circle outline and text, in a picture 1000 × 800 units with y up.
-    fn cgm() -> Vec<u8> {
+    pub fn cgm() -> Vec<u8> {
         let mut w = W(vec![]);
         w.cmd(0, 1, &[4, b'T', b'e', b's', b't']);
         w.cmd(0, 3, &[1, b'P']);
