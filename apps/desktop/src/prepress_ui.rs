@@ -235,8 +235,18 @@ impl App {
     /// print (or to show, for a preview).
     // Limitation: printing goes through the system's PDF handler (no printer list, copies or tiling here).
     pub fn print(&mut self, really: bool) {
-        let path = std::env::temp_dir().join(format!("{} (Curvexa print).pdf", self.title_stem()));
-        if let Err(e) = std::fs::write(&path, curvexa_io::to_pdf(&self.engine.doc)) {
+        let pdf = curvexa_io::to_pdf(&self.engine.doc);
+        let mut path = std::env::temp_dir().join(format!("{} (Curvexa print).pdf", self.title_stem()));
+        let mut r = std::fs::write(&path, &pdf);
+        // Some viewers keep the last one locked while it is open: then under another name.
+        for n in 2..20 {
+            if r.is_ok() {
+                break;
+            }
+            path = std::env::temp_dir().join(format!("{} (Curvexa print {n}).pdf", self.title_stem()));
+            r = std::fs::write(&path, &pdf);
+        }
+        if let Err(e) = r {
             self.status = format!("Could not write {}: {e}", path.display());
             return;
         }

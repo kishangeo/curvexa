@@ -298,11 +298,11 @@ pub struct App {
     press: Option<press_ui::PressDialog>,
     /// Live print check: when it last ran (seconds) and what it found.
     preflight_n: (f64, Vec<curvexa_io::press::Issue>),
-    /// A drawing being read on a worker thread.
     /// Quick Trace results from a worker thread: the traces and a status note.
     /// (traces, status note, keep the original bitmaps).
     tracing: Option<std::sync::mpsc::Receiver<(Vec<(curvexa_core::ShapeId, curvexa_core::Shape)>, String, bool)>>,
-    opening: Option<std::sync::mpsc::Receiver<Result<(Document, Option<PathBuf>, String), String>>>,
+    /// A drawing being read on a worker thread, and this one's revision when that began.
+    opening: Option<(std::sync::mpsc::Receiver<Result<(Document, Option<PathBuf>, String), String>>, u64)>,
     /// Press profile, proofing and view mode (kept across documents).
     pub colour: prepress_ui::Colour,
     /// Open prepress dialogs.
@@ -776,6 +776,7 @@ impl App {
         })
     }
 
+    /// Whether the drawing may be replaced or closed: asks to save it first if it has changes.
     fn confirm_discard(&mut self) -> bool {
         // Without zenity Linux shows no question, which reads as "no": the window could never
         // close. The status bar asks instead, and the same command again within 10 s is a yes.
@@ -787,36 +788,57 @@ impl App {
             self.status = "Unsaved changes: do it again to discard them (install zenity to be asked in a window)".into();
             return false;
         }
+        if !self.dirty() {
+            return true;
+        }
+        // Windows shows its own Yes, No and Cancel instead of these names.
+        let (save, drop_it) = ("Save", "Don't Save");
+        let answer = rfd::MessageDialog::new()
+            .set_title("Curvexa")
+            .set_description(format!("Save changes to \"{}\" first?", self.export_name()))
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(save.into(), drop_it.into(), "Cancel".into()))
+            .show();
+        use rfd::MessageDialogResult as R;
+        match answer {
+            R::No => true,
+            R::Custom(c) if c == drop_it => true,
+            R::Yes => self.saved_now(),
+            R::Custom(c) if c == save => self.saved_now(),
+            _ => false,
+        }
+    }
+
+    /// Saves; false if that failed or no name was chosen, so the drawing must stay open.
+    fn saved_now(&mut self) -> bool {
+        self.save(false);
         !self.dirty()
-            || rfd::MessageDialog::new()
-                .set_title("Curvexa")
-                .set_description("Discard unsaved changes?")
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                == rfd::MessageDialogResult::Yes
     }
 
     fn reset(&mut self, doc: Document, path: Option<PathBuf>) {
+        // The last drawing was saved or given up: its backup must not be offered back.
+        files_ui::clear_backup();
+        let options = self.options();
         let old = std::mem::take(self);
         let engine = Engine::new(doc);
         *self = App {
             saved: engine.rev(),
             engine,
             path,
-            font: old.font,
             fonts: old.fonts,
             clipboard: old.clipboard,
-            snap_grid: old.snap_grid,
-            snap_guides: old.snap_guides,
-            snap_objects: old.snap_objects,
-            grid_mm: old.grid_mm,
+            clipboard_inks: old.clipboard_inks,
+            updates: old.updates,
+            scripting: old.scripting,
+            files: old.files.kept(),
             iso_grid: old.iso_grid,
             persp: old.persp.clone(),
             colour: old.colour,
-            edit: edit_ui::EditState { palette: old.edit.palette, smart_guides: old.edit.smart_guides, ..Default::default() },
+            edit: edit_ui::EditState { palette: old.edit.palette, ..Default::default() },
             view: view_ui::ViewState { views: vec![], ..old.view },
             ..App::default()
         };
+        (self.text_tools.rules, self.extras.timer) = (old.text_tools.rules, old.extras.timer);
+        self.set_options(&options);
     }
 
     fn copy(&mut self) {
@@ -1579,15 +1601,21 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(load_opened(&p));
         });
-        self.opening = Some(rx);
+        self.opening = Some((rx, self.engine.rev()));
     }
 
     fn poll_open(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.opening else { return };
+        let Some((rx, rev)) = &self.opening else { return };
+        let changed = self.engine.rev() != *rev;
         match rx.try_recv() {
             Ok(r) => {
                 self.opening = None;
-                self.opened(r);
+                // Drawn on while the other drawing was being read: that work is asked about too.
+                if r.is_ok() && changed && !self.confirm_discard() {
+                    self.status = "Not opened: this drawing was kept".into();
+                } else {
+                    self.opened(r);
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
             Err(_) => self.opening = None,
@@ -1854,10 +1882,7 @@ impl App {
                 None => return,
             },
         };
-        // Write to a temp file and rename, so a failed write never truncates the old file.
-        let tmp = path.with_extension("cvx.tmp");
-        let res = std::fs::write(&tmp, curvexa_io::save_cvx(&self.engine.doc)).and_then(|_| std::fs::rename(&tmp, &path));
-        match res {
+        match files_ui::replace_file(&path, &curvexa_io::save_cvx(&self.engine.doc)) {
             Ok(()) => {
                 self.saved = self.engine.rev();
                 files_ui::clear_backup();
@@ -3885,6 +3910,18 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use curvexa_core::Shape;
+
+    #[test]
+    fn a_new_drawing_keeps_the_settings() {
+        let mut app = App::default();
+        (app.nudge, app.wheel_zooms, app.autosave_secs, app.text_tools.quick, app.extras.hints) = (9.0, true, 300, false, false);
+        app.clipboard_inks = vec![curvexa_core::Ink { id: 3, name: "Gold".into(), cmyk: [0.0; 4] }];
+        app.text_tools.rules = vec![("a".into(), "b".into())];
+        app.reset(Document::default(), None);
+        assert!((app.nudge - 9.0).abs() < 1e-9 && app.wheel_zooms && app.autosave_secs == 300 && !app.text_tools.quick && !app.extras.hints);
+        assert_eq!((app.clipboard_inks.len(), app.text_tools.rules.len()), (1, 1));
+        assert!(!app.dirty());
+    }
 
     #[test]
     fn saved_names_get_their_ending() {

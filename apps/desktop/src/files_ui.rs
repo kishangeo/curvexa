@@ -77,16 +77,71 @@ pub fn backup_file() -> Option<PathBuf> {
     app_dir(&format!("autosave-{}.cvx", std::process::id()))
 }
 
-/// A backup another window left behind. A running window refreshes its own every
-/// `autosave_secs`, so one not touched for three intervals (at least 3 minutes) is orphaned.
-fn orphaned_backup(autosave_secs: u64) -> Option<PathBuf> {
-    let stale = Duration::from_secs((autosave_secs * 3).max(180));
-    let dir = app_dir("")?;
-    let mine = backup_file()?;
+/// Held locked while this window runs; the system lets go of it however the window ends.
+static RUNNING: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// Marks this window's backup as belonging to a running window.
+fn mark_running(backup: &std::path::Path) {
+    let dir = backup.parent().unwrap_or(backup);
+    let _ = std::fs::create_dir_all(dir);
+    // Locks of windows that crashed with nothing to recover.
+    for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name.starts_with("autosave-") && name.ends_with(".lock") && !p.with_extension("cvx").exists() && std::fs::File::open(&p).is_ok_and(|f| f.try_lock().is_ok()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    if let Ok(f) = std::fs::File::create(backup.with_extension("lock")) {
+        if f.try_lock().is_ok() {
+            let _ = RUNNING.set(f);
+        }
+    }
+}
+
+/// A backup in `dir` whose window is gone. `mine` is this window's, where it has written nothing
+/// yet: one there is from an earlier window that had the same process number.
+fn orphaned_backup(dir: &std::path::Path, mine: &std::path::Path, stale: Duration) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        name.starts_with("autosave-") && name.ends_with(".cvx") && *p != mine && p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > stale))
+        if !name.starts_with("autosave-") || !name.ends_with(".cvx") {
+            return false;
+        }
+        if p == mine {
+            return true;
+        }
+        let old = || p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > stale));
+        match std::fs::File::open(p.with_extension("lock")).map(|f| f.try_lock()) {
+            Ok(Ok(())) => true,
+            Ok(Err(std::fs::TryLockError::WouldBlock)) => false,
+            // No lock (Curvexa 0.1.7 and earlier) or no locking on this disk: a running window
+            // refreshes its backup, so one left alone for long has no window.
+            _ => old(),
+        }
     })
+}
+
+/// Writes `bytes` to `path` without ever leaving half a file there: to a file beside it first,
+/// on the disk for certain before it takes the old one's place.
+pub fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Through a link, so the file it points to is replaced and not the link.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = path.with_extension("cvx.tmp");
+    let r = std::fs::File::create(&tmp).and_then(|mut f| {
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()
+    });
+    let r = r.and_then(|()| std::fs::rename(&tmp, &path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+impl FilesState {
+    /// What stays when another drawing takes this one's place.
+    pub fn kept(self) -> FilesState {
+        FilesState { recover: self.recover, checked: self.checked, ..Default::default() }
+    }
 }
 
 /// How many drawings File > Open Recent remembers.
@@ -606,7 +661,11 @@ impl App {
     fn backup_tick(&mut self, ctx: &egui::Context) {
         if !self.files.checked {
             self.files.checked = true;
-            self.files.recover = orphaned_backup(self.autosave_secs);
+            if let Some(mine) = backup_file() {
+                mark_running(&mine);
+                let stale = Duration::from_secs((self.autosave_secs * 3).max(180));
+                self.files.recover = mine.parent().and_then(|d| orphaned_backup(d, &mine, stale));
+            }
         }
         // Every minute: the drawing written when it has unsaved changes, else the backup kept fresh.
         let due = self.files.last_backup.is_none_or(|t| t.elapsed() >= Duration::from_secs(self.autosave_secs));
@@ -659,18 +718,29 @@ impl App {
             });
             ui.weak("Closing this window keeps the backup for next time.");
         });
+        let mut failed = false;
         if take {
             match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::read_cvx(&b)) {
                 Ok(doc) => {
                     self.reset(doc, None);
                     // Unsaved: compare with an empty document so it counts as changed.
                     self.mark_unsaved();
+                    // It stays this window's backup until the drawing is saved.
+                    if let Some(mine) = backup_file() {
+                        let _ = std::fs::rename(&p, mine);
+                    }
                 }
-                Err(e) => self.status = e,
+                Err(e) => {
+                    failed = true;
+                    self.status = format!("The backup could not be opened, and was kept ({}): {e}", p.display());
+                }
             }
         }
-        if take || drop_it {
+        if drop_it {
             let _ = std::fs::remove_file(&p);
+        }
+        if (take || drop_it) && !failed && backup_file().is_none_or(|m| m != p) {
+            let _ = std::fs::remove_file(p.with_extension("lock"));
         }
         // Closed with x: the backup stays, and is offered again next time.
         if take || drop_it || !open {
@@ -694,6 +764,40 @@ pub fn clear_backup() {
 pub fn closing() {
     CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
     clear_backup();
+    if let Some(p) = backup_file() {
+        let _ = std::fs::remove_file(p.with_extension("lock"));
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn a_crashed_windows_backup_is_found_at_once_and_a_running_ones_is_not() {
+        let dir = std::env::temp_dir().join(format!("curvexa-backup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mine, other, hour) = (dir.join("autosave-1.cvx"), dir.join("autosave-2.cvx"), Duration::from_secs(3600));
+        std::fs::write(&other, "x").unwrap();
+        let running = std::fs::File::create(dir.join("autosave-2.lock")).unwrap();
+        running.try_lock().unwrap();
+        assert_eq!(orphaned_backup(&dir, &mine, hour), None);
+        drop(running);
+        assert_eq!(orphaned_backup(&dir, &mine, hour), Some(other.clone()));
+        // Without a lock (an older Curvexa) only its age tells.
+        std::fs::remove_file(dir.join("autosave-2.lock")).unwrap();
+        assert_eq!(orphaned_backup(&dir, &mine, hour), None);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(orphaned_backup(&dir, &mine, Duration::ZERO), Some(other));
+
+        let f = dir.join("d.cvx");
+        std::fs::write(&f, "old").unwrap();
+        replace_file(&f, b"new").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        assert!(replace_file(&dir.join("none/d.cvx"), b"new").is_err());
+        assert!(!dir.join("d.cvx.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
