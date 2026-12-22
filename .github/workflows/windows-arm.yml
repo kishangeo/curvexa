@@ -49,11 +49,9 @@ jobs:
           target\release\curvexa-cli.exe render packaging\store\demo\poster.cvx shots\render.png
           if (-not (Test-Path shots\render.png)) { throw "no render" }
 
-      # The machine has no graphics driver: Microsoft's OpenGL Compatibility Pack stands in for one.
       - name: Launch check
         shell: pwsh
         run: |
-          winget install --id 9NQPSL29BFFF --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
           $env:CURVEXA_SHOT = "$PWD\shots\window.png"
           $env:CURVEXA_SHOT_SIZE = "1366x768"
           $p = Start-Process target\release\curvexa.exe -ArgumentList "`"$PWD\packaging\store\demo\poster.cvx`"" -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
