@@ -107,7 +107,7 @@ pub fn centreline(b: &Bitmap, threshold: f64, smoothing: f64) -> (Vec<BezPath>, 
             poly.line_to((p.0 as f64 + 0.5, p.1 as f64 + 0.5));
         }
         let closed = chain.first() == chain.last();
-        let mut fit = kurbo::simplify::simplify_bezpath(poly, accuracy, &Default::default());
+        let mut fit = curvexa_core::fit::curves(poly, accuracy);
         if closed {
             fit.close_path();
         }

@@ -20,6 +20,8 @@ pub mod pattern;
 pub mod texture;
 pub mod mesh;
 pub mod media;
+pub mod field;
+pub mod fit;
 pub mod fountain;
 pub mod cms;
 pub mod separations;
@@ -473,7 +475,9 @@ impl Geometry {
             }
             Geometry::Media { path, media } => media::pieces(path, media, &Fill::None).iter().map(Shape::to_path).flat_map(|p| p.into_iter()).collect(),
             Geometry::Extrude { base, kind, vp, depth, faces, rotation, light, bevel } => {
-                extrude::faces(base, *kind, *vp, *depth, faces, *rotation, light, *bevel).iter().map(Shape::to_path).flat_map(|p| p.into_iter()).collect()
+                // Every face the same way round, so where they overlap they add up rather than cancel out.
+                let one_way = |p: BezPath| if p.area() < 0.0 { p.reverse_subpaths() } else { p };
+                extrude::faces(base, *kind, *vp, *depth, faces, *rotation, light, *bevel).iter().map(|f| one_way(f.to_path())).flat_map(|p| p.into_iter()).collect()
             }
             Geometry::Contour { base, dir, steps, gap, fill, line, opts } => {
                 let rings = contour::steps(base, *dir, *steps, *gap, *fill, *line, *opts);
@@ -544,10 +548,31 @@ pub enum BoolOp {
     Xor,
 }
 
+/// A contour without the specks the sweep leaves where outlines touch: far too small to see,
+/// and offsetting them gives infinite numbers. Empty if it is nothing but a speck.
+fn dusted(p: &BezPath) -> BezPath {
+    let mut at = Point::ZERO;
+    let mut out = BezPath::new();
+    let mut drawn = false;
+    for el in p.elements() {
+        let speck = |pts: &[Point]| pts.iter().all(|q| (*q - at).hypot() < 1e-7);
+        match *el {
+            PathEl::MoveTo(q) => at = q,
+            PathEl::LineTo(q) if speck(&[q]) => continue,
+            PathEl::QuadTo(a, q) if speck(&[a, q]) => continue,
+            PathEl::CurveTo(a, b, q) if speck(&[a, b, q]) => continue,
+            PathEl::LineTo(q) | PathEl::QuadTo(_, q) | PathEl::CurveTo(_, _, q) => (at, drawn) = (q, true),
+            PathEl::ClosePath => {}
+        }
+        out.push(*el);
+    }
+    if drawn { out } else { BezPath::new() }
+}
+
 /// Combines two closed paths. Outlines the sweep crashes on (it can, where curves nearly touch)
 /// are tried again as fine straight lines, then refused.
 pub(crate) fn sweep(a: &BezPath, b: &BezPath, fill: linesweeper::FillRule, op: linesweeper::BinaryOp) -> Result<BezPath, String> {
-    let run = |a: &BezPath, b: &BezPath| std::panic::catch_unwind(|| linesweeper::binary_op(a, b, fill, op).map(|r| r.contours().flat_map(|c| c.path.iter()).collect::<BezPath>()));
+    let run = |a: &BezPath, b: &BezPath| std::panic::catch_unwind(|| linesweeper::binary_op(a, b, fill, op).map(|r| r.contours().flat_map(|c| dusted(&c.path)).collect::<BezPath>()));
     let lines = |p: &BezPath| {
         let mut out = BezPath::new();
         kurbo::flatten(p.iter(), 0.01, |e| out.push(e));

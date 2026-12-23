@@ -139,7 +139,7 @@ pub fn spiral(turns: f64, rx: f64, ry: f64, expansion: f64) -> BezPath {
         let q = Point::new(r(t) * rx * a.cos(), r(t) * ry * a.sin());
         if i == 0 { poly.move_to(q) } else { poly.line_to(q) }
     }
-    kurbo::simplify::simplify_bezpath(poly, (rx.max(ry) * 0.002).max(0.01), &Default::default())
+    crate::fit::curves(poly, (rx.max(ry) * 0.002).max(0.01))
 }
 
 /// A grid of `cols` × `rows` rectangles filling `w` × `h` from the origin, as a group.

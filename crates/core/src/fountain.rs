@@ -168,7 +168,7 @@ pub fn expand(s: &Shape, f: &Fountain) -> Vec<Shape> {
             let p = render(s, f, area, page, k, w, h);
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
-                if c.len() >= 64 {
+                if c.len() >= 512 {
                     c.clear();
                 }
                 c.insert(key, p.clone());

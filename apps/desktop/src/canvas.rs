@@ -1201,7 +1201,7 @@ impl App {
                 let mut poly = BezPath::new();
                 poly.move_to(pts[0]);
                 pts[1..].iter().for_each(|&q| poly.line_to(q));
-                let path = kurbo::simplify::simplify_bezpath(poly, 1.0 / self.zoom, &Default::default());
+                let path = curvexa_core::fit::curves(poly, 1.0 / self.zoom);
                 let mut s = Shape::new(Geometry::Media { path, media: Media::Pressure { width: self.shaping.pressure_mm * MM, pressures } }, Affine::IDENTITY);
                 (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
                 self.add_shape(s);
@@ -1214,7 +1214,7 @@ impl App {
                         let mut poly = BezPath::new();
                         poly.move_to(pts[0]);
                         pts[1..].iter().for_each(|&q| poly.line_to(q));
-                        let path = kurbo::simplify::simplify_bezpath(poly, 2.0 / self.zoom, &Default::default());
+                        let path = curvexa_core::fit::curves(poly, 2.0 / self.zoom);
                         self.add_shape(Shape::new(Geometry::Path(path), Affine::IDENTITY));
                     }
                 }
@@ -1224,7 +1224,7 @@ impl App {
                 poly.move_to(pts[0]);
                 pts[1..].iter().for_each(|&q| poly.line_to(q));
                 let tol = 1.0 / self.zoom; // 1 screen point
-                let mut path = kurbo::simplify::simplify_bezpath(poly, tol, &Default::default());
+                let mut path = curvexa_core::fit::curves(poly, tol);
                 if (pts[0] - *pts.last().unwrap()).hypot() < 4.0 * tol {
                     path.close_path();
                 }

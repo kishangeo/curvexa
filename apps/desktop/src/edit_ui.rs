@@ -863,6 +863,9 @@ impl App {
 
     fn styles_window(&mut self, ctx: &egui::Context) {
         let mut open = self.edit.styles;
+        if !open {
+            return;
+        }
         let mut cmds = vec![];
         let first = self.sel.first().and_then(|&id| self.engine.doc.find(id)).cloned();
         let mut select: Option<Vec<ShapeId>> = None;
@@ -1004,6 +1007,9 @@ impl App {
 
     fn palette_editor_window(&mut self, ctx: &egui::Context) {
         let mut open = self.edit.palette_editor;
+        if !open {
+            return;
+        }
         let sel_cols = edit::colours_of(self.sel.iter().filter_map(|&id| self.engine.doc.find(id)));
         let Some((name, cols)) = &mut self.edit.palette else {
             self.edit.palette_editor = false;

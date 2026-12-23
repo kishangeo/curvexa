@@ -263,6 +263,10 @@ fn a_monkey_cannot_crash_it() {
                 k.app.open_path(sample("packaging/store/demo/poster.cvx"));
             }
             for _ in 0..steps {
+                if check {
+                    // What a step that hangs or crashes was given.
+                    let _ = std::fs::write(folder().join("before.json"), k.app.engine.doc.to_json());
+                }
                 k.step();
                 // CURVEXA_CHECK=1 finds the step that spoils the drawing (slow).
                 if check {
@@ -286,4 +290,43 @@ fn a_monkey_cannot_crash_it() {
         }
     }
     assert!(bad.is_empty(), "seeds {bad:?}");
+}
+
+/// A shaky loop drawn with the mouse becomes one smooth closed curve of few nodes that keeps
+/// to where the mouse went. Run it as the test above.
+#[test]
+#[ignore = "opens the whole program; see the top of the file"]
+fn a_shaky_hand_draws_a_smooth_curve() {
+    use kurbo::{ParamCurveNearest as _, Shape as _};
+    assert!(curvexa_core::dirs::fenced(), "set CURVEXA_FENCED and point the settings folder somewhere empty");
+    RANDOM.set(5);
+    let ctx = egui::Context::default();
+    crate::ui_style::apply_theme(&ctx);
+    let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()) };
+    let m = Modifiers::default();
+    (0..3).for_each(|_| k.frame(vec![], m));
+    k.app.tool = crate::Tool::Freehand;
+    let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: m };
+    let at: Vec<Pos2> = (0..=150)
+        .map(|i| {
+            let t = i as f32 / 150.0 * std::f32::consts::TAU;
+            // Whole pixels, one off either way.
+            Pos2::new((600.0 + 150.0 * t.cos()).round() + random(2) as f32, (400.0 + 100.0 * t.sin()).round() + random(2) as f32)
+        })
+        .collect();
+    k.frame(vec![Event::PointerMoved(at[0])], m);
+    k.frame(vec![press(at[0], true)], m);
+    at.iter().for_each(|&p| k.frame(vec![Event::PointerMoved(p)], m));
+    k.frame(vec![press(at[150], false)], m);
+    let shapes: Vec<_> = k.app.engine.doc.shapes().cloned().collect();
+    assert_eq!(shapes.len(), 1);
+    let path = shapes[0].to_path();
+    let (b, z) = (path.bounding_box(), k.app.zoom);
+    println!("{} elements, {:.0} x {:.0} screen points", path.elements().len(), b.width() * z, b.height() * z);
+    // The shake is a little more than the tool smooths away (1 screen point), so not just 4 or 8.
+    assert!(path.elements().len() < at.len() / 3, "{} elements", path.elements().len());
+    assert!((b.width() * z - 301.0).abs() < 4.0 && (b.height() * z - 201.0).abs() < 4.0, "{b:?}");
+    // The middle of the loop is well away from the line all round: no loops or spikes.
+    let near = path.segments().map(|s| s.nearest(b.center(), 1e-6).distance_sq).fold(f64::MAX, f64::min).sqrt() * z;
+    assert!(near > 95.0, "comes within {near} of the middle");
 }

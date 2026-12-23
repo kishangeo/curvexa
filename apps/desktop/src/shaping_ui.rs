@@ -111,7 +111,7 @@ impl App {
         let mut poly = kurbo::BezPath::new();
         poly.move_to(pts[0]);
         pts[1..].iter().for_each(|&q| poly.line_to(q));
-        let path = kurbo::simplify::simplify_bezpath(poly, 3.0 / self.zoom, &Default::default());
+        let path = curvexa_core::fit::curves(poly, 3.0 / self.zoom);
         let near = self.shaping.sketch_mm * MM;
         let doc = &self.engine.doc;
         let last = self.shaping.last_sketch.and_then(|id| doc.find(id)).filter(|s| matches!(s.geometry, Geometry::Path(_))).cloned();

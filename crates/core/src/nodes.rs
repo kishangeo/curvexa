@@ -355,7 +355,7 @@ pub fn close(p: &BezPath, i: usize) -> BezPath {
 
 /// Fewer nodes, the curve staying within `tol` of where it was (Reduce Nodes).
 pub fn reduce(p: &BezPath, tol: f64) -> BezPath {
-    let out = kurbo::simplify::simplify_bezpath(p.iter(), tol.max(1e-3), &Default::default());
+    let out = crate::fit::curves(p.iter(), tol);
     if out.elements().len() < p.elements().len() { out } else { p.clone() }
 }
 

@@ -45,14 +45,51 @@ pub struct Options {
 /// `even_odd` reads the outline with the even-odd rule (holes from overlaps).
 pub fn offset(path: &BezPath, d: f64, corners: Corners, even_odd: bool) -> BezPath {
     let mut closed = outline::closed_only(path);
-    if even_odd && !closed.elements().is_empty() {
-        // The same area as plain outlines, so the non-zero offsetting below keeps its holes.
-        if let Ok(res) = crate::sweep(&closed, &closed, linesweeper::FillRule::EvenOdd, linesweeper::BinaryOp::Union) {
-            closed = res;
+    if d.abs() < 1e-9 {
+        return area(closed, even_odd);
+    }
+    // Detail much finer than the offset cannot show in it, but costs minutes: every point of a
+    // brush stroke makes an arc that crosses hundreds of others.
+    let fewer = |p: BezPath| if p.elements().len() > 200 { crate::nodes::reduce(&p, d.abs() * 0.005) } else { p };
+    // What is left of traced or distorted artwork may still be a tangle.
+    // Limitation: its corners are always round.
+    let measured = |p: &BezPath, even_odd: bool| if p.elements().len() > 1000 { crate::field::offset(p, d, even_odd) } else { None };
+    if closed.elements().len() > 1000 {
+        closed = fewer(closed);
+        if let Some(p) = measured(&closed, even_odd) {
+            return p;
         }
     }
-    if d.abs() < 1e-9 || closed.elements().is_empty() {
+    let outline = fewer(area(closed, even_odd));
+    measured(&outline, false).unwrap_or_else(|| grow(&outline, d, corners))
+}
+
+/// The filled area of `path` as plain outlines round it, so offsetting keeps the holes of an
+/// even-odd path, and follows the silhouette of overlapping pieces (an extrusion's thousand
+/// faces), not every edge inside it.
+fn area(closed: BezPath, even_odd: bool) -> BezPath {
+    use linesweeper::{BinaryOp, FillRule};
+    let pieces = closed.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+    if pieces == 0 || (pieces == 1 && !even_odd) {
         return closed;
+    }
+    // The last one is kept: dragging a contour asks for the same area at every move.
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(BezPath, bool, BezPath)>> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(a) = LAST.with_borrow(|l| l.as_ref().filter(|l| l.1 == even_odd && l.0 == closed).map(|l| l.2.clone())) {
+        return a;
+    }
+    let rule = if even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
+    let a = crate::sweep(&closed, &closed, rule, BinaryOp::Union).unwrap_or_else(|_| closed.clone());
+    LAST.set(Some((closed, even_odd, a.clone())));
+    a
+}
+
+/// Outlines from [`area`] moved out by `d` (in when negative).
+fn grow(closed: &BezPath, d: f64, corners: Corners) -> BezPath {
+    if closed.elements().is_empty() {
+        return BezPath::new();
     }
     let join = match corners {
         Corners::Round => kurbo::Join::Round,
@@ -61,7 +98,7 @@ pub fn offset(path: &BezPath, d: f64, corners: Corners, even_odd: bool) -> BezPa
     };
     let pen = kurbo::Stroke::new(2.0 * d.abs()).with_join(join).with_miter_limit(4.0);
     let ring = kurbo::stroke(closed.iter(), &pen, &Default::default(), (d.abs() * 0.01).clamp(0.01, 0.25));
-    boolean(&closed, &ring, if d > 0.0 { BoolOp::Union } else { BoolOp::Difference }).unwrap_or_default()
+    boolean(closed, &ring, if d > 0.0 { BoolOp::Union } else { BoolOp::Difference }).unwrap_or_default()
 }
 
 /// Most steps a centre contour makes before giving up.
@@ -71,7 +108,7 @@ const MAX_STEPS: u32 = 500;
 /// (back to front, not including `base`).
 pub fn steps(base: &Shape, dir: Direction, steps: u32, gap: f64, fill: Option<Color>, line: Option<Color>, opts: Options) -> Vec<Shape> {
     // Offsetting is slow and the canvas redraws often, so recent results are kept.
-    // Limitation: linear scan of the last 64 contours per thread; key by a hash if documents hold hundreds.
+    // Limitation: linear scan of the last 1024 contours per thread; key by a hash if documents hold thousands.
     type Key = (Shape, Direction, u32, f64, Option<Color>, Option<Color>, Options);
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<(Key, Vec<Shape>)>> = const { std::cell::RefCell::new(vec![]) };
@@ -82,7 +119,7 @@ pub fn steps(base: &Shape, dir: Direction, steps: u32, gap: f64, fill: Option<Co
     }
     let out = compute(base, dir, steps, gap, fill, line, opts);
     CACHE.with_borrow_mut(|c| {
-        if c.len() >= 64 {
+        if c.len() >= 1024 {
             c.remove(0);
         }
         c.push((key, out.clone()));
@@ -97,7 +134,14 @@ fn compute(base: &Shape, dir: Direction, steps: u32, gap: f64, fill: Option<Colo
     let at = |d: f64| offset(&path, sign * d, opts.corners, base.even_odd);
     // How many steps: as asked, or for a centre contour as many as fit at even spacing.
     let count = match dir {
-        Direction::Center => (1..=MAX_STEPS).take_while(|i| !at(gap * *i as f64).elements().is_empty()).count() as u32,
+        Direction::Center => {
+            let (mut fits, mut empty) = (0, MAX_STEPS + 1);
+            while empty - fits > 1 {
+                let mid = (fits + empty) / 2;
+                if at(gap * mid as f64).elements().is_empty() { empty = mid } else { fits = mid }
+            }
+            fits
+        }
         _ => steps.min(MAX_STEPS),
     };
     // Accelerated spacing keeps the same total reach.
@@ -134,6 +178,38 @@ fn compute(base: &Shape, dir: Direction, steps: u32, gap: f64, fill: Option<Colo
 mod tests {
     use super::*;
     use kurbo::Shape as _;
+
+    #[test]
+    fn overlapping_pieces_are_contoured_as_one() {
+        // Two squares side by side, overlapping: 160 x 100 together.
+        let mut two = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1);
+        two.extend(kurbo::Rect::new(60.0, 0.0, 160.0, 100.0).to_path(0.1).iter());
+        let inner = offset(&two, -30.0, Corners::Round, false);
+        assert_eq!(inner.bounding_box().inflate(30.0, 30.0).size(), kurbo::Size::new(160.0, 100.0));
+        assert!((inner.area().abs() - 100.0 * 40.0).abs() < 1.0, "{}", inner.area());
+        // As many centre steps as fit: 50 deep, 9 apart.
+        let base = Shape::new(Geometry::Path(two), Affine::IDENTITY);
+        assert_eq!(steps(&base, Direction::Center, 0, 9.0, None, None, Options::default()).len(), 5);
+    }
+
+    #[test]
+    fn a_long_brush_stroke_is_contoured_quickly() {
+        // A scribble's outline: 8000 points along a looping ribbon.
+        let at = |i: usize, w: f64| {
+            let t = i as f64 / 4000.0 * 25.0;
+            kurbo::Point::new(300.0 + t * 12.0 + (90.0 + w) * t.cos(), 300.0 + (120.0 + w) * (t * 1.3).sin())
+        };
+        let mut p = BezPath::new();
+        p.move_to(at(0, 0.0));
+        (1..4000).for_each(|i| p.line_to(at(i, 0.0)));
+        (0..4000).rev().for_each(|i| p.line_to(at(i, 6.0)));
+        p.close_path();
+        let clock = std::time::Instant::now();
+        let out = offset(&p, 40.0, Corners::Round, false);
+        let (a, b) = (p.bounding_box().inflate(40.0, 40.0), out.bounding_box());
+        assert!((a.x0 - b.x0).abs().max((a.y0 - b.y0).abs()).max((a.x1 - b.x1).abs()).max((a.y1 - b.y1).abs()) < 0.6, "{a:?} {b:?}");
+        assert!(clock.elapsed().as_secs() < 20, "took {:?}", clock.elapsed());
+    }
 
     #[test]
     fn offsets_grow_and_shrink() {
