@@ -501,7 +501,7 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             nib: (st.stretch < 0.995).then_some((st.stretch, st.nib_angle)),
         }
     });
-    Some(Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade, mask: tmask, mask_pieces: None })
+    Some(Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade, mask: tmask, mask_pieces: None, together: false })
 }
 
 fn take_id(next: &mut u64) -> u64 {

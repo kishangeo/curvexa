@@ -680,12 +680,16 @@ pub struct Shape {
     /// The mask's drawn pieces in page space, set on leaves by [`Shape::leaves`]; never saved.
     #[serde(skip)]
     pub mask_pieces: Option<std::sync::Arc<Vec<Shape>>>,
+    /// A group or PowerClip whose transparency and merge mode work on it as one object, as in
+    /// PDF and SVG, rather than on each piece (see [`Shape::pieces`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub together: bool,
 }
 
 impl Shape {
     /// No fill, 0.5 pt black outline: CorelDRAW's defaults for new graphics.
     pub fn new(geometry: Geometry, transform: Affine) -> Self {
-        Shape { id: 0, geometry, transform, fill: Fill::None, stroke: Some(Stroke::solid(Color::BLACK, 0.5)), opacity: 1.0, even_odd: false, blend: Blend::Normal, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], hidden: false, locked: false, fade: None, path_cache: PathCache::default(), mask: None, mask_pieces: None }
+        Shape { id: 0, geometry, transform, fill: Fill::None, stroke: Some(Stroke::solid(Color::BLACK, 0.5)), opacity: 1.0, even_odd: false, blend: Blend::Normal, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], hidden: false, locked: false, fade: None, path_cache: PathCache::default(), mask: None, mask_pieces: None, together: false }
     }
 
     /// The drawable shapes inside this one (itself unless it is a group), with
@@ -723,10 +727,30 @@ impl Shape {
     /// a shadow piece: a copy of itself with `shadow` set, which is drawn as
     /// the shadow of its [`Shape::silhouette`] and not as itself.
     pub fn leaves(&self) -> Vec<Shape> {
+        self.parts(true)
+    }
+
+    /// As [`Shape::leaves`], but see-through groups that mix as one object ([`Shape::together`])
+    /// stay whole: a group, placed on the page, of the pieces drawn in it.
+    pub fn pieces(&self) -> Vec<Shape> {
+        self.parts(false)
+    }
+
+    /// Something of this group or PowerClip is a lens, which looks through to what is beneath.
+    fn has_lens(&self) -> bool {
+        self.lens.is_some()
+            || match &self.geometry {
+                Geometry::Group(v) => v.iter().any(Shape::has_lens),
+                Geometry::Clip { contents, .. } => contents.iter().any(Shape::has_lens),
+                _ => false,
+            }
+    }
+
+    fn parts(&self, flat: bool) -> Vec<Shape> {
         if self.shadow.is_some() {
             let mut rest = self.clone();
             rest.shadow = None;
-            return std::iter::once(self.clone()).chain(rest.leaves()).collect();
+            return std::iter::once(self.clone()).chain(rest.parts(flat)).collect();
         }
         if let Some(m) = &self.mask {
             // The mask is laid over the whole object once, so its tiles line up across all the pieces.
@@ -735,14 +759,26 @@ impl Shape {
             let mut over = Shape::new(Geometry::Path(self.geometry.to_local_path()), self.transform);
             (over.fill, over.stroke, over.even_odd) = (m.as_ref().clone(), None, self.even_odd);
             let pieces = std::sync::Arc::new(over.leaves());
+            plain.mask_pieces = Some(pieces.clone());
             return plain
-                .leaves()
+                .parts(flat)
                 .into_iter()
                 .map(|mut l| {
                     l.mask_pieces = Some(pieces.clone());
                     l
                 })
                 .collect();
+        }
+        let see_through = self.opacity < 1.0 || !self.blend.is_normal() || self.fade.is_some() || self.mask_pieces.is_some();
+        // Limitation: a fade over a PowerClip is still worked out piece by piece, as pieces reach past the frame.
+        if !flat && self.together && see_through && matches!((&self.geometry, self.fade), (Geometry::Group(_), _) | (Geometry::Clip { .. }, None)) {
+            let mut inside = self.clone();
+            (inside.opacity, inside.blend, inside.fade, inside.mask_pieces) = (1.0, Blend::Normal, None, None);
+            inside.clip.clear();
+            let mut whole = self.clone();
+            (whole.geometry, whole.transform, whole.stroke) = (Geometry::Group(inside.parts(false)), Affine::IDENTITY, None);
+            whole.path_cache = PathCache::default();
+            return vec![whole];
         }
         // An outline behind the fill, or drawn with a flat nib, is a piece of its own.
         let plain = matches!(self.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_) | Geometry::Text { .. });
@@ -756,15 +792,15 @@ impl Shape {
             if let Some(o) = nib.and_then(|(stretch, angle)| edit::nib_outline(&line, stretch, angle)) {
                 line = Shape { id: self.id, clip: self.clip.clone(), ..o };
             }
-            let (line, area) = (line.leaves(), if matches!(self.fill, Fill::None) { vec![] } else { area.leaves() });
+            let (line, area) = (line.parts(flat), if matches!(self.fill, Fill::None) { vec![] } else { area.parts(flat) });
             return if behind { line.into_iter().chain(area).collect() } else { area.into_iter().chain(line).collect() };
         }
         match &self.geometry {
-            Geometry::Group(children) => children.iter().flat_map(|c| self.adopt(c).leaves()).collect(),
+            Geometry::Group(children) => children.iter().flat_map(|c| self.adopt(c).parts(flat)).collect(),
             // Start object at the back, the steps, the end object in front.
             Geometry::Blend { start, end, steps, accel, color_accel, opts } => blend::layout(start, end, *steps, *accel, *color_accel, opts)
                 .into_iter()
-                .flat_map(|c| self.adopt(&c).leaves())
+                .flat_map(|c| self.adopt(&c).parts(flat))
                 .collect(),
             Geometry::Contour { base, dir, steps, gap, fill, line, opts } => {
                 let rings = contour::steps(base, *dir, *steps, *gap, *fill, *line, *opts);
@@ -773,7 +809,7 @@ impl Shape {
                     contour::Direction::Outside => rings.into_iter().chain([base]).collect(),
                     _ => std::iter::once(base).chain(rings).collect(),
                 };
-                order.iter().flat_map(|c| self.adopt(c).leaves()).collect()
+                order.iter().flat_map(|c| self.adopt(c).parts(flat)).collect()
             }
             // Each piece warped; bitmaps stay as they are.
             // Limitation: bitmaps inside an envelope or distortion are not distorted.
@@ -803,7 +839,7 @@ impl Shape {
                 (p.geometry, p.fill, p.transform) = (Geometry::Path(c.path()), Fill::None, Affine::IDENTITY);
                 vec![self.adopt(&p)]
             }
-            Geometry::Symmetry { base, mirrors, centre } => technical::symmetry_pieces(base, *mirrors, *centre).iter().flat_map(|c| self.adopt(c).leaves()).collect(),
+            Geometry::Symmetry { base, mirrors, centre } => technical::symmetry_pieces(base, *mirrors, *centre).iter().flat_map(|c| self.adopt(c).parts(flat)).collect(),
             Geometry::Revolve(r) => r.faces().iter().map(|f| {
                 let mut f = self.adopt(f);
                 f.blend = self.blend;
@@ -821,7 +857,7 @@ impl Shape {
                 .collect(),
             Geometry::Extrude { base, kind, vp, depth, faces, rotation, light, bevel } => extrude::faces(base, *kind, *vp, *depth, faces, *rotation, light, *bevel)
                 .into_iter()
-                .flat_map(|c| self.adopt(&c).leaves())
+                .flat_map(|c| self.adopt(&c).parts(flat))
                 .collect(),
             Geometry::Clip { frame, contents } => {
                 let frame = self.adopt(frame);
@@ -833,13 +869,13 @@ impl Shape {
                 back.stroke = None;
                 let mut front = frame;
                 front.fill = Fill::None;
-                let mut out = back.leaves();
+                let mut out = back.parts(flat);
                 for c in contents {
                     let mut c = self.adopt(c);
                     c.clip.push(clip.clone());
-                    out.extend(c.leaves());
+                    out.extend(c.parts(flat));
                 }
-                out.extend(front.leaves());
+                out.extend(front.parts(flat));
                 out
             }
             // Characters with their own colour become separately filled pieces.
@@ -1108,20 +1144,28 @@ impl Guide {
 
 impl Page {
     /// Everything drawn on the page's visible layers, back to front, as
-    /// (layer index, piece). Lenses are worked out here: each lens adds a
+    /// (layer index, piece); see-through groups that mix as one object are one piece (a group
+    /// of pieces). Lenses are worked out here: each lens adds a
     /// changed, clipped copy of every piece beneath it, then itself.
     // Limitation: each piece of a lens group acts as its own lens.
     pub fn drawn(&self) -> Vec<(usize, Shape)> {
-        self.drawn_until(None).0
+        // Limitation: on a page with a lens such groups come piece by piece, as lenses work on single pieces.
+        let lens = self.layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes).any(Shape::has_lens);
+        self.drawn_until(None, lens).0
+    }
+
+    /// As [`Page::drawn`], with every group taken apart (for formats without group transparency).
+    pub fn drawn_flat(&self) -> Vec<(usize, Shape)> {
+        self.drawn_until(None, true).0
     }
 
     /// As [`Page::drawn`], stopping at top-level object `stop` if given; then
     /// also returns the views that object's first lens piece adds (live, not frozen).
-    fn drawn_until(&self, stop: Option<ShapeId>) -> (Vec<(usize, Shape)>, Option<Vec<Shape>>) {
+    fn drawn_until(&self, stop: Option<ShapeId>, flat: bool) -> (Vec<(usize, Shape)>, Option<Vec<Shape>>) {
         let mut out: Vec<(usize, Shape)> = vec![];
         for (li, layer) in self.layers.iter().enumerate().filter(|(_, l)| l.visible) {
             for shape in layer.shapes.iter().filter(|s| !s.hidden) {
-                let pieces = shape.leaves();
+                let pieces = shape.parts(flat);
                 let lensed: Vec<&Shape> = pieces.iter().filter(|p| p.lens.is_some() && p.shadow.is_none()).collect();
                 if shape.lens.is_some() && lensed.len() > 1 {
                     // A lens group acts as one lens over the area of all its pieces.
@@ -1519,6 +1563,8 @@ pub enum Command {
     Restack { id: ShapeId, page: usize, layer: usize, index: usize },
     SetHidden { id: ShapeId, hidden: bool },
     SetFade { id: ShapeId, fade: Option<Fade> },
+    /// Transparency of a group on it as one object, or on each piece (see [`Shape::together`]).
+    SetTogether { id: ShapeId, together: bool },
     /// How the object mixes with what is beneath it (transparency merge mode).
     SetMergeMode { id: ShapeId, blend: Blend },
     /// Layout > Page Number Settings.
@@ -1997,6 +2043,7 @@ impl Engine {
                     fade: None,
                     mask: None,
                     mask_pieces: None,
+                    together: false,
                     id: frame,
                     geometry: Geometry::Clip { frame: Box::new(frame_shape), contents: kids },
                     transform: Affine::IDENTITY,
@@ -2148,7 +2195,7 @@ impl Engine {
             Command::FreezeLens { id, frozen } => {
                 let frozen = if frozen {
                     let page = doc.pages.iter().find(|p| p.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == id))).ok_or(format!("no shape {id}"))?;
-                    let views = page.drawn_until(Some(id)).1.ok_or("not a lens")?;
+                    let views = page.drawn_until(Some(id), true).1.ok_or("not a lens")?;
                     let s = doc.find(id).unwrap();
                     Some(lens::unplace(views, s))
                 } else {
@@ -2340,6 +2387,7 @@ impl Engine {
             }
             Command::SetHidden { id, hidden } => doc.find_deep_mut(id).ok_or(format!("no shape {id}"))?.hidden = hidden,
             Command::SetMask { id, mask } => doc.find_deep_mut(id).ok_or(format!("no shape {id}"))?.mask = mask,
+            Command::SetTogether { id, together } => doc.find_deep_mut(id).ok_or(format!("no shape {id}"))?.together = together,
             Command::SetPageNumbering { numbering } => doc.page_numbering = numbering,
             Command::SetMergeMode { id, blend } => doc.find_deep_mut(id).ok_or(format!("no shape {id}"))?.blend = blend,
             Command::SetFade { id, fade } => doc.find_deep_mut(id).ok_or(format!("no shape {id}"))?.fade = fade.map(|f| Fade { start: f.start.clamp(0.0, 1.0), end: f.end.clamp(0.0, 1.0), ..f }),
@@ -2636,6 +2684,7 @@ pub fn sample() -> Document {
             fade: None,
             mask: None,
             mask_pieces: None,
+                    together: false,
             id: 0,
             geometry: Geometry::Rect { w: 160.0, h: 100.0, radius: 12.0 },
             transform: Affine::translate((40.0, 40.0)),
@@ -2658,6 +2707,7 @@ pub fn sample() -> Document {
             fade: None,
             mask: None,
             mask_pieces: None,
+                    together: false,
             id: 0,
             geometry: Geometry::Ellipse { rx: 80.0, ry: 50.0 },
             transform: Affine::translate((260.0, 180.0)) * Affine::rotate(0.4),
@@ -2680,6 +2730,7 @@ pub fn sample() -> Document {
             fade: None,
             mask: None,
             mask_pieces: None,
+                    together: false,
             id: 0,
             geometry: Geometry::Polygon { sides: 5, rx: 50.0, ry: 50.0, star: Some(0.4) },
             transform: Affine::translate((100.0, 220.0)),

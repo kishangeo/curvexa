@@ -271,13 +271,13 @@ impl Art {
         let v = std::mem::replace(&mut self.out, before);
         match i {
             Inside::Clip(path, even_odd) => self.out.extend(art::clip(&path, even_odd, v)),
-            // Limitation: objects that overlap in a see-through group show through each other.
             Inside::Group(opacity, mask, mode) => {
                 let mut v = if opacity < 1.0 || !mode.is_normal() || mask.is_some() { art::group(v).into_iter().collect() } else { v };
                 if let Some(m) = &mask {
                     v = art::mask(v, m);
                 }
                 for s in &mut v {
+                    s.together = true;
                     s.opacity *= opacity;
                     s.blend = if mode.is_normal() { s.blend } else { mode };
                 }

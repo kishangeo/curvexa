@@ -186,6 +186,9 @@ fn merge_mode(b: curvexa_core::Blend) -> td::live::MergeMode {
 fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
     // The writer turns opacity into CorelDRAW's uniform transparency (not
     // kept in versions 13 to 15); a blend mode rides on a fully opaque mask.
+    if s.together && (s.opacity < 1.0 || !s.blend.is_normal() || s.fade.is_some() || s.mask.is_some()) {
+        cx.report.note("groups with transparency as one object written with it on each piece");
+    }
     t.opacity = s.opacity;
     // A fade is a fountain of greys, light where the object is opaque.
     let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };

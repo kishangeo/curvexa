@@ -152,14 +152,37 @@ fn pdf_blend(b: curvexa_core::Blend) -> pdf_writer::types::BlendMode {
 /// Shadow resolution in exports.
 const SHADOW_DPI: f64 = 300.0;
 
+/// A drawn piece ready to export: shadow pieces, inside groups too, turned into images.
+fn no_shadows(mut s: curvexa_core::Shape) -> Option<curvexa_core::Shape> {
+    if s.shadow.is_some() {
+        return curvexa_render::shadow_as_image(&s, SHADOW_DPI);
+    }
+    if let curvexa_core::Geometry::Group(kids) = &mut s.geometry {
+        *kids = std::mem::take(kids).into_iter().filter_map(no_shadows).collect();
+    }
+    Some(s)
+}
+
+/// As [`export_pieces`], with groups that mix as one object whole (see [`curvexa_core::Page::drawn`]).
+/// Where a merge mode needs the white of the paper beneath it, a sheet of it comes first: viewers
+/// mix with nothing there, and so leave an object that lightens white, say, in its full colour.
+fn export_groups(page: &curvexa_core::Page, bleed: f64) -> Vec<(usize, curvexa_core::Shape)> {
+    use curvexa_core::{Blend, Geometry, Shape};
+    let mut out: Vec<_> = page.drawn().into_iter().filter_map(|(i, l)| Some((i, no_shadows(l)?))).collect();
+    // These look the same on white as on nothing.
+    if let Some(&(layer, _)) = out.first().filter(|_| out.iter().any(|(_, s)| !matches!(s.blend, Blend::Normal | Blend::Multiply | Blend::Darken))) {
+        let mut paper = Shape::new(Geometry::Rect { w: page.width + 2.0 * bleed, h: page.height + 2.0 * bleed, radius: 0.0 }, kurbo::Affine::translate((-bleed, -bleed)));
+        (paper.fill, paper.stroke) = (Fill::Solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), None);
+        out.insert(0, (layer, paper));
+    }
+    out
+}
+
 /// The pieces to export from a page, as (layer index, piece): lenses worked
 /// out and shadow pieces turned into images.
 // Limitation: shadows export as 300-dpi images; an SVG feDropShadow would stay vector and scale freely.
 pub(crate) fn export_pieces(page: &curvexa_core::Page) -> Vec<(usize, curvexa_core::Shape)> {
-    page.drawn()
-        .into_iter()
-        .filter_map(|(i, l)| if l.shadow.is_some() { curvexa_render::shadow_as_image(&l, SHADOW_DPI).map(|s| (i, s)) } else { Some((i, l)) })
-        .collect()
+    page.drawn_flat().into_iter().filter_map(|(i, l)| Some((i, no_shadows(l)?))).collect()
 }
 
 /// SVG presentation attributes for an outline.
@@ -193,7 +216,7 @@ fn mask_area(b: kurbo::Rect) -> String {
 
 /// One drawn piece as SVG. `n` numbers the definitions; `id_attr` is its id attribute, if any.
 fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr: &str) {
-    let reach = 1.0 + shape.stroke.as_ref().map_or(0.0, |st| st.width * st.miter_ratio().min(6.0));
+    let seen = curvexa_render::marked(shape).inflate(1.0, 1.0);
     // PowerClip contents: one nested clip group per frame they sit inside.
     let mut close = String::new();
     // Outside everything else: inside a clip or mask it would only mix with its own group.
@@ -212,7 +235,7 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
         let mut body = String::new();
         mp.iter().for_each(|p| svg_piece(&mut body, p, n, ""));
         *n += 1;
-        writeln!(s, "<defs><mask id=\"pm{n}\" {}>{body}</mask></defs><g mask=\"url(#pm{n})\">", mask_area(shape.bbox().inflate(reach, reach))).unwrap();
+        writeln!(s, "<defs><mask id=\"pm{n}\" {}>{body}</mask></defs><g mask=\"url(#pm{n})\">", mask_area(seen)).unwrap();
         close.insert_str(0, "</g>");
     }
     let mut extra = if shape.opacity < 1.0 { format!(" opacity=\"{}\"", shape.opacity) } else { String::new() };
@@ -226,9 +249,16 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
             format!("<linearGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">", a.x, a.y, b.x, b.y)
         };
         let end = if f.radial { "</radialGradient>" } else { "</linearGradient>" };
-        let bb = shape.bbox().inflate(reach, reach);
+        let bb = seen;
         writeln!(s, "<defs>{grad}<stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"{}\"/><stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"{}\"/>{end}<mask id=\"fm{n}\" {}><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"url(#fg{n})\"/></mask></defs>", f.start, f.end, mask_area(bb), bb.x0, bb.y0, bb.width(), bb.height()).unwrap();
         extra.push_str(&format!(" mask=\"url(#fm{n})\""));
+    }
+    if let curvexa_core::Geometry::Group(kids) = &shape.geometry {
+        // A group that mixes as one object.
+        writeln!(s, "<g{id_attr}{extra}>").unwrap();
+        kids.iter().for_each(|k| svg_piece(s, k, n, ""));
+        writeln!(s, "</g>{close}").unwrap();
+        return;
     }
     if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
         use base64::Engine as _;
@@ -315,7 +345,7 @@ pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
     let mut n = 0;
     // Pieces of one object share its id; only the first carries id="s<id>" (ids must be unique).
     let mut named = std::collections::HashSet::new();
-    let pieces = export_pieces(pg);
+    let pieces = export_groups(pg, 0.0);
     for (li, layer) in pg.layers.iter().enumerate().filter(|(_, l)| l.visible) {
         let name = layer.name.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
         writeln!(s, "<g id=\"{name}\">").unwrap();
@@ -495,7 +525,7 @@ fn grey_shading(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, radius: Option<f
 /// A shape's fountain, pattern or texture transparency as a soft mask: a picture in greys
 /// (white opaque, black clear), in page space. Returns the group it is drawn in.
 fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std::collections::HashMap<*const u8, Ref>, shape: &curvexa_core::Shape, opts: &press::PressOptions, srgb_icc: Option<Ref>) -> Option<Ref> {
-    let bb = shape.bbox().inflate(1.0, 1.0);
+    let bb = curvexa_render::marked(shape).inflate(1.0, 1.0);
     let bbox = pdf_writer::Rect::new(bb.x0 as f32, bb.y0 as f32, bb.x1 as f32, bb.y1 as f32);
     let fade = shape.fade.map(|f| {
         let form = alloc();
@@ -700,7 +730,7 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
     // Pages as drawn: with the master layers.
     let composed: Vec<curvexa_core::Page> = (0..doc.pages.len()).map(|i| curvexa_core::library::composed(doc, i)).collect();
     for (page_no, (pg, &page_id)) in composed.iter().zip(&page_ids).enumerate() {
-        let content_id = alloc();
+        let (content_id, resources) = (alloc(), alloc());
         let mut c = Content::new();
         let (mut shadings, mut states, mut images) = (vec![], vec![], vec![]);
         let mut spots = Spots { icc_rgb: srgb_icc.is_some(), ..Default::default() };
@@ -715,7 +745,7 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
         // Overprint states, by (fill, outline).
         let mut op_states: std::collections::BTreeMap<(bool, bool), String> = Default::default();
         // Top-level text objects, and which of them go in as visible real text.
-        let mut pieces = export_pieces(pg);
+        let mut pieces = export_groups(pg, opts.bleed.max(0.0));
         if opts.trap > 0.0 {
             press::trap(&mut pieces, opts.trap);
         }
@@ -723,7 +753,25 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
         // placed on the page and carrying their PowerClip's clip path).
         let mut texts: Vec<curvexa_core::Shape> = vec![];
         let mut page_fonts: Vec<(String, Ref)> = vec![];
-        for (_, shape) in pieces {
+        // Groups being drawn: the content each stands in, its own drawing and its area.
+        let mut open: Vec<(Content, Ref, pdf_writer::Rect)> = vec![];
+        // What is left to draw, last first; None ends a group.
+        let mut todo: Vec<Option<curvexa_core::Shape>> = pieces.into_iter().rev().map(|p| Some(p.1)).collect();
+        while let Some(next) = todo.pop() {
+            let Some(shape) = next else {
+                let Some((outer, form, area)) = open.pop() else { continue };
+                let data = std::mem::replace(&mut c, outer).finish();
+                let mut x = pdf.form_xobject(form, &data);
+                x.bbox(area);
+                x.group().transparency().isolated(true);
+                x.pair(Name(b"Resources"), resources);
+                x.finish();
+                let name = format!("Im{}", images.len());
+                c.x_object(Name(name.as_bytes()));
+                c.restore_state();
+                images.push((name, form));
+                continue;
+            };
             let path = shape.to_path();
             let area = curvexa_core::outline::closed_only(&path);
             // Limitation: alpha is applied to fill and outline separately; a transparency group would composite them together.
@@ -766,6 +814,14 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                 let name = format!("GS{}", states.len());
                 c.set_parameters(Name(name.as_bytes()));
                 states.push((name, gs));
+            }
+            if let curvexa_core::Geometry::Group(kids) = shape.geometry {
+                // A group that mixes as one object: a drawing of its own.
+                let b = kids.iter().map(curvexa_render::marked).reduce(|a, b| a.union(b)).unwrap_or_default().inflate(1.0, 1.0);
+                open.push((std::mem::replace(&mut c, Content::new()), alloc(), pdf_writer::Rect::new(b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)));
+                todo.push(None);
+                todo.extend(kids.into_iter().rev().map(Some));
+                continue;
             }
             // Overprint: set on the object, or solid black when the press options ask for it.
             let solid_black = |col: &Color| matches!(col.process(), Color::Cmyk { c, m, y, k } if c < 0.005 && m < 0.005 && y < 0.005 && k > 0.995);
@@ -1019,7 +1075,9 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
         if !mine.is_empty() {
             page.annotations(mine);
         }
-        let mut res = page.resources();
+        page.pair(Name(b"Resources"), resources);
+        page.finish();
+        let mut res = pdf.indirect(resources).start::<pdf_writer::writers::Resources>();
         if !page_fonts.is_empty() {
             let mut dict = res.fonts();
             for (name, id) in &page_fonts {
@@ -1385,6 +1443,63 @@ mod damaged_tests {
     }
 
     /// No damaged file may crash or hang a reader. CURVEXA_DAMAGE=n tries n of each kind.
+    /// A group whose transparency works on it as one object: the page, SVG and PDF agree, and
+    /// so do both files read back; other formats still get its pieces.
+    #[test]
+    fn groups_fade_as_one() {
+        use curvexa_core::{Blend, Document, Fade, Geometry, Shape};
+        use kurbo::Affine;
+        let rect = |x: f64, y: f64, c: Color| {
+            let mut s = Shape::new(Geometry::Rect { w: 40.0, h: 40.0, radius: 0.0 }, Affine::translate((x, y)));
+            (s.fill, s.stroke) = (Fill::Solid(c), None);
+            s
+        };
+        let (red, blue) = (Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }, Color::Rgb { r: 0.0, g: 0.0, b: 1.0 });
+        let pair = |x: f64, y: f64| {
+            let mut g = Shape::new(Geometry::Group(vec![rect(x, y, red), rect(x + 20.0, y + 20.0, blue)]), Affine::IDENTITY);
+            (g.stroke, g.together) = (None, true);
+            g
+        };
+        let mut doc = Document::new(300.0, 100.0);
+        let mut plain = pair(10.0, 10.0);
+        plain.opacity = 0.5;
+        let mut fade = pair(100.0, 10.0);
+        fade.fade = Some(Fade { radial: false, angle: 0.0, start: 0.75, end: 0.75 });
+        // Inside a PowerClip, with a group in the group and a merge mode.
+        let mut inner = pair(190.0, 10.0);
+        inner.opacity = 0.5;
+        let mut nested = Shape::new(Geometry::Group(vec![rect(190.0, 10.0, blue), inner]), Affine::IDENTITY);
+        (nested.stroke, nested.together, nested.blend, nested.opacity) = (None, true, Blend::Multiply, 0.8);
+        let mut frame = rect(190.0, 10.0, red);
+        (frame.fill, frame.geometry) = (Fill::None, Geometry::Rect { w: 50.0, h: 50.0, radius: 0.0 });
+        let mut clip = Shape::new(Geometry::Clip { frame: Box::new(frame), contents: vec![nested] }, Affine::IDENTITY);
+        clip.stroke = None;
+        doc.pages[0].layers[0].shapes = vec![plain, fade, clip];
+        let shot = |d: &Document| curvexa_render::render_page(d, 0, 72.0).unwrap();
+        let at = |pm: &tiny_skia::Pixmap, x: u32, y: u32| { let c = pm.pixel(x, y).unwrap(); [c.red(), c.green(), c.blue()] };
+        let page = shot(&doc);
+        assert_eq!(at(&page, 40, 40), at(&page, 60, 60), "the red beneath does not show in the overlap");
+        assert_eq!(at(&page, 130, 40), at(&page, 150, 60));
+        let svg = to_svg(&doc, 0).unwrap();
+        for (what, back) in [("SVG", svg_import::import(&svg).unwrap().0), ("PDF", pdf_import::import(&to_pdf(&doc)).unwrap().0)] {
+            let got = shot(&back);
+            for (x, y) in [(20, 20), (40, 40), (60, 60), (110, 20), (130, 40), (150, 60), (200, 20), (220, 40), (235, 55), (245, 65), (290, 90)] {
+                let (a, b) = (at(&page, x, y), at(&got, x, y));
+                assert!((0..3).all(|i| a[i].abs_diff(b[i]) <= 3), "{what} at {x},{y}: {a:?} {b:?}");
+            }
+        }
+        // Lightening bare paper leaves it white, in the files too.
+        let mut light = rect(10.0, 10.0, red);
+        light.blend = Blend::Lighten;
+        doc.pages[0].layers[0].shapes = vec![light];
+        for back in [svg_import::import(&to_svg(&doc, 0).unwrap()).unwrap().0, pdf_import::import(&to_pdf(&doc)).unwrap().0] {
+            assert_eq!(at(&shot(&back), 30, 30), [255; 3]);
+        }
+        doc.pages[0].layers[0].shapes = vec![pair(10.0, 10.0)];
+        doc.pages[0].layers[0].shapes[0].opacity = 0.5;
+        assert!(export_pieces(&doc.pages[0]).iter().all(|(_, s)| !matches!(s.geometry, Geometry::Group(_))));
+    }
+
     #[test]
     fn damaged_files_are_refused_not_crashed_on() {
         let doc = read_cvx(include_bytes!("../../../packaging/store/demo/poster.cvx")).unwrap();

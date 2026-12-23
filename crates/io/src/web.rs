@@ -189,7 +189,7 @@ pub fn to_swf(doc: &Document, page: usize) -> Result<Vec<u8>, String> {
     body.extend(1u16.to_le_bytes());
     tag(&mut body, 9, &[255, 255, 255]);
     let mut id = 1u16;
-    for (_, s) in pg.drawn() {
+    for (_, s) in pg.drawn_flat() {
         let fill = match &s.fill {
             Fill::Solid(c) => Some(*c),
             Fill::Linear { start, .. } => Some(*start),

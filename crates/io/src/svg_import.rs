@@ -338,6 +338,7 @@ impl Reader {
         if opacity < 1.0 || !mode.is_normal() {
             inside = art::group(inside).into_iter().collect();
             for s in &mut inside {
+                s.together = true;
                 s.opacity *= opacity;
                 s.blend = if mode.is_normal() { s.blend } else { mode };
             }

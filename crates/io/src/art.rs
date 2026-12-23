@@ -255,6 +255,7 @@ pub fn mask(contents: Vec<Shape>, mask: &Mask) -> Vec<Shape> {
     if s.mask.is_some() || (s.fade.is_some() && mask.grad.is_some()) {
         s = Shape { stroke: None, ..Shape::new(Geometry::Group(vec![s]), Affine::IDENTITY) };
     }
+    s.together = true;
     // As the mask is laid over: the object's own outline, on the page.
     let b = s.transform.transform_rect_bbox(s.geometry.to_local_path().bounding_box());
     if let (Some((area, g)), None) = (&mask.grad, &mask.curve) {
@@ -287,7 +288,7 @@ pub fn mask(contents: Vec<Shape>, mask: &Mask) -> Vec<Shape> {
     // Tiles are laid from the object's own origin: a group whose origin is the box's corner.
     let at = b.origin().to_vec2();
     s.transform = Affine::translate(-at) * s.transform;
-    s = Shape { stroke: None, ..Shape::new(Geometry::Group(vec![s]), Affine::translate(at)) };
+    s = Shape { stroke: None, together: true, ..Shape::new(Geometry::Group(vec![s]), Affine::translate(at)) };
     s.mask = Some(Box::new(Fill::Pattern(Box::new(Pattern { tile: Tile::Bitmap { png: png.into() }, w: b.width(), h: b.height(), angle: 0.0, offset: 0.0, shift_columns: false, mirror_x: false, mirror_y: false }))));
     vec![s]
 }

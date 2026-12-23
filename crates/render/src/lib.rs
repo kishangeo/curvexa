@@ -2,7 +2,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use kurbo::{Affine, BezPath, PathEl};
-use curvexa_core::{Color, Document, Fill, Page, Shape, gradient_line};
+use curvexa_core::{Color, Document, Fill, Geometry, Page, Shape, gradient_line};
 use tiny_skia::{FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Transform};
 
 pub fn to_skia(path: &BezPath) -> Option<tiny_skia::Path> {
@@ -34,7 +34,7 @@ fn solid(c: Color) -> Paint<'static> {
 
 /// Draws a page's visible shapes with `view` mapping page points to pixels.
 pub fn draw_page(pm: &mut Pixmap, page: &Page, view: Affine) {
-    draw_pieces(pm, &page.drawn(), view);
+    draw_pieces(pm, page.drawn().iter().map(|p| &p.1), view);
 }
 
 /// How far a shape's outline (mitred corners, arrowheads) reaches past its path, in page units.
@@ -48,20 +48,25 @@ fn reach(shape: &Shape) -> f64 {
     [&s.start_arrow, &s.end_arrow].into_iter().flatten().map(head).fold(line, f64::max)
 }
 
+/// The part of the page a drawn piece can leave marks on.
+pub fn marked(shape: &Shape) -> kurbo::Rect {
+    let r = shape.shadow.as_ref().map_or(0.0, |s| s.blur * 1.5 + s.dx.abs().max(s.dy.abs())) + reach(shape);
+    match &shape.geometry {
+        Geometry::Group(kids) if shape.shadow.is_none() && !kids.is_empty() => kids.iter().map(marked).reduce(|a, b| a.union(b)).unwrap_or_default(),
+        _ => shape.bbox().inflate(r, r),
+    }
+}
+
 /// What [`Page::drawn`] gives, drawn.
-fn draw_pieces(pm: &mut Pixmap, pieces: &[(usize, Shape)], view: Affine) {
+fn draw_pieces<'a>(pm: &mut Pixmap, pieces: impl Iterator<Item = &'a Shape>, view: Affine) {
     let c = view.as_coeffs().map(|v| v as f32);
     let ts = Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]);
-    let scale = view.determinant().abs().sqrt();
-    let on_screen = |shape: &Shape| {
-        let r = reach(shape) * scale + 2.0;
-        view.transform_rect_bbox(shape.bbox()).inflate(r, r)
-    };
+    let on_screen = |shape: &Shape| view.transform_rect_bbox(marked(shape)).inflate(2.0, 2.0);
     let all = kurbo::Rect::new(0.0, 0.0, pm.width() as f64, pm.height() as f64);
     // The masks last made, as runs of pieces share them (bevels, PowerClips, pattern transparency).
     let mut clipped: Option<(&[(BezPath, bool)], Option<tiny_skia::Mask>)> = None;
     let mut seen_through: Option<(&std::sync::Arc<Vec<Shape>>, Option<tiny_skia::Mask>)> = None;
-    for (_, shape) in pieces {
+    for shape in pieces {
         if let Some(sh) = &shape.shadow {
             // A shadow piece: its tinted, feathered silhouette, at the view's resolution.
             let c = view.as_coeffs();
@@ -106,7 +111,16 @@ fn draw_pieces(pm: &mut Pixmap, pieces: &[(usize, Shape)], view: Affine) {
         let (x, y, w, h) = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
         let here = ts.post_translate(-x0 as f32, -y0 as f32);
         let Some(mut tmp) = Pixmap::new(w, h) else { continue };
-        draw_shape(&mut tmp, shape, here, mask.and_then(|m| cut(m, x, y, w, h)).as_ref());
+        let mask = mask.and_then(|m| cut(m, x, y, w, h));
+        if let Geometry::Group(kids) = &shape.geometry {
+            // A group that mixes as one object.
+            draw_pieces(&mut tmp, kids.iter(), Affine::translate((-x0, -y0)) * view);
+            if let Some(m) = &mask {
+                tmp.apply_mask(m);
+            }
+        } else {
+            draw_shape(&mut tmp, shape, here, mask.as_ref());
+        }
         // Fountain transparency.
         if let Some(m) = shape.fade.and_then(|f| fade_mask(w, h, &f, shape.bbox(), here)) {
             tmp.apply_mask(&m);
@@ -541,7 +555,7 @@ fn render_band(page: &Page, pieces: &[(usize, Shape)], view: Affine, w: u32, h: 
     pm.fill(tiny_skia::Color::from_rgba8(0x30, 0x33, 0x39, 0xFF));
     let view = Affine::translate((0.0, -(top as f64))) * view;
     draw_paper(&mut pm, page, view);
-    draw_pieces(&mut pm, pieces, view);
+    draw_pieces(&mut pm, pieces.iter().map(|p| &p.1), view);
     Some(pm)
 }
 

@@ -3216,6 +3216,14 @@ impl App {
             let cmd = self.each(|id| Command::SetFade { id, fade: new });
             if kind != before { drop(self.apply(cmd)) } else { self.preview(cmd) }
         }
+        // What a group's transparency works on.
+        if matches!(first.geometry, Geometry::Group(_) | Geometry::Clip { .. }) {
+            let mut together = first.together;
+            if ui.checkbox(&mut together, "As one").on_hover_text("Transparency and merge mode work on the group as one object, so its overlapping objects do not show through each other").changed() {
+                let cmd = self.each(|id| Command::SetTogether { id, together });
+                self.apply(cmd);
+            }
+        }
         // Merge mode: how the object mixes with what is beneath it.
         let mut blend = first.blend;
         let name = curvexa_core::BLENDS.iter().find(|b| b.0 == blend).map_or("Normal", |b| b.1);
