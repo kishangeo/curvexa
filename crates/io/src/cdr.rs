@@ -300,7 +300,7 @@ fn merge_mode(m: td::live::MergeMode, report: &mut Report) -> curvexa_core::Blen
 }
 
 /// Every subpath ends with ClosePath.
-fn force_closed(p: &BezPath) -> BezPath {
+pub(crate) fn force_closed(p: &BezPath) -> BezPath {
     let mut out = BezPath::new();
     let mut open = false;
     for el in p.iter() {

@@ -146,6 +146,9 @@ const EXPORT_FORMATS: [(&str, &str); 11] = [
 ];
 
 fn main() -> eframe::Result {
+    // Hundreds of font files take a while to look through: start now, so the first text or
+    // font list waits less for them.
+    std::thread::spawn(curvexa_core::text::fonts);
     let opts = eframe::NativeOptions {
         viewport: {
             // CURVEXA_SHOT_SIZE=WxH sets the window size (Store screenshots are at least 1366 x 768).
@@ -1816,11 +1819,11 @@ impl App {
     }
 
     fn import_dialog(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Importable", &["cdr", "cmx", "dxf", "emf", "wmf", "psd", "vsdx", "cgm", "pdf", "ai", "svg", "txt", "rtf", "docx", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "tga", "ico", "pbm", "pgm", "ppm", "jp2", "j2k", "j2c", "jpf"]).pick_file() else { return };
+        let Some(p) = rfd::FileDialog::new().add_filter("Importable", &["cdr", "cmx", "dxf", "emf", "wmf", "psd", "vsdx", "cgm", "pdf", "ai", "svg", "svgz", "txt", "rtf", "docx", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "tga", "ico", "pbm", "pgm", "ppm", "jp2", "j2k", "j2c", "jpf"]).pick_file() else { return };
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let metafile = match ext.as_str() {
             "emf" | "wmf" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::emf::import(&b)).map(|(d, r)| (d, r.summary()))),
-            "svg" => Some(std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| curvexa_io::svg_import::import(&s)).map(|(d, r)| (d, r.summary()))),
+            "svg" | "svgz" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|s| curvexa_io::svg_import::import(&s)).map(|(d, r)| (d, r.summary()))),
             "txt" | "rtf" | "docx" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| {
                 let text = match ext.as_str() {
                     "rtf" => curvexa_io::text_import::rtf(&String::from_utf8_lossy(&b))?,

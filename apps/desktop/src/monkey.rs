@@ -302,6 +302,10 @@ fn a_monkey_cannot_crash_it() {
             // What came of it can be saved and opened again.
             let saved = curvexa_io::save_cvx(&k.app.engine.doc);
             curvexa_io::read_cvx(&saved).unwrap_or_else(|e| panic!("saved, but cannot be opened: {e}"));
+            if check {
+                // Drawings nobody would think of, for trying the exports on.
+                let _ = std::fs::write(folder().join(format!("{seed}.cvx")), &saved);
+            }
             k.slowest
         });
         match r {

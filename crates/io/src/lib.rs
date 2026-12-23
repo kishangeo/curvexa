@@ -10,6 +10,7 @@ pub mod psd;
 pub mod vsdx;
 pub mod cgm;
 pub mod web;
+pub(crate) mod art;
 pub mod svg_import;
 pub mod text_import;
 pub mod pdf_import;
@@ -185,6 +186,124 @@ fn svg_stroke(st: &curvexa_core::Stroke) -> String {
     a
 }
 
+/// Where a mask works. Left out, viewers take a little more than the page, and objects hanging far off it are cut.
+fn mask_area(b: kurbo::Rect) -> String {
+    format!("maskUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", b.x0, b.y0, b.width(), b.height())
+}
+
+/// One drawn piece as SVG. `n` numbers the definitions; `id_attr` is its id attribute, if any.
+fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr: &str) {
+    let reach = 1.0 + shape.stroke.as_ref().map_or(0.0, |st| st.width * st.miter_ratio().min(6.0));
+    // PowerClip contents: one nested clip group per frame they sit inside.
+    let mut close = String::new();
+    // Outside everything else: inside a clip or mask it would only mix with its own group.
+    if !shape.blend.is_normal() {
+        writeln!(s, "<g style=\"mix-blend-mode:{}\">", css_blend(shape.blend)).unwrap();
+        close.push_str("</g>");
+    }
+    for (path, even_odd) in &shape.clip {
+        *n += 1;
+        let rule = if *even_odd { " clip-rule=\"evenodd\"" } else { "" };
+        writeln!(s, "<clipPath id=\"c{n}\"><path d=\"{}\"{rule}/></clipPath><g clip-path=\"url(#c{n})\">", path.to_svg()).unwrap();
+        close.push_str("</g>");
+    }
+    // Pattern or texture transparency: a mask of the pieces' colours (their lightness).
+    if let Some(mp) = &shape.mask_pieces {
+        let mut body = String::new();
+        mp.iter().for_each(|p| svg_piece(&mut body, p, n, ""));
+        *n += 1;
+        writeln!(s, "<defs><mask id=\"pm{n}\" {}>{body}</mask></defs><g mask=\"url(#pm{n})\">", mask_area(shape.bbox().inflate(reach, reach))).unwrap();
+        close.insert_str(0, "</g>");
+    }
+    let mut extra = if shape.opacity < 1.0 { format!(" opacity=\"{}\"", shape.opacity) } else { String::new() };
+    if let Some(f) = &shape.fade {
+        // Fountain transparency: a mask painted with a white-to-clear gradient.
+        let (a, b) = f.ends(shape.bbox());
+        *n += 1;
+        let grad = if f.radial {
+            format!("<radialGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">", a.x, a.y, (b - a).hypot())
+        } else {
+            format!("<linearGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">", a.x, a.y, b.x, b.y)
+        };
+        let end = if f.radial { "</radialGradient>" } else { "</linearGradient>" };
+        let bb = shape.bbox().inflate(reach, reach);
+        writeln!(s, "<defs>{grad}<stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"{}\"/><stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"{}\"/>{end}<mask id=\"fm{n}\" {}><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"url(#fg{n})\"/></mask></defs>", f.start, f.end, mask_area(bb), bb.x0, bb.y0, bb.width(), bb.height()).unwrap();
+        extra.push_str(&format!(" mask=\"url(#fm{n})\""));
+    }
+    if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        writeln!(
+            s,
+            "<g{extra}><image{id_attr} width=\"{w}\" height=\"{h}\" preserveAspectRatio=\"none\" transform=\"{}\" href=\"data:image/png;base64,{data}\"/></g>",
+            svg_matrix(shape.transform)
+        )
+        .unwrap();
+        s.push_str(&close);
+        return;
+    }
+    let path = shape.to_path();
+    let fill = match &shape.fill {
+        Fill::None => "none".to_string(),
+        Fill::Solid(c) => hex(*c),
+        Fill::Pattern(p) => hex(p.average()),
+        Fill::Texture(t) => hex(t.average()),
+        Fill::Mesh(m) => hex(m.average()),
+        Fill::Fountain(f) => {
+            *n += 1;
+            let b = path.bounding_box();
+            let stops: String = f.render_stops().iter().map(|st| format!("<stop offset=\"{}\" stop-color=\"{}\"/>", st.pos, hex(st.color))).collect();
+            if f.kind == curvexa_core::fountain::Kind::Radial {
+                let c = f.centre(b);
+                writeln!(s, "<radialGradient id=\"f{n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">{stops}</radialGradient>", c.x, c.y, f.radius(b)).unwrap();
+            } else {
+                let (a, e) = gradient_line(b, f.angle);
+                writeln!(s, "<linearGradient id=\"f{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>", a.x, a.y, e.x, e.y).unwrap();
+            }
+            format!("url(#f{n})")
+        }
+        Fill::Linear { start, end, angle } => {
+            *n += 1;
+            let (a, b) = gradient_line(path.bounding_box(), *angle);
+            writeln!(
+                s,
+                "<linearGradient id=\"g{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>",
+                a.x, a.y, b.x, b.y, hex(*start), hex(*end)
+            )
+            .unwrap();
+            format!("url(#g{n})")
+        }
+    };
+    if shape.even_odd {
+        extra.push_str(" fill-rule=\"evenodd\"");
+    }
+    let area = curvexa_core::outline::closed_only(&path);
+    match &shape.stroke {
+        None => {
+            writeln!(s, "<path{id_attr} d=\"{}\" fill=\"{fill}\"{extra}/>", area.to_svg()).unwrap();
+        }
+        Some(st) => {
+            let (line, heads) = curvexa_core::outline::arrows(&path, st);
+            let attrs = svg_stroke(st);
+            if area == path && heads.is_empty() {
+                writeln!(s, "<path{id_attr} d=\"{}\" fill=\"{fill}\"{attrs}{extra}/>", path.to_svg()).unwrap();
+            } else {
+                // Open parts or arrowheads: the fill, the line and the heads separately.
+                writeln!(s, "<g{id_attr}{extra}>").unwrap();
+                if fill != "none" && !area.elements().is_empty() {
+                    writeln!(s, "<path d=\"{}\" fill=\"{fill}\"/>", area.to_svg()).unwrap();
+                }
+                writeln!(s, "<path d=\"{}\" fill=\"none\"{attrs}/>", line.to_svg()).unwrap();
+                for h in heads {
+                    writeln!(s, "<path d=\"{}\" fill=\"{}\"/>", h.to_svg(), hex(st.color)).unwrap();
+                }
+                s.push_str("</g>\n");
+            }
+        }
+    }
+    s.push_str(&close);
+}
+
 /// SVG for one page. Colours are written as sRGB (SVG has no CMYK).
 pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
     let composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;
@@ -193,7 +312,7 @@ pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
     let mut s = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}pt\" height=\"{h}pt\" viewBox=\"0 0 {w} {h}\">\n"
     );
-    let (mut clip_n, mut grad_n) = (0, 0);
+    let mut n = 0;
     // Pieces of one object share its id; only the first carries id="s<id>" (ids must be unique).
     let mut named = std::collections::HashSet::new();
     let pieces = export_pieces(pg);
@@ -201,120 +320,8 @@ pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
         let name = layer.name.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
         writeln!(s, "<g id=\"{name}\">").unwrap();
         for shape in pieces.iter().filter(|p| p.0 == li).map(|p| &p.1) {
-            // PowerClip contents: one nested clip group per frame they sit inside.
-            let mut close = String::new();
-            for (path, even_odd) in &shape.clip {
-                clip_n += 1;
-                let rule = if *even_odd { " clip-rule=\"evenodd\"" } else { "" };
-                writeln!(s, "<clipPath id=\"c{clip_n}\"><path d=\"{}\"{rule}/></clipPath><g clip-path=\"url(#c{clip_n})\">", path.to_svg()).unwrap();
-                close.push_str("</g>");
-            }
-            // Pattern or texture transparency: a mask of the pieces' colours (their lightness).
-            if let Some(mp) = &shape.mask_pieces {
-                grad_n += 1;
-                let body: String = mp
-                    .iter()
-                    .filter_map(|p| match &p.fill {
-                        Fill::Solid(c) => Some(format!("<path d=\"{}\" fill=\"{}\"/>", p.to_path().to_svg(), hex(*c))),
-                        _ => None,
-                    })
-                    .collect();
-                writeln!(s, "<defs><mask id=\"pm{grad_n}\" maskUnits=\"userSpaceOnUse\">{body}</mask></defs><g mask=\"url(#pm{grad_n})\">").unwrap();
-                close.insert_str(0, "</g>");
-            }
-            let id_attr = if named.insert(shape.id) { format!(" id=\"s{}\"", shape.id) } else { String::new() };
-            if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
-                use base64::Engine as _;
-                let data = base64::engine::general_purpose::STANDARD.encode(png);
-                let opacity = if shape.opacity < 1.0 { format!(" opacity=\"{}\"", shape.opacity) } else { String::new() };
-                writeln!(
-                    s,
-                    "<image{id_attr} width=\"{w}\" height=\"{h}\" preserveAspectRatio=\"none\" transform=\"{}\"{opacity} href=\"data:image/png;base64,{data}\"/>",
-                    svg_matrix(shape.transform)
-                )
-                .unwrap();
-                s.push_str(&close);
-                continue;
-            }
-            let path = shape.to_path();
-            let fill = match &shape.fill {
-                Fill::None => "none".to_string(),
-                Fill::Solid(c) => hex(*c),
-                Fill::Pattern(p) => hex(p.average()),
-                Fill::Texture(t) => hex(t.average()),
-                Fill::Mesh(m) => hex(m.average()),
-                Fill::Fountain(f) => {
-                    grad_n += 1;
-                    let b = path.bounding_box();
-                    let stops: String = f.render_stops().iter().map(|st| format!("<stop offset=\"{}\" stop-color=\"{}\"/>", st.pos, hex(st.color))).collect();
-                    if f.kind == curvexa_core::fountain::Kind::Radial {
-                        let c = f.centre(b);
-                        writeln!(s, "<radialGradient id=\"f{grad_n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">{stops}</radialGradient>", c.x, c.y, f.radius(b)).unwrap();
-                    } else {
-                        let (a, e) = gradient_line(b, f.angle);
-                        writeln!(s, "<linearGradient id=\"f{grad_n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>", a.x, a.y, e.x, e.y).unwrap();
-                    }
-                    format!("url(#f{grad_n})")
-                }
-                Fill::Linear { start, end, angle } => {
-                    grad_n += 1;
-                    let (a, b) = gradient_line(path.bounding_box(), *angle);
-                    writeln!(
-                        s,
-                        "<linearGradient id=\"g{grad_n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>",
-                        a.x, a.y, b.x, b.y, hex(*start), hex(*end)
-                    )
-                    .unwrap();
-                    format!("url(#g{grad_n})")
-                }
-            };
-            let mut extra = if shape.opacity < 1.0 { format!(" opacity=\"{}\"", shape.opacity) } else { String::new() };
-        if let Some(f) = &shape.fade {
-            // Fountain transparency: a mask painted with a white-to-clear gradient.
-            let (a, b) = f.ends(shape.bbox());
-            grad_n += 1;
-            let n = grad_n;
-            let grad = if f.radial {
-                format!("<radialGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">", a.x, a.y, (b - a).hypot())
-            } else {
-                format!("<linearGradient id=\"fg{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">", a.x, a.y, b.x, b.y)
-            };
-            let end = if f.radial { "</radialGradient>" } else { "</linearGradient>" };
-            let bb = shape.bbox().inflate(1.0, 1.0);
-            writeln!(s, "<defs>{grad}<stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"{}\"/><stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"{}\"/>{end}<mask id=\"fm{n}\" maskUnits=\"userSpaceOnUse\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"url(#fg{n})\"/></mask></defs>", f.start, f.end, bb.x0, bb.y0, bb.width(), bb.height()).unwrap();
-            extra.push_str(&format!(" mask=\"url(#fm{n})\""));
-        }
-            if shape.even_odd {
-                extra.push_str(" fill-rule=\"evenodd\"");
-            }
-            if !shape.blend.is_normal() {
-                extra.push_str(&format!(" style=\"mix-blend-mode:{}\"", css_blend(shape.blend)));
-            }
-            let area = curvexa_core::outline::closed_only(&path);
-            match &shape.stroke {
-                None => {
-                    writeln!(s, "<path{id_attr} d=\"{}\" fill=\"{fill}\"{extra}/>", area.to_svg()).unwrap();
-                }
-                Some(st) => {
-                    let (line, heads) = curvexa_core::outline::arrows(&path, st);
-                    let attrs = svg_stroke(st);
-                    if area == path && heads.is_empty() {
-                        writeln!(s, "<path{id_attr} d=\"{}\" fill=\"{fill}\"{attrs}{extra}/>", path.to_svg()).unwrap();
-                    } else {
-                        // Open parts or arrowheads: the fill, the line and the heads separately.
-                        writeln!(s, "<g{id_attr}{extra}>").unwrap();
-                        if fill != "none" && !area.elements().is_empty() {
-                            writeln!(s, "<path d=\"{}\" fill=\"{fill}\"/>", area.to_svg()).unwrap();
-                        }
-                        writeln!(s, "<path d=\"{}\" fill=\"none\"{attrs}/>", line.to_svg()).unwrap();
-                        for h in heads {
-                            writeln!(s, "<path d=\"{}\" fill=\"{}\"/>", h.to_svg(), hex(st.color)).unwrap();
-                        }
-                        s.push_str("</g>\n");
-                    }
-                }
-            }
-            s.push_str(&close);
+            let id = if named.insert(shape.id) { format!(" id=\"s{}\"", shape.id) } else { String::new() };
+            svg_piece(&mut s, shape, &mut n, &id);
         }
         s.push_str("</g>\n");
     }
@@ -446,26 +453,54 @@ fn image_matrix(shape: &curvexa_core::Shape, w: f64, h: f64) -> [f32; 6] {
     (shape.transform * kurbo::Affine::new([w, 0.0, 0.0, -h, 0.0, h])).as_coeffs().map(|v| v as f32)
 }
 
+/// Greys running from `a` to `b`, or from `a` out to `radius`: positions (0..1) and how light.
+fn grey_shading(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, radius: Option<f64>, a: kurbo::Point, b: kurbo::Point, stops: &[(f64, f64)]) -> Ref {
+    let mut stops = stops.to_vec();
+    // The function must cover 0..1.
+    let (first, last) = (stops[0], stops[stops.len() - 1]);
+    stops.insert(0, (0.0, first.1));
+    stops.push((1.0, last.1));
+    stops.dedup_by(|b, a| b.0 <= a.0 && b.1 == a.1);
+    if stops.len() < 2 {
+        stops.push((1.0, last.1));
+    }
+    let parts: Vec<Ref> = stops
+        .windows(2)
+        .map(|w| {
+            let id = alloc();
+            pdf.exponential_function(id).domain([0.0, 1.0]).c0([w[0].1 as f32]).c1([w[1].1 as f32]).n(1.0);
+            id
+        })
+        .collect();
+    let (func, sh) = (alloc(), alloc());
+    let mut st = pdf.stitching_function(func);
+    st.domain([0.0, 1.0]).functions(parts.iter().copied());
+    st.bounds(stops[1..stops.len() - 1].iter().map(|s| s.0 as f32));
+    st.encode(parts.iter().flat_map(|_| [0.0f32, 1.0]));
+    st.finish();
+    let mut shading = pdf.function_shading(sh);
+    if let Some(r) = radius {
+        shading.shading_type(FunctionShadingType::Radial);
+        shading.coords([a.x, a.y, 0.0, a.x, a.y, r].map(|v| v as f32));
+    } else {
+        shading.shading_type(FunctionShadingType::Axial);
+        shading.coords([a.x, a.y, b.x, b.y].map(|v| v as f32));
+    }
+    shading.color_space().device_gray();
+    shading.function(func).extend([true, true]);
+    shading.finish();
+    sh
+}
+
 /// A shape's fountain, pattern or texture transparency as a soft mask: a picture in greys
 /// (white opaque, black clear), in page space. Returns the group it is drawn in.
 fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std::collections::HashMap<*const u8, Ref>, shape: &curvexa_core::Shape, opts: &press::PressOptions, srgb_icc: Option<Ref>) -> Option<Ref> {
     let bb = shape.bbox().inflate(1.0, 1.0);
     let bbox = pdf_writer::Rect::new(bb.x0 as f32, bb.y0 as f32, bb.x1 as f32, bb.y1 as f32);
     let fade = shape.fade.map(|f| {
-        let (func, sh, form) = (alloc(), alloc(), alloc());
-        pdf.exponential_function(func).domain([0.0, 1.0]).c0([f.start as f32]).c1([f.end as f32]).n(1.0);
+        let form = alloc();
         let (a, b) = f.ends(shape.bbox());
-        let mut shading = pdf.function_shading(sh);
-        if f.radial {
-            shading.shading_type(FunctionShadingType::Radial);
-            shading.coords([a.x, a.y, 0.0, a.x, a.y, (b - a).hypot()].map(|v| v as f32));
-        } else {
-            shading.shading_type(FunctionShadingType::Axial);
-            shading.coords([a.x, a.y, b.x, b.y].map(|v| v as f32));
-        }
-        shading.color_space().device_gray();
-        shading.function(func).extend([true, true]);
-        shading.finish();
+        let sh = grey_shading(pdf, alloc, f.radial.then(|| (b - a).hypot()), a, b, &[(0.0, f.start), (1.0, f.end)]);
         let mut c = Content::new();
         c.shading(Name(b"Sh"));
         let data = c.finish();
@@ -478,6 +513,7 @@ fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std:
     let Some(pieces) = &shape.mask_pieces else { return fade };
     let mut c = Content::new();
     let mut images: Vec<(String, Ref)> = vec![];
+    let mut shades: Vec<(String, Ref)> = vec![];
     // The fade, if there is one too, on top of the pattern.
     let state = fade.map(|f| {
         let gs = alloc();
@@ -507,17 +543,35 @@ fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std:
                 let [r, g, b] = col.to_rgb();
                 (0.2126 * r + 0.7152 * g + 0.0722 * b) as f32 * p.opacity as f32
             };
-            // ponytail: a fountain inside a pattern tile counts as its middle colour.
+            let path = p.to_path();
+            // Its line (or centre and radius) and greys, for a fountain.
+            let run = match &p.fill {
+                Fill::Linear { start, end, angle } => {
+                    let (a, b) = gradient_line(path.bounding_box(), *angle);
+                    Some((None, a, b, vec![(0.0, grey(*start) as f64), (1.0, grey(*end) as f64)]))
+                }
+                Fill::Fountain(f) => {
+                    let b = path.bounding_box();
+                    let (r, (a, e)) = if f.kind == curvexa_core::fountain::Kind::Radial { (Some(f.radius(b)), (f.centre(b), f.centre(b))) } else { (None, gradient_line(b, f.angle)) };
+                    Some((r, a, e, f.render_stops().iter().map(|s| (s.pos, grey(s.color) as f64)).collect()))
+                }
+                _ => None,
+            };
+            if let Some((r, a, b, stops)) = run {
+                let name = format!("Sh{}", shades.len());
+                shades.push((name.clone(), grey_shading(pdf, alloc, r, a, b, &stops)));
+                c.save_state();
+                clipped_path(&mut c, &curvexa_core::outline::closed_only(&path), p.even_odd);
+                c.shading(Name(name.as_bytes()));
+                c.restore_state();
+            }
             let fill = match &p.fill {
-                Fill::None => None,
+                Fill::None | Fill::Linear { .. } | Fill::Fountain(_) => None,
                 Fill::Solid(col) => Some(grey(*col)),
-                Fill::Linear { start, end, .. } => Some((grey(*start) + grey(*end)) / 2.0),
-                Fill::Fountain(f) => Some(f.stops.iter().map(|s| grey(s.color)).sum::<f32>() / f.stops.len().max(1) as f32),
                 Fill::Pattern(p) => Some(grey(p.average())),
                 Fill::Texture(t) => Some(grey(t.average())),
                 Fill::Mesh(m) => Some(grey(m.average())),
             };
-            let path = p.to_path();
             if let Some(g) = fill {
                 c.set_fill_gray(g);
                 write_path(&mut c, &curvexa_core::outline::closed_only(&path));
@@ -540,6 +594,11 @@ fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std:
     if let Some(gs) = state {
         res.ext_g_states().pair(Name(b"GS"), gs);
     }
+    let mut dict = res.shadings();
+    for (name, id) in &shades {
+        dict.pair(Name(name.as_bytes()), *id);
+    }
+    dict.finish();
     let mut dict = res.x_objects();
     for (name, id) in &images {
         dict.pair(Name(name.as_bytes()), *id);
@@ -695,7 +754,8 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
             }
             let alpha = shape.opacity;
             let mask = soft_mask(&mut pdf, &mut alloc, &mut embedded, &shape, opts, srgb_icc);
-            if alpha < 1.0 || mask.is_some() || !shape.blend.is_normal() {
+            let masked = mask.is_some();
+            if alpha < 1.0 || masked || !shape.blend.is_normal() {
                 let gs = alloc();
                 let mut state = pdf.ext_graphics(gs);
                 state.non_stroking_alpha(alpha as f32).stroking_alpha(alpha as f32).blend_mode(pdf_blend(shape.blend));
@@ -723,7 +783,21 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
             }
             if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
                 let made = embed_image(&mut pdf, &mut alloc, &mut embedded, png, *w * shape.transform.determinant().abs().sqrt(), opts, srgb_icc);
-                if let Some(id) = made {
+                if let Some(mut id) = made {
+                    if masked {
+                        // A picture's own transparency takes the place of the fade around it,
+                        // unless the picture is in a group of its own.
+                        let form = alloc();
+                        let mut inner = Content::new();
+                        inner.x_object(Name(b"Im"));
+                        let data = inner.finish();
+                        let mut x = pdf.form_xobject(form, &data);
+                        x.bbox(pdf_writer::Rect::new(0.0, 0.0, 1.0, 1.0));
+                        x.group().transparency().isolated(true);
+                        x.resources().x_objects().pair(Name(b"Im"), id);
+                        x.finish();
+                        id = form;
+                    }
                     c.transform(image_matrix(&shape, *w, *h));
                     let name = format!("Im{}", images.len());
                     c.x_object(Name(name.as_bytes()));
@@ -1101,7 +1175,7 @@ mod tests {
         let mut e = curvexa_core::Engine::new(doc.clone());
         e.apply(curvexa_core::Command::PlaceInside { frame: 1, contents: vec![3] }).unwrap();
         let clipped_svg = to_svg(&e.doc, 0).unwrap();
-        assert!(clipped_svg.contains("<clipPath id=\"c1\">") && clipped_svg.contains("clip-path=\"url(#c1)\""));
+        assert!(clipped_svg.contains("<clipPath id=\"c") && clipped_svg.contains("clip-path=\"url(#c"));
         let clipped_pdf = String::from_utf8_lossy(&to_pdf(&e.doc)).into_owned();
         assert!(clipped_pdf.contains("W\nn") || clipped_pdf.contains("W*\nn"), "no clip operator in PDF");
         // Outline features reach both formats: a dashed, round-capped open line with an end arrow.
@@ -1140,7 +1214,7 @@ mod tests {
 }
 
 /// Drawing files `load` reads, by extension.
-pub const LOADABLE: [&str; 13] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "vsdx", "psd", "dxf", "svg"];
+pub const LOADABLE: [&str; 14] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "vsdx", "psd", "dxf", "svg", "svgz"];
 
 /// Runs a file reader; one that crashes on a damaged file gives an error, so the drawing
 /// already open is not lost with it.
@@ -1166,7 +1240,7 @@ pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
         "vsdx" => vsdx::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         "psd" => (psd::import(&bytes()?)?, vec![]),
         "dxf" => dxf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
-        "svg" => svg_import::import(&String::from_utf8_lossy(&bytes()?)).map(|(d, r)| (d, vec![r.summary()]))?,
+        "svg" | "svgz" => svg_import::import(bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         _ => (read_cvx(&bytes()?)?, vec![]),
     })
 }
@@ -1321,7 +1395,7 @@ mod damaged_tests {
             ("old cdr", include_bytes!("../tests/data/pantone286.cdr").to_vec(), |b| cdr::import(b).map(|d| d.0)),
             ("cmx", cmx_write::export(&doc).0, |b| cdr::import(b).map(|d| d.0)),
             ("pdf", to_pdf(&doc), |b| pdf_import::import(b).map(|d| d.0)),
-            ("svg", to_svg(&doc, 0).unwrap().into_bytes(), |b| svg_import::import(&String::from_utf8_lossy(b)).map(|d| d.0)),
+            ("svg", to_svg(&doc, 0).unwrap().into_bytes(), |b| svg_import::import(b).map(|d| d.0)),
             ("dxf", dxf::to_dxf(&doc, 0, dxf::DEFAULT_VERSION).unwrap(), |b| dxf::import(b).map(|d| d.0)),
             ("emf", include_bytes!("../tests/data/picture.emf").to_vec(), |b| emf::import(b).map(|d| d.0)),
             ("emf shapes", include_bytes!("../tests/data/shapes.emf").to_vec(), |b| emf::import(b).map(|d| d.0)),

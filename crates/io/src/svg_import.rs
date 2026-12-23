@@ -1,13 +1,13 @@
-//! SVG import: paths, rectangles, circles, ellipses, lines, polylines,
-//! polygons, groups and their transforms, text and embedded images; fill,
-//! stroke, widths, opacity and linear gradients, from attributes or style.
+//! SVG import. usvg reads the file (style sheets, symbols, units, markers and all) and gives
+//! a plain tree; here that becomes Curvexa objects: paths, live text, pictures, fountain
+//! fills, transparency, blend modes, PowerClips and masks.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use base64::Engine as _;
-use curvexa_core::{Color, Document, Fill, Geometry, Shape, Stroke, text};
-use kurbo::{Affine, BezPath, Point, Shape as _};
-use roxmltree::Node;
-use std::collections::HashMap;
+use crate::art::{self, Grad, Line, Spread};
+use curvexa_core::{Blend, Color, Document, Fill, Geometry, Shape, Stroke, text};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
+use std::sync::Arc;
+use usvg::fontdb;
 
 #[derive(Default, Debug)]
 pub struct Report {
@@ -25,303 +25,348 @@ impl Report {
     }
 }
 
-/// A length in points (px are 1/96 in; plain numbers are px).
-fn length(s: &str) -> Option<f64> {
-    let s = s.trim();
-    let (num, unit) = s.find(|c: char| c.is_ascii_alphabetic() || c == '%').map_or((s, ""), |i| (&s[..i], &s[i..]));
-    let v: f64 = num.trim().parse().ok()?;
-    Some(v * match unit {
-        "pt" => 1.0,
-        "mm" => 72.0 / 25.4,
-        "cm" => 72.0 / 2.54,
-        "in" => 72.0,
-        "pc" => 12.0,
-        _ => 0.75,
-    })
+fn affine(t: usvg::Transform) -> Affine {
+    Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
 }
 
-fn named(name: &str) -> Option<[u8; 3]> {
-    Some(match name {
-        "black" => [0, 0, 0],
-        "white" => [255, 255, 255],
-        "red" => [255, 0, 0],
-        "green" => [0, 128, 0],
-        "lime" => [0, 255, 0],
-        "blue" => [0, 0, 255],
-        "yellow" => [255, 255, 0],
-        "cyan" | "aqua" => [0, 255, 255],
-        "magenta" | "fuchsia" => [255, 0, 255],
-        "gray" | "grey" => [128, 128, 128],
-        "silver" => [192, 192, 192],
-        "maroon" => [128, 0, 0],
-        "navy" => [0, 0, 128],
-        "olive" => [128, 128, 0],
-        "purple" => [128, 0, 128],
-        "teal" => [0, 128, 128],
-        "orange" => [255, 165, 0],
-        "brown" => [165, 42, 42],
-        "pink" => [255, 192, 203],
-        _ => return None,
-    })
+fn colour(c: usvg::Color) -> Color {
+    let v = |c: u8| c as f64 / 255.0;
+    Color::Rgb { r: v(c.red), g: v(c.green), b: v(c.blue) }
 }
 
-fn colour(s: &str) -> Option<Color> {
-    let s = s.trim().to_lowercase();
-    let rgb = |c: [u8; 3]| Color::Rgb { r: c[0] as f64 / 255.0, g: c[1] as f64 / 255.0, b: c[2] as f64 / 255.0 };
-    if let Some(h) = s.strip_prefix('#') {
-        let v = |a: &str| u8::from_str_radix(a, 16).ok();
-        return match h.len() {
-            3 => Some(rgb([v(&h[0..1].repeat(2))?, v(&h[1..2].repeat(2))?, v(&h[2..3].repeat(2))?])),
-            6 | 8 => Some(rgb([v(&h[0..2])?, v(&h[2..4])?, v(&h[4..6])?])),
-            _ => None,
-        };
-    }
-    if let Some(inner) = s.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
-        let p: Vec<f64> = inner.split(',').filter_map(|x| {
-            let x = x.trim();
-            x.strip_suffix('%').map_or_else(|| x.parse().ok(), |pc| pc.parse::<f64>().ok().map(|v| v * 2.55))
-        }).collect();
-        return (p.len() == 3).then(|| rgb([p[0].clamp(0.0, 255.0) as u8, p[1].clamp(0.0, 255.0) as u8, p[2].clamp(0.0, 255.0) as u8]));
-    }
-    named(&s).map(rgb)
-}
-
-/// An SVG transform list.
-fn transform(s: &str) -> Affine {
-    let mut m = Affine::IDENTITY;
-    for part in s.split(')') {
-        let Some((name, args)) = part.split_once('(') else { continue };
-        let a: Vec<f64> = args.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect();
-        let g = |i: usize, d: f64| a.get(i).copied().unwrap_or(d);
-        let t = match name.trim() {
-            "matrix" if a.len() == 6 => Affine::new([a[0], a[1], a[2], a[3], a[4], a[5]]),
-            "translate" => Affine::translate((g(0, 0.0), g(1, 0.0))),
-            "scale" => Affine::scale_non_uniform(g(0, 1.0), g(1, g(0, 1.0))),
-            "rotate" => Affine::rotate_about(g(0, 0.0).to_radians(), Point::new(g(1, 0.0), g(2, 0.0))),
-            "skewX" => Affine::new([1.0, 0.0, g(0, 0.0).to_radians().tan(), 1.0, 0.0, 0.0]),
-            "skewY" => Affine::new([1.0, g(0, 0.0).to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
-            _ => Affine::IDENTITY,
-        };
-        m = m * t;
-    }
-    m
-}
-
-/// Style properties: from `style="a: b; ..."` over the attributes, inheriting from the parent.
-#[derive(Clone)]
-struct Style(HashMap<String, String>);
-
-impl Style {
-    fn child(&self, n: Node) -> Style {
-        let mut m = self.0.clone();
-        // Not inherited.
-        m.remove("opacity");
-        for a in n.attributes() {
-            if matches!(a.name(), "fill" | "stroke" | "stroke-width" | "opacity" | "fill-opacity" | "stroke-opacity" | "fill-rule" | "font-size" | "font-family" | "display" | "visibility" | "stroke-linecap" | "stroke-linejoin") {
-                m.insert(a.name().into(), a.value().into());
-            }
+fn outline(p: &usvg::tiny_skia_path::Path) -> BezPath {
+    use usvg::tiny_skia_path::PathSegment as S;
+    let pt = |p: usvg::tiny_skia_path::Point| Point::new(p.x as f64, p.y as f64);
+    let mut out = BezPath::new();
+    for s in p.segments() {
+        match s {
+            S::MoveTo(a) => out.move_to(pt(a)),
+            S::LineTo(a) => out.line_to(pt(a)),
+            S::QuadTo(a, b) => out.quad_to(pt(a), pt(b)),
+            S::CubicTo(a, b, c) => out.curve_to(pt(a), pt(b), pt(c)),
+            S::Close => out.close_path(),
         }
-        if let Some(st) = n.attribute("style") {
-            for decl in st.split(';') {
-                if let Some((k, v)) = decl.split_once(':') {
-                    m.insert(k.trim().into(), v.trim().into());
-                }
-            }
-        }
-        Style(m)
     }
-    fn get(&self, k: &str) -> Option<&str> {
-        self.0.get(k).map(String::as_str)
+    out
+}
+
+fn blend(b: usvg::BlendMode) -> Blend {
+    use usvg::BlendMode as M;
+    match b {
+        M::Normal => Blend::Normal,
+        M::Multiply => Blend::Multiply,
+        M::Screen => Blend::Screen,
+        M::Overlay => Blend::Overlay,
+        M::Darken => Blend::Darken,
+        M::Lighten => Blend::Lighten,
+        M::ColorDodge => Blend::ColorDodge,
+        M::ColorBurn => Blend::ColorBurn,
+        M::HardLight => Blend::HardLight,
+        M::SoftLight => Blend::SoftLight,
+        M::Difference => Blend::Difference,
+        M::Exclusion => Blend::Exclusion,
+        M::Hue => Blend::Hue,
+        M::Saturation => Blend::Saturation,
+        M::Color => Blend::Color,
+        M::Luminosity => Blend::Luminosity,
+        M::PlusLighter => Blend::Add,
     }
 }
 
-struct Ctx<'a> {
-    gradients: HashMap<String, (Vec<Color>, (f64, f64, f64, f64))>,
+/// The family of `f` to use: the first one this computer has, else the first asked for.
+fn family(f: &usvg::Font) -> String {
+    use usvg::FontFamily as F;
+    let db = text::fonts();
+    let name = |f: &F| match f {
+        F::Serif => db.family_name(&fontdb::Family::Serif).to_string(),
+        F::SansSerif => db.family_name(&fontdb::Family::SansSerif).to_string(),
+        F::Cursive => db.family_name(&fontdb::Family::Cursive).to_string(),
+        F::Fantasy => db.family_name(&fontdb::Family::Fantasy).to_string(),
+        F::Monospace => db.family_name(&fontdb::Family::Monospace).to_string(),
+        F::Named(n) => n.to_string(),
+    };
+    let names: Vec<String> = f.families().iter().map(name).collect();
+    let have = |n: &String| db.faces().any(|x| x.families.iter().any(|(m, _)| m.eq_ignore_ascii_case(n)));
+    names.iter().find(|n| have(n)).or(names.first()).cloned().unwrap_or_else(|| "Arial".into())
+}
+
+#[derive(Default)]
+struct Reader {
     report: Report,
-    _doc: std::marker::PhantomData<&'a ()>,
+    /// The last gradient painted and where, for telling a mask that is only a gradient.
+    grad: Option<(Rect, Grad)>,
 }
 
-impl Ctx<'_> {
-    fn paint(&self, v: Option<&str>) -> Option<Fill> {
-        let v = v?.trim();
-        if v == "none" {
-            return Some(Fill::None);
-        }
-        if let Some(id) = v.strip_prefix("url(#").and_then(|x| x.split(')').next()) {
-            let (stops, (x1, y1, x2, y2)) = self.gradients.get(id)?;
-            return Some(match stops.as_slice() {
-                [] => Fill::None,
-                [c] => Fill::Solid(*c),
-                // CorelDRAW angles: counter-clockwise from pointing right, y up.
-                [a, .., b] => Fill::Linear { start: *a, end: *b, angle: (-(y2 - y1)).atan2(x2 - x1).to_degrees() },
-            });
-        }
-        colour(v).map(Fill::Solid)
+impl Reader {
+    fn note(&mut self, what: &str) {
+        *self.report.skipped.entry(what.into()).or_default() += 1;
     }
 
-    fn style(&self, s: &mut Shape, st: &Style, scale: f64) {
-        s.fill = self.paint(st.get("fill")).unwrap_or(Fill::Solid(Color::BLACK));
-        s.even_odd = st.get("fill-rule") == Some("evenodd");
-        s.stroke = match self.paint(st.get("stroke")) {
-            Some(Fill::Solid(c)) => {
-                let w = st.get("stroke-width").and_then(length).map_or(1.0, |v| v / 0.75) * scale;
-                let mut k = Stroke::solid(c, w);
-                k.cap = match st.get("stroke-linecap") {
-                    Some("round") => curvexa_core::Cap::Round,
-                    Some("square") => curvexa_core::Cap::Square,
-                    _ => curvexa_core::Cap::Butt,
-                };
-                k.join = match st.get("stroke-linejoin") {
-                    Some("round") => curvexa_core::Join::Round,
-                    Some("bevel") => curvexa_core::Join::Bevel,
-                    _ => curvexa_core::Join::Miter,
-                };
-                Some(k)
-            }
-            Some(Fill::Linear { start, .. }) => Some(Stroke::solid(start, st.get("stroke-width").and_then(length).map_or(1.0, |v| v / 0.75) * scale)),
-            _ => None,
+    /// `path` (on the page) painted with `paint`, whose own space `m` puts on the page.
+    fn paint(&mut self, path: &BezPath, even_odd: bool, paint: &usvg::Paint, opacity: f64, m: Affine) -> Vec<Shape> {
+        let grad = |g: &usvg::BaseGradient, line: Line| Grad {
+            place: m * affine(g.transform()),
+            line,
+            stops: g.stops().iter().map(|s| (s.offset().get() as f64, [s.color().red as f64 / 255.0, s.color().green as f64 / 255.0, s.color().blue as f64 / 255.0, s.opacity().get() as f64])).collect(),
+            spread: match g.spread_method() {
+                usvg::SpreadMethod::Pad => Spread::Pad,
+                usvg::SpreadMethod::Reflect => Spread::Reflect,
+                usvg::SpreadMethod::Repeat => Spread::Repeat,
+            },
         };
-        let num = |k: &str| st.get(k).and_then(|v| v.trim().parse::<f64>().ok());
-        s.opacity = num("opacity").unwrap_or(1.0) * num("fill-opacity").unwrap_or(1.0);
+        let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
+        let g = match paint {
+            usvg::Paint::Color(c) => return vec![art::solid(path, even_odd, colour(*c), opacity)],
+            usvg::Paint::LinearGradient(g) => grad(g, Line::Linear(p(g.x1(), g.y1()), p(g.x2(), g.y2()))),
+            // ponytail: the focus of a radial gradient is taken to be its centre.
+            usvg::Paint::RadialGradient(g) => grad(g, Line::Radial(p(g.cx(), g.cy()), g.fr().get() as f64, g.r().get() as f64)),
+            usvg::Paint::Pattern(t) => {
+                let mut tile = vec![];
+                self.children(t.root(), Affine::IDENTITY, &mut tile);
+                let r = t.rect();
+                let cell = Rect::new(r.left() as f64, r.top() as f64, r.right() as f64, r.bottom() as f64);
+                let tile = art::clip(&cell.to_path(0.1), false, tile);
+                let place = m * affine(t.transform());
+                return match art::tiled(path, even_odd, &tile, cell, (cell.width(), cell.height()), place) {
+                    Some(mut v) => {
+                        v.iter_mut().for_each(|s| s.opacity *= opacity);
+                        v
+                    }
+                    None => {
+                        self.note("patterns with too many tiles");
+                        vec![]
+                    }
+                };
+            }
+        };
+        self.grad = Some((path.bounding_box(), g.clone()));
+        let mut v = g.paint(path, even_odd);
+        v.iter_mut().for_each(|s| s.opacity *= opacity);
+        v
     }
 
-    fn walk(&mut self, n: Node, parent: &Style, m: Affine, out: &mut Vec<Shape>) {
-        let st = parent.child(n);
-        if st.get("display") == Some("none") || st.get("visibility") == Some("hidden") {
+    fn path(&mut self, p: &usvg::Path, m: Affine, out: &mut Vec<Shape>) {
+        if !p.is_visible() {
             return;
         }
-        let m = n.attribute("transform").map_or(m, |t| m * transform(t));
-        let f = |k: &str| n.attribute(k).and_then(length).map(|v| v / 0.75).unwrap_or(0.0);
-        let scale = m.determinant().abs().sqrt();
-        let path: Option<BezPath> = match n.tag_name().name() {
-            "g" | "svg" | "a" | "switch" => {
-                for c in n.children().filter(|c| c.is_element()) {
-                    self.walk(c, &st, m, out);
-                }
-                return;
-            }
-            "path" => n.attribute("d").and_then(|d| BezPath::from_svg(d).ok()),
-            "rect" => {
-                let (rx, ry) = (f("rx"), f("ry"));
-                let r = kurbo::Rect::new(f("x"), f("y"), f("x") + f("width"), f("y") + f("height"));
-                Some(if rx > 0.0 || ry > 0.0 { kurbo::RoundedRect::from_rect(r, rx.max(ry)).to_path(0.01) } else { r.to_path(0.01) })
-            }
-            "circle" => Some(kurbo::Circle::new((f("cx"), f("cy")), f("r")).to_path(0.01)),
-            "ellipse" => Some(kurbo::Ellipse::new((f("cx"), f("cy")), (f("rx"), f("ry")), 0.0).to_path(0.01)),
-            "line" => {
-                let mut p = BezPath::new();
-                p.move_to((f("x1"), f("y1")));
-                p.line_to((f("x2"), f("y2")));
-                Some(p)
-            }
-            "polyline" | "polygon" => {
-                let v: Vec<f64> = n.attribute("points").unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect();
-                let mut p = BezPath::new();
-                for (i, q) in v.chunks_exact(2).enumerate() {
-                    if i == 0 { p.move_to((q[0], q[1])) } else { p.line_to((q[0], q[1])) }
-                }
-                if n.tag_name().name() == "polygon" {
-                    p.close_path();
-                }
-                Some(p)
-            }
-            "text" => {
-                let t: String = n.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect::<Vec<_>>().join("");
-                let first_child = n.children().find(|c| c.has_tag_name("tspan"));
-                let pos = |k: &str| n.attribute(k).or_else(|| first_child.and_then(|c| c.attribute(k))).and_then(|v| v.split_whitespace().next()).and_then(length).map(|v| v / 0.75).unwrap_or(0.0);
-                let size = st.get("font-size").and_then(length).map_or(16.0, |v| v / 0.75) * scale;
-                let fam = st.get("font-family").map(|f| f.split(',').next().unwrap_or("Arial").trim().trim_matches(['\'', '"']).to_string()).unwrap_or_else(|| "Arial".into());
-                if !t.trim().is_empty() {
-                    let at = m * Point::new(pos("x"), pos("y"));
-                    let geometry = Geometry::Text { text: t.trim().to_string(), font: fam, size, spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() };
-                    let mut s = Shape::new(geometry, Affine::translate(at.to_vec2()));
-                    s.fill = self.paint(st.get("fill")).unwrap_or(Fill::Solid(Color::BLACK));
-                    s.stroke = None;
-                    out.push(s);
-                    self.report.objects += 1;
-                }
-                return;
-            }
-            "image" => {
-                let href = n.attributes().find(|a| a.name() == "href").map(|a| a.value()).unwrap_or("");
-                if let Some(data) = href.split_once("base64,").map(|x| x.1) {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) {
-                        if let Some(png) = to_png(&bytes) {
-                            let (w, h) = (f("width"), f("height"));
-                            let mut s = Shape::new(Geometry::Image { w, h, png: png.into() }, m * Affine::translate((f("x"), f("y"))));
-                            s.stroke = None;
-                            out.push(s);
-                            self.report.objects += 1;
-                            return;
-                        }
-                    }
-                }
-                *self.report.skipped.entry("linked images".into()).or_default() += 1;
-                return;
-            }
-            "defs" | "title" | "desc" | "metadata" | "style" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "symbol" | "marker" | "pattern" => return,
-            other => {
-                *self.report.skipped.entry(format!("<{other}> elements")).or_default() += 1;
-                return;
-            }
+        let path = m * outline(p.data());
+        if path.elements().len() < 2 {
+            return;
+        }
+        let even_odd = p.fill().is_some_and(|f| f.rule() == usvg::FillRule::EvenOdd);
+        let fill = p.fill().map_or(vec![], |f| self.paint(&path, even_odd, f.paint(), f.opacity().get() as f64, m));
+        let Some(k) = p.stroke() else {
+            out.extend(fill);
+            return;
         };
-        let Some(p) = path.filter(|p| p.elements().len() > 1) else { return };
-        let mut s = Shape::new(Geometry::Path(m * p), Affine::IDENTITY);
-        self.style(&mut s, &st, scale);
-        out.push(s);
-        self.report.objects += 1;
+        let width = k.width().get() as f64 * m.determinant().abs().sqrt();
+        let c = match k.paint() {
+            usvg::Paint::Color(c) => Some(colour(*c)),
+            _ => None,
+        };
+        let mut st = Stroke::solid(c.unwrap_or(Color::BLACK), width);
+        st.cap = match k.linecap() {
+            usvg::LineCap::Butt => curvexa_core::Cap::Butt,
+            usvg::LineCap::Round => curvexa_core::Cap::Round,
+            usvg::LineCap::Square => curvexa_core::Cap::Square,
+        };
+        st.join = match k.linejoin() {
+            usvg::LineJoin::Round => curvexa_core::Join::Round,
+            usvg::LineJoin::Bevel => curvexa_core::Join::Bevel,
+            _ => curvexa_core::Join::Miter,
+        };
+        st.miter = (2.0 * (1.0 / k.miterlimit().get().max(1.0) as f64).asin()).to_degrees();
+        // Limitation: where a dash pattern starts is not kept.
+        st.dash = k.dasharray().map_or(vec![], |d| d.iter().map(|v| *v as f64 / (k.width().get() as f64)).collect());
+        if c.is_none() {
+            // A line of many colours is the area it covers, painted.
+            let area = art::line_area(path, st);
+            out.extend(fill);
+            out.extend(self.paint(&area, false, k.paint(), k.opacity().get() as f64, m));
+        } else if k.opacity().get() < 1.0 || p.paint_order() == usvg::PaintOrder::StrokeAndFill {
+            let mut line = art::filled_and_stroked(path, even_odd, vec![], Some(st)).remove(0);
+            line.opacity = k.opacity().get() as f64;
+            if p.paint_order() == usvg::PaintOrder::StrokeAndFill {
+                out.push(line);
+                out.extend(fill);
+            } else {
+                out.extend(fill);
+                out.push(line);
+            }
+        } else {
+            out.extend(art::filled_and_stroked(path, even_odd, fill, Some(st)));
+        }
+    }
+
+    /// Text as live text when it is plain enough, else as its outlines.
+    fn text(&mut self, t: &usvg::Text, m: Affine, out: &mut Vec<Shape>) {
+        let zero = |v: &[f32]| v.iter().all(|x| *x == 0.0);
+        let simple = zero(t.dx()) && zero(t.dy()) && zero(t.rotate()) && t.writing_mode() == usvg::WritingMode::LeftToRight && t.chunks().iter().enumerate().all(|(i, c)| {
+            (i == 0 || c.x().is_some() && c.y().is_some()) && matches!(c.text_flow(), usvg::TextFlow::Linear) && c.spans().iter().all(|s| {
+                matches!(s.fill().map(|f| f.paint()), Some(usvg::Paint::Color(_))) && s.stroke().is_none() && s.is_visible() && s.baseline_shift().iter().all(|b| matches!(b, usvg::BaselineShift::Baseline)) && s.word_spacing() == 0.0 && s.text_length().is_none() && !s.small_caps()
+            })
+        });
+        if !simple {
+            self.children(t.flattened(), m, out);
+            return;
+        }
+        let k = m.determinant().abs().sqrt().max(1e-9);
+        for c in t.chunks() {
+            let Some(first) = c.spans().first() else { continue };
+            let size = |s: &usvg::TextSpan| s.font_size().get() as f64 * k;
+            let fill = |s: &usvg::TextSpan| match s.fill().map(|f| f.paint()) {
+                Some(usvg::Paint::Color(c)) => colour(*c),
+                _ => Color::BLACK,
+            };
+            let (font, font_size, col) = (family(first.font()), size(first), fill(first));
+            let spans: Vec<text::TextSpan> = c
+                .spans()
+                .iter()
+                .map(|s| {
+                    let (f, z, c2) = (family(s.font()), size(s), fill(s));
+                    text::TextSpan {
+                        text: c.text().get(s.start()..s.end()).unwrap_or("").to_string(),
+                        font: (f != font).then_some(f),
+                        size: (z != font_size).then_some(z),
+                        bold: s.font().weight() >= 600,
+                        italic: s.font().style() != usvg::FontStyle::Normal,
+                        tracking: s.letter_spacing() as f64 / s.font_size().get() as f64,
+                        color: (c2 != col).then_some(c2),
+                        underline: s.decoration().underline().is_some(),
+                        overline: s.decoration().overline().is_some(),
+                        strike: s.decoration().line_through().is_some(),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let words: String = spans.iter().map(|s| s.text.as_str()).collect();
+            if words.trim().is_empty() {
+                continue;
+            }
+            let plain = matches!(spans.as_slice(), [s] if *s == text::TextSpan { text: words.clone(), ..Default::default() });
+            let align = match c.anchor() {
+                usvg::TextAnchor::Start => text::Align::Left,
+                usvg::TextAnchor::Middle => text::Align::Center,
+                usvg::TextAnchor::End => text::Align::Right,
+            };
+            let geometry = Geometry::Text { text: words, font, size: font_size, spans: if plain { vec![] } else { spans }, align, wrap: None, para: Default::default() };
+            let at = Point::new(c.x().unwrap_or(0.0) as f64, c.y().unwrap_or(0.0) as f64);
+            let mut s = Shape::new(geometry, m * Affine::translate(at.to_vec2()) * Affine::scale(1.0 / k));
+            (s.fill, s.stroke, s.opacity) = (Fill::Solid(col), None, first.fill().map_or(1.0, |f| f.opacity().get() as f64));
+            out.push(s);
+        }
+    }
+
+    fn image(&mut self, i: &usvg::Image, m: Affine, out: &mut Vec<Shape>) {
+        if !i.is_visible() {
+            return;
+        }
+        let bytes = match i.kind() {
+            usvg::ImageKind::SVG(t) => return self.children(t.root(), m, out),
+            usvg::ImageKind::JPEG(b) | usvg::ImageKind::PNG(b) | usvg::ImageKind::GIF(b) | usvg::ImageKind::WEBP(b) => b,
+        };
+        let size = i.size();
+        let place = m * Affine::scale_non_uniform(size.width() as f64, size.height() as f64);
+        let made = image::load_from_memory(bytes).ok().and_then(|p| {
+            let p = p.to_rgba8();
+            art::picture(p.width(), p.height(), p.as_raw(), place)
+        });
+        match made {
+            Some(s) => out.push(s),
+            None => self.note("pictures in a form this reader can't decode"),
+        }
+    }
+
+    /// Everything a clip path lets through, as one path.
+    fn clip_area(c: &usvg::ClipPath, m: Affine) -> (BezPath, bool) {
+        fn gather(g: &usvg::Group, m: Affine, area: &mut BezPath, rules: &mut Vec<bool>) {
+            for n in g.children() {
+                match n {
+                    usvg::Node::Group(g) => gather(g, m * affine(g.transform()), area, rules),
+                    usvg::Node::Path(p) => {
+                        area.extend(art::force_closed(&(m * outline(p.data()))));
+                        rules.push(p.fill().is_some_and(|f| f.rule() == usvg::FillRule::EvenOdd));
+                    }
+                    usvg::Node::Text(t) => gather(t.flattened(), m, area, rules),
+                    usvg::Node::Image(_) => {}
+                }
+            }
+        }
+        let (mut area, mut rules) = (BezPath::new(), vec![]);
+        gather(c.root(), m * affine(c.transform()), &mut area, &mut rules);
+        (area, rules == [true])
+    }
+
+    fn children(&mut self, g: &usvg::Group, m: Affine, out: &mut Vec<Shape>) {
+        for n in g.children() {
+            match n {
+                usvg::Node::Group(g) => self.group(g, m, out),
+                usvg::Node::Path(p) => self.path(p, m, out),
+                usvg::Node::Image(i) => self.image(i, m, out),
+                usvg::Node::Text(t) => self.text(t, m, out),
+            }
+        }
+    }
+
+    fn group(&mut self, g: &usvg::Group, m: Affine, out: &mut Vec<Shape>) {
+        let m = m * affine(g.transform());
+        let mut inside = vec![];
+        self.children(g, m, &mut inside);
+        if !g.filters().is_empty() {
+            self.note("filter effects");
+        }
+        let mut next = g.clip_path();
+        while let Some(c) = next {
+            let (area, even_odd) = Self::clip_area(c, m);
+            inside = art::clip(&area, even_odd, inside);
+            next = c.clip_path();
+        }
+        let mut next = g.mask();
+        while let Some(k) = next {
+            let mut r = Reader::default();
+            let mut shapes = vec![];
+            r.children(k.root(), m, &mut shapes);
+            // Outside its box a mask hides everything.
+            let b = k.rect();
+            let area = m * Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64).to_path(0.1);
+            let grad = r.grad.take().filter(|_| shapes.len() == 1);
+            let luminance = k.kind() == usvg::MaskType::Luminance;
+            inside = art::clip(&area, false, art::mask(inside, &art::Mask { shapes, grad, luminance, backdrop: 0.0, curve: None }));
+            next = k.mask();
+        }
+        let (opacity, mode) = (g.opacity().get() as f64, blend(g.blend_mode()));
+        if opacity < 1.0 || !mode.is_normal() {
+            inside = art::group(inside).into_iter().collect();
+            for s in &mut inside {
+                s.opacity *= opacity;
+                s.blend = if mode.is_normal() { s.blend } else { mode };
+            }
+        }
+        out.extend(inside);
     }
 }
 
-/// PNG bytes as they are; a JPEG made a PNG.
-fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        return Some(bytes.to_vec());
-    }
-    let pm = tiny_skia::Pixmap::decode_png(bytes).ok()?;
-    pm.encode_png().ok()
+/// Reads an SVG (plain or gzipped) into a one-page document of the drawing's size (px are 1/96 inch).
+pub fn import(src: impl AsRef<[u8]>) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(src.as_ref()))
 }
 
-/// Reads an SVG into a one-page document of the drawing's size (px are 1/96 inch).
-pub fn import(src: &str) -> Result<(Document, Report), String> {
-    crate::guarded(|| read(src))
-}
-
-fn read(src: &str) -> Result<(Document, Report), String> {
-    let x = roxmltree::Document::parse(src).map_err(|e| format!("not readable SVG: {e}"))?;
-    let root = x.root_element();
-    if root.tag_name().name() != "svg" {
-        return Err("not an SVG file".into());
-    }
-    let vb: Vec<f64> = root.attribute("viewBox").map(|v| v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
-    let (w, h) = (root.attribute("width").and_then(length), root.attribute("height").and_then(length));
-    // User units to points: the viewBox fitted to width × height, else 1 unit = 1 px.
-    let (page_w, page_h, m) = match (vb.as_slice(), w, h) {
-        ([x0, y0, vw, vh], Some(w), Some(h)) => (w, h, Affine::scale_non_uniform(w / vw, h / vh) * Affine::translate((-x0, -y0))),
-        ([x0, y0, vw, vh], _, _) => (vw * 0.75, vh * 0.75, Affine::scale(0.75) * Affine::translate((-x0, -y0))),
-        (_, w, h) => (w.unwrap_or(595.0), h.unwrap_or(842.0), Affine::scale(0.75)),
-    };
-    let mut ctx = Ctx { gradients: HashMap::new(), report: Report::default(), _doc: std::marker::PhantomData };
-    for g in x.descendants().filter(|n| n.has_tag_name("linearGradient") || n.has_tag_name("radialGradient")) {
-        let Some(id) = g.attribute("id") else { continue };
-        // Stops may come from another gradient (xlink:href).
-        let src = g.attributes().find(|a| a.name() == "href").and_then(|a| x.descendants().find(|n| n.attribute("id") == a.value().strip_prefix('#')));
-        let stops: Vec<Color> = [Some(g), src].into_iter().flatten().flat_map(|n| n.children().filter(|c| c.has_tag_name("stop"))).filter_map(|s| {
-            let st = Style(HashMap::new()).child(s);
-            colour(s.attribute("stop-color").or(st.0.get("stop-color").map(String::as_str)).unwrap_or("black"))
-        }).collect();
-        let num = |k: &str, d: f64| g.attribute(k).and_then(|v| v.trim_end_matches('%').parse::<f64>().ok()).unwrap_or(d);
-        ctx.gradients.insert(id.into(), (stops, (num("x1", 0.0), num("y1", 0.0), num("x2", 1.0), num("y2", 0.0))));
-    }
+fn read(src: &[u8]) -> Result<(Document, Report), String> {
+    let fonts = usvg::FontdbResolver::new(|| Arc::new(text::fonts().clone()));
+    let resolvers = usvg::Resolvers { font: &fonts, ..Default::default() };
+    // Old files that are not UTF-8: their stray letters are lost, the drawing is not.
+    let text = if src.starts_with(&[0x1f, 0x8b]) { src.into() } else { String::from_utf8_lossy(src).into_owned().into_bytes() };
+    let tree = usvg::Tree::from_data(&text, &usvg::Options::default(), &resolvers).map_err(|e| format!("not readable SVG: {e}"))?;
+    let (w, h) = (tree.size().width() as f64 * 0.75, tree.size().height() as f64 * 0.75);
+    let mut r = Reader::default();
     let mut shapes = vec![];
-    ctx.walk(root, &Style(HashMap::new()), m, &mut shapes);
-    let mut doc = Document::new(page_w.max(1.0), page_h.max(1.0));
-    for (i, mut s) in shapes.into_iter().enumerate() {
-        s.id = i as u64 + 1;
-        doc.pages[0].layers[0].shapes.push(s);
-    }
-    doc.next_id = doc.pages[0].layers[0].shapes.len() as u64 + 1;
-    Ok((doc, ctx.report))
+    r.group(tree.root(), Affine::scale(0.75), &mut shapes);
+    r.report.objects = shapes.len();
+    let mut doc = Document::new(w.max(1.0), h.max(1.0));
+    doc.next_id = 1;
+    art::number(&mut shapes, &mut doc.next_id);
+    doc.pages[0].layers[0].shapes = shapes;
+    Ok((doc, r.report))
 }
 
 #[cfg(test)]
@@ -344,14 +389,14 @@ mod tests {
         let (doc, report) = import(src).unwrap();
         assert_eq!(report.objects, 5, "{}", report.summary());
         let mm = 72.0 / 25.4;
-        assert!((doc.pages[0].width - 200.0 * mm).abs() < 1e-6);
+        assert!((doc.pages[0].width - 200.0 * mm).abs() < 1e-3);
         let s = &doc.pages[0].layers[0].shapes;
         let r = s[0].bbox();
-        assert!((r.x0 - 10.0 * mm).abs() < 1e-6 && (r.width() - 50.0 * mm).abs() < 1e-6, "{r:?}");
+        assert!((r.x0 - 10.0 * mm).abs() < 1e-3 && (r.width() - 50.0 * mm).abs() < 1e-3, "{r:?}");
         assert_eq!(s[0].fill, Fill::Solid(Color::Rgb { r: 0.0, g: 1.0, b: 0.0 }));
-        assert!((s[0].stroke.as_ref().unwrap().width - 2.0 * mm).abs() < 1e-6);
+        assert!((s[0].stroke.as_ref().unwrap().width - 2.0 * mm).abs() < 1e-3);
         assert_eq!(s[1].fill, Fill::Solid(Color::Rgb { r: 0.0, g: 0.0, b: 1.0 }), "inherited from the group's style");
-        assert!((s[1].bbox().center().x - 120.0 * mm).abs() < 1e-6, "group transform");
+        assert!((s[1].bbox().center().x - 120.0 * mm).abs() < 1e-3, "group transform");
         assert!(matches!(s[2].fill, Fill::Linear { .. }) && (s[2].opacity - 0.5).abs() < 1e-9);
         assert_eq!(s[3].fill, Fill::None);
         let Geometry::Text { text, font, .. } = &s[4].geometry else { panic!() };
@@ -359,12 +404,38 @@ mod tests {
         assert!(import("<html/>").is_err());
     }
 
+    /// What other programs' files hold: style sheets, symbols, clips, masks, group opacity,
+    /// blend modes, dashes, turned text and open paths that are filled.
     #[test]
-    fn units_and_transforms() {
-        assert_eq!(length("96"), Some(72.0));
-        assert_eq!(length("1in"), Some(72.0));
-        let m = transform("translate(10, 5) scale(2)");
-        assert_eq!(m * Point::new(1.0, 1.0), Point::new(12.0, 7.0));
-        assert_eq!(colour("#abc"), Some(Color::Rgb { r: 0xaa as f64 / 255.0, g: 0xbb as f64 / 255.0, b: 0xcc as f64 / 255.0 }));
+    fn reads_what_other_programs_write() {
+        let src = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 400" width="400" height="400">
+            <style>.st0{fill:#FF0000;stroke:#0000FF;stroke-width:2;stroke-dasharray:4 2}</style>
+            <defs>
+              <rect id="box" width="20" height="20" fill="lime"/>
+              <clipPath id="c"><circle cx="100" cy="100" r="30"/></clipPath>
+              <linearGradient id="fade" x1="0" x2="1"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
+              <mask id="m" maskContentUnits="objectBoundingBox"><rect width="1" height="1" fill="url(#fade)"/></mask>
+            </defs>
+            <path class="st0" d="M10 10h40v40h-40z"/>
+            <use xlink:href="#box" x="60" y="10"/>
+            <rect clip-path="url(#c)" x="60" y="60" width="80" height="80"/>
+            <rect mask="url(#m)" x="200" y="0" width="100" height="50"/>
+            <g opacity="0.5" style="mix-blend-mode:multiply"><rect x="0" y="200" width="9" height="9"/><rect x="20" y="200" width="9" height="9"/></g>
+            <text transform="translate(300 300) rotate(-90)" font-size="20" text-anchor="middle">Up</text>
+            <path d="M300 200l20 0l0 20" fill="teal"/>
+          </svg>"##;
+        let (doc, _) = import(src).unwrap();
+        let s = &doc.pages[0].layers[0].shapes;
+        assert_eq!(s.len(), 7, "{s:#?}");
+        assert_eq!(s[0].fill, Fill::Solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), "style sheet");
+        assert_eq!(s[0].stroke.as_ref().unwrap().dash, [2.0, 1.0]);
+        assert!((s[1].bbox().x0 - 45.0).abs() < 1e-3, "a repeated symbol in its place");
+        assert!(matches!(&s[2].geometry, Geometry::Clip { frame, .. } if (frame.bbox().width() - 45.0).abs() < 0.1), "clip path");
+        let f = s[3].fade.expect("a gradient mask is a fade");
+        assert!((f.start - 1.0).abs() < 0.01 && f.end.abs() < 0.01 && f.angle.abs() < 0.01, "{f:?}");
+        assert!(matches!(&s[4].geometry, Geometry::Group(v) if v.len() == 2) && s[4].opacity == 0.5 && s[4].blend == Blend::Multiply);
+        let Geometry::Text { align, size, .. } = &s[5].geometry else { panic!() };
+        assert!(*align == text::Align::Center && (size - 15.0).abs() < 1e-3 && (s[5].transform.as_coeffs()[1] + 1.0).abs() < 1e-3, "turned text");
+        assert!(!curvexa_core::outline::closed_only(&s[6].to_path()).elements().is_empty(), "an open path is still filled");
     }
 }

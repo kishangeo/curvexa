@@ -24,3 +24,7 @@ getrandom = "0.4"
 lopdf = "0.47.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 subsetter = "0.2.6"
+# SVG files read into a plain tree (Apache-2.0 OR MIT).
+usvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "svgz"] }
+# PDF pages run and handed over as drawing calls (Apache-2.0 OR MIT).
+hayro-interpret = "0.10"

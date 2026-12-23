@@ -1,13 +1,20 @@
-//! PDF import (also Illustrator files saved with PDF content): each page's
-//! paths with their fills and outlines (RGB, grey and CMYK colours, line
-//! widths, caps, joins, dashes), text as text, and images, through nested
-//! forms. Clipping and shading are not applied.
+//! PDF import (also Illustrator files saved with PDF content). hayro runs each page and
+//! hands over what it draws; here that becomes Curvexa objects: paths with their colours
+//! (CMYK kept), live text where the font is installed here (outlines where it is not),
+//! pictures, fountain fills, transparency, blend modes, PowerClips and soft masks.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use curvexa_core::{Color, Document, Fill, Geometry, Layer, Page, Shape, Stroke, text};
-use kurbo::{Affine, BezPath, Point};
-use lopdf::{Dictionary, Object, content::Content};
-use std::collections::BTreeMap;
+use crate::art::{self, Grad, Line};
+use curvexa_core::{Blend, Color, Document, Fill, Geometry, Layer, Page, Shape, Stroke, text};
+use hayro_interpret::encode::EncodedShadingType;
+use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
+use hayro_interpret::gradient::SvgGradientKind;
+use hayro_interpret::hayro_cmap::BfString;
+use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro_interpret::pattern::Pattern;
+use hayro_interpret::{BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, LumaData, MaskType, Paint, SoftMask, StrokeProps, TransformExt, interpret_page};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default, Debug)]
 pub struct Report {
@@ -29,344 +36,523 @@ impl Report {
     }
 }
 
-fn num(o: &Object) -> Option<f64> {
-    match o {
-        Object::Integer(i) => Some(*i as f64),
-        Object::Real(r) => Some(*r as f64),
-        _ => None,
+fn blend(b: BlendMode) -> Blend {
+    use BlendMode as M;
+    match b {
+        M::Normal => Blend::Normal,
+        M::Multiply => Blend::Multiply,
+        M::Screen => Blend::Screen,
+        M::Overlay => Blend::Overlay,
+        M::Darken => Blend::Darken,
+        M::Lighten => Blend::Lighten,
+        M::ColorDodge => Blend::ColorDodge,
+        M::ColorBurn => Blend::ColorBurn,
+        M::HardLight => Blend::HardLight,
+        M::SoftLight => Blend::SoftLight,
+        M::Difference => Blend::Difference,
+        M::Exclusion => Blend::Exclusion,
+        M::Hue => Blend::Hue,
+        M::Saturation => Blend::Saturation,
+        M::Color => Blend::Color,
+        M::Luminosity => Blend::Luminosity,
     }
 }
 
-fn nums(ops: &[Object]) -> Vec<f64> {
-    ops.iter().filter_map(num).collect()
+/// The colour as the file gives it: CMYK and greys as inks, the rest as RGB.
+// Limitation: spot colours come in as the RGB they look like.
+fn colour(c: &hayro_interpret::color::Color) -> (Color, f64) {
+    let tidy = |v: f32| (v as f64 * 1e5).round() / 1e5;
+    let [r, g, b, a] = c.to_rgba().components().map(tidy);
+    let v = c.components();
+    let col = match c.color_space().num_components() {
+        4 if v.len() == 4 => Color::Cmyk { c: tidy(v[0]), m: tidy(v[1]), y: tidy(v[2]), k: tidy(v[3]) },
+        1 if (r - g).abs() < 0.004 && (g - b).abs() < 0.004 => Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 - r },
+        _ => Color::Rgb { r, g, b },
+    };
+    (col, a)
 }
 
-#[derive(Clone)]
-struct Gs {
-    ctm: Affine,
+/// What the pieces drawn since are inside of.
+enum Inside {
+    Clip(BezPath, bool),
+    Group(f64, Option<art::Mask>, Blend),
+}
+
+/// Letters of one line still being added to.
+struct Line1 {
+    /// Glyph space of the first letter (1000 units to the size, y up) to the page.
+    place: Affine,
+    face: Face,
     fill: Color,
-    stroke: Color,
-    width: f64,
-    cap: curvexa_core::Cap,
-    join: curvexa_core::Join,
-    dash: Vec<f64>,
-    fill_alpha: f64,
-    // Text state.
-    font_size: f64,
-    leading: f64,
-    char_space: f64,
-    word_space: f64,
-    hscale: f64,
-    /// Text rendering mode 3: invisible (a searchable layer over outlines or a scan).
-    invisible: bool,
+    opacity: f64,
+    words: String,
+    /// Where the last letter ends and the last ink is, in the first one's glyph space.
+    end: f64,
+    ink: f64,
+    /// How far letters inside words stand apart beyond their own widths, and how many pairs.
+    apart: f64,
+    pairs: usize,
 }
 
-impl Default for Gs {
-    fn default() -> Self {
-        Gs { ctm: Affine::IDENTITY, fill: Color::BLACK, stroke: Color::BLACK, width: 1.0, cap: Default::default(), join: Default::default(), dash: vec![], fill_alpha: 1.0, font_size: 12.0, leading: 0.0, char_space: 0.0, word_space: 0.0, hscale: 1.0, invisible: false }
+#[derive(Clone, PartialEq)]
+struct Face {
+    family: String,
+    bold: bool,
+    italic: bool,
+}
+
+impl Face {
+    /// `c` drawn 1000 units high in this font: its box, y up, and how much of it is ink.
+    fn glyph(&self, c: &str) -> (Rect, f64) {
+        let spans = vec![text::TextSpan { text: c.into(), bold: self.bold, italic: self.italic, ..Default::default() }];
+        let p = Geometry::Text { text: c.into(), font: self.family.clone(), size: 1000.0, spans, align: text::Align::Left, wrap: None, para: Default::default() }.to_local_path();
+        let b = p.bounding_box();
+        (Rect::new(b.x0, -b.y1, b.x1, -b.y0), p.area().abs())
     }
 }
 
-fn colour(v: &[f64]) -> Option<Color> {
-    Some(match v.len() {
-        1 => Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 - v[0] },
-        3 => Color::Rgb { r: v[0], g: v[1], b: v[2] },
-        4 => Color::Cmyk { c: v[0], m: v[1], y: v[2], k: v[3] },
-        _ => return None,
-    })
+/// Fonts found so far, and the boxes of their letters.
+#[derive(Default)]
+struct Faces {
+    boxes: HashMap<(String, bool, bool, String), (Rect, f64)>,
+    /// Names of fonts nothing here looks like: all their text stays outlines, not only
+    /// the words with a telling letter.
+    unlike: std::collections::HashSet<String>,
 }
 
-/// A PDF string's text: UTF-16 with a byte-order mark, else read as Windows-1252/Latin-1.
-fn pdf_text(b: &[u8]) -> String {
-    if b.starts_with(&[0xFE, 0xFF]) {
-        return String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>());
+impl Faces {
+    /// The installed font these glyphs look the same in.
+    fn find(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
+        let db = text::fonts();
+        // Subsets are named ABCDEF+Name.
+        let name = name.map(|n| n.split_once('+').map_or(n, |x| x.1));
+        if name.is_some_and(|n| self.unlike.contains(n)) {
+            return None;
+        }
+        let mut all: Vec<Face> = db
+            .faces()
+            .filter(|f| Some(f.post_script_name.as_str()) == name)
+            .filter_map(|f| Some(Face { family: f.families.first()?.0.clone(), bold: f.weight.0 >= 600, italic: f.style != usvg::fontdb::Style::Normal }))
+            .collect();
+        // The PDF's own standard fonts have stand-ins; the name says whether bold or slanted.
+        use usvg::fontdb::Family as F;
+        let says = |w: &[&str]| name.is_none_or(|n| w.iter().any(|w| n.contains(w)));
+        let (heavy, slanted) = (says(&["Bold", "Black", "Heavy"]), says(&["Italic", "Oblique"]));
+        for f in [F::SansSerif, F::Serif, F::Monospace] {
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                if name.is_none() || (bold, italic) == (heavy, slanted) {
+                    all.push(Face { family: db.family_name(&f).to_string(), bold, italic });
+                }
+            }
+        }
+        let mut seen: Vec<(&str, Rect, f64)> = vec![];
+        for (g, c) in glyphs {
+            if seen.len() < 8 && !c.trim().is_empty() && !seen.iter().any(|s| s.0 == c) {
+                let p = g.outline();
+                seen.push((c, p.bounding_box(), p.area().abs()));
+            }
+        }
+        // Nothing but spaces: any font will do.
+        if seen.is_empty() {
+            return all.into_iter().next();
+        }
+        let mut best: Option<(f64, Face)> = None;
+        for f in all {
+            let mut off = 0.0;
+            for (c, b, ink) in &seen {
+                let (a, own) = *self.boxes.entry((f.family.clone(), f.bold, f.italic, c.to_string())).or_insert_with(|| f.glyph(c));
+                off += ((a.x0 - b.x0).abs() + (a.x1 - b.x1).abs() + (a.y0 - b.y0).abs() + (a.y1 - b.y1).abs()) / 4.0;
+                // A tenth more ink counts as much as ten thousandths of the size.
+                off += 100.0 * (own - ink).abs() / own.max(*ink).max(1.0);
+            }
+            off /= seen.len() as f64;
+            if best.as_ref().is_none_or(|b| off < b.0) {
+                best = Some((off, f));
+            }
+        }
+        // In thousandths of the letter size.
+        let found = best.filter(|b| b.0 < 25.0).map(|b| b.1);
+        if let (None, Some(n)) = (&found, name) {
+            self.unlike.insert(n.to_string());
+        }
+        found
     }
-    crate::text_import::plain(b)
 }
 
-struct Interp<'a> {
-    doc: &'a lopdf::Document,
-    page_h: f64,
+#[derive(Default)]
+struct Art {
     out: Vec<Shape>,
+    open: Vec<(Inside, Vec<Shape>)>,
+    line: Option<Line1>,
+    faces: Faces,
     report: Report,
+    /// How many things were drawn, and the last gradient with where it shows: a mask that
+    /// is only a gradient is made a fade.
+    drawn: usize,
+    grad: Option<(Rect, Grad)>,
+    page: Rect,
 }
 
-impl Interp<'_> {
-    /// PDF user space (y up) to Curvexa page points (y down).
-    fn to_page(&self, gs: &Gs) -> Affine {
-        Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, self.page_h]) * gs.ctm
+impl Art {
+    /// Adds finished shapes, seen through `mask` and mixed as `mode` says.
+    fn put(&mut self, mut v: Vec<Shape>, mask: Option<art::Mask>, mode: Blend) {
+        self.drawn += 1;
+        if let Some(m) = &mask {
+            v = art::mask(v, m);
+        }
+        if !mode.is_normal() {
+            v.iter_mut().for_each(|s| s.blend = mode);
+        }
+        self.out.extend(v);
     }
 
-    fn emit(&mut self, gs: &Gs, path: &BezPath, fill: bool, stroke: bool, even_odd: bool) {
+    /// The line of text under way becomes an object.
+    fn flush(&mut self) {
+        let Some(l) = self.line.take() else { return };
+        if l.words.trim().is_empty() {
+            return;
+        }
+        // The size is how high the letters are; what is left is a turn, a slant or a stretch.
+        let [_, _, c, d, ..] = l.place.as_coeffs();
+        let size = (1000.0 * c.hypot(d) * 1e4).round() / 1e4;
+        if size <= 0.0 {
+            return;
+        }
+        let words = l.words.trim_end().to_string();
+        let letter = if l.pairs > 0 { l.apart / l.pairs as f64 } else { 0.0 };
+        let letter = if letter.abs() < 4.0 { 0.0 } else { letter * size / 1000.0 };
+        let made = |char_spacing: f64, word_spacing: f64| {
+            let spans = if l.face.bold || l.face.italic { vec![text::TextSpan { text: words.clone(), bold: l.face.bold, italic: l.face.italic, ..Default::default() }] } else { vec![] };
+            Geometry::Text { text: words.clone(), font: l.face.family.clone(), size, spans, align: text::Align::Left, wrap: None, para: text::Para { char_spacing, word_spacing, ..Default::default() } }
+        };
+        // Justified lines: the words are set apart until the last letter is where the page has it.
+        let mut geometry = made(letter, 0.0);
+        let short = l.ink * size / 1000.0 - geometry.to_local_path().bounding_box().x1;
+        let (spaces, letters) = (words.matches(' ').count(), words.chars().count());
+        if short.abs() > 0.004 * size && letters > 1 {
+            geometry = if spaces > 0 { made(letter, short / spaces as f64) } else { made(letter + short / (letters - 1) as f64, 0.0) };
+        }
+        let mut s = Shape::new(geometry, l.place * Affine::scale_non_uniform(1000.0 / size, -1000.0 / size));
+        (s.fill, s.stroke, s.opacity) = (Fill::Solid(l.fill), None, l.opacity);
+        self.put(vec![s], None, Blend::Normal);
+    }
+
+    /// A soft mask, drawn on its own.
+    fn soft<'a>(&mut self, m: Option<&SoftMask<'a>>) -> Option<art::Mask> {
+        let m = m?;
+        let mut d = Art { page: self.page, ..Default::default() };
+        m.interpret(&mut d);
+        d.close();
+        let grad = d.grad.take().filter(|_| d.drawn == 1);
+        let [r, g, b, _] = m.background_color().to_rgba().components().map(f64::from);
+        Some(art::Mask { shapes: d.out, grad, luminance: matches!(m.mask_type(), MaskType::Luminosity), backdrop: 0.2126 * r + 0.7152 * g + 0.0722 * b, curve: m.transfer_function().map(|t| {
+            let mut v: Vec<u8> = (0..=255).collect();
+            t.apply_to(&mut v);
+            v
+        }) })
+    }
+
+    /// Leaves everything still open.
+    fn close(&mut self) {
+        self.flush();
+        while !self.open.is_empty() {
+            self.leave();
+        }
+    }
+
+    fn enter(&mut self, i: Inside) {
+        self.flush();
+        self.open.push((i, std::mem::take(&mut self.out)));
+    }
+
+    fn leave(&mut self) {
+        self.flush();
+        let Some((i, before)) = self.open.pop() else { return };
+        let v = std::mem::replace(&mut self.out, before);
+        match i {
+            Inside::Clip(path, even_odd) => self.out.extend(art::clip(&path, even_odd, v)),
+            // Limitation: objects that overlap in a see-through group show through each other.
+            Inside::Group(opacity, mask, mode) => {
+                let mut v = if opacity < 1.0 || !mode.is_normal() || mask.is_some() { art::group(v).into_iter().collect() } else { v };
+                if let Some(m) = &mask {
+                    v = art::mask(v, m);
+                }
+                for s in &mut v {
+                    s.opacity *= opacity;
+                    s.blend = if mode.is_normal() { s.blend } else { mode };
+                }
+                self.out.extend(v);
+            }
+        }
+    }
+
+    /// The innermost clip's outline when `path` fills all of it: painting that is the same.
+    fn within(&self, path: BezPath, even_odd: bool) -> (BezPath, bool) {
+        if let Some((Inside::Clip(c, rule), _)) = self.open.last() {
+            let (a, b) = (path.bounding_box().inflate(0.01, 0.01), c.bounding_box());
+            if path.elements().len() <= 6 && a.contains(b.origin()) && a.contains(Point::new(b.x1, b.y1)) && (path.area().abs() - path.bounding_box().area()).abs() < 1.0 {
+                return (c.clone(), *rule);
+            }
+        }
+        (path, even_odd)
+    }
+
+    /// `path` (on the page) filled with `paint`.
+    fn paint(&mut self, path: &BezPath, even_odd: bool, paint: &Paint<'_>) -> Vec<Shape> {
+        let pattern = match paint {
+            Paint::Color(c) => {
+                let (c, a) = colour(c);
+                return vec![art::solid(path, even_odd, c, a)];
+            }
+            Paint::Pattern(p) => p.as_ref(),
+        };
+        let (path, even_odd) = if matches!(pattern, Pattern::Shading(_)) { self.within(path.clone(), even_odd) } else { (path.clone(), even_odd) };
+        let b = path.bounding_box();
+        let mut v = match pattern {
+            Pattern::Shading(p) => {
+                let e = p.encode();
+                let grad = match &e.shading_type {
+                    EncodedShadingType::RadialAxial(g) => g.as_svg_gradient(&e, 0.004),
+                    _ => None,
+                };
+                let grad = grad.and_then(|g| {
+                    let line = match g.kind {
+                        SvgGradientKind::Linear { start, end } => Line::Linear(start, end),
+                        SvgGradientKind::Radial { start_center, start_radius, end_center, end_radius } if (start_center - end_center).hypot() < 1e-3 * end_radius as f64 && end_radius > start_radius => Line::Radial(end_center, start_radius as f64, end_radius as f64),
+                        _ => return None,
+                    };
+                    Some(Grad { place: g.transform, line, stops: g.stops.iter().map(|s| (s.offset as f64, s.color.map(f64::from))).collect(), spread: Default::default() })
+                });
+                let v = match grad {
+                    Some(g) => {
+                        let seen = self.open.iter().fold(b, |r, i| if let Inside::Clip(c, _) = &i.0 { r.intersect(c.bounding_box()) } else { r });
+                        // Shadings come cut off at the page's edge; they go on beyond it.
+                        let (p, far) = (self.page.inflate(-0.1, -0.1), 1e6);
+                        let past = |cut: bool| if cut { far } else { 0.0 };
+                        let seen = Rect::new(seen.x0 - past(seen.x0 <= p.x0), seen.y0 - past(seen.y0 <= p.y0), seen.x1 + past(seen.x1 >= p.x1), seen.y1 + past(seen.y1 >= p.y1));
+                        self.grad = Some((seen, g.clone()));
+                        g.paint(&path, even_odd)
+                    }
+                    // A mesh, or colours along no simple line: a picture of it.
+                    None if b.width() > 0.0 && b.height() > 0.0 => {
+                        let t = e.render_texture(b, (1000.0 / b.width().max(b.height())).min(2.0) as f32);
+                        let img = art::picture(t.width, t.height, &t.data, t.transform * Affine::scale_non_uniform(t.width as f64, t.height as f64));
+                        art::clip(&path, even_odd, img.into_iter().collect())
+                    }
+                    None => vec![],
+                };
+                (v, p.opacity)
+            }
+            Pattern::Tiling(t) => {
+                let mut d = Art::default();
+                t.interpret(&mut d, Affine::IDENTITY);
+                d.close();
+                match art::tiled(&path, even_odd, &d.out, t.bbox, (t.x_step as f64, t.y_step as f64), t.matrix) {
+                    Some(v) => (v, t.opacity),
+                    None => {
+                        self.report.note("patterns with too many tiles left out");
+                        (vec![], 1.0)
+                    }
+                }
+            }
+        };
+        v.0.iter_mut().for_each(|s| s.opacity *= v.1 as f64);
+        v.0
+    }
+
+    fn stroke(st: &StrokeProps, scale: f64, c: Color) -> Stroke {
+        let width = st.line_width as f64;
+        let mut k = Stroke::solid(c, width * scale);
+        k.cap = match st.line_cap {
+            kurbo::Cap::Butt => curvexa_core::Cap::Butt,
+            kurbo::Cap::Round => curvexa_core::Cap::Round,
+            kurbo::Cap::Square => curvexa_core::Cap::Square,
+        };
+        k.join = match st.line_join {
+            kurbo::Join::Miter => curvexa_core::Join::Miter,
+            kurbo::Join::Round => curvexa_core::Join::Round,
+            kurbo::Join::Bevel => curvexa_core::Join::Bevel,
+        };
+        k.miter = (2.0 * (1.0 / st.miter_limit.max(1.0) as f64).asin()).to_degrees();
+        // Limitation: where a dash pattern starts is not kept.
+        if width > 0.0 {
+            k.dash = st.dash_array.iter().map(|d| *d as f64 / width).collect();
+        }
+        k
+    }
+
+    /// `path` (on the page) drawn as `mode` says; `scale` is how much the page enlarges lines.
+    fn draw(&mut self, path: BezPath, scale: f64, props: &DrawProps<'_>, mode: &DrawMode) {
+        self.flush();
         if path.elements().len() < 2 {
             return;
         }
-        let m = self.to_page(gs);
-        let mut s = Shape::new(Geometry::Path(m * path.clone()), Affine::IDENTITY);
-        s.fill = if fill { Fill::Solid(gs.fill) } else { Fill::None };
-        s.even_odd = even_odd;
-        let scale = m.determinant().abs().sqrt();
-        s.stroke = stroke.then(|| {
-            let mut st = Stroke::solid(gs.stroke, gs.width * scale);
-            (st.cap, st.join) = (gs.cap, gs.join);
-            if !gs.dash.is_empty() && gs.width > 0.0 {
-                st.dash = gs.dash.iter().map(|d| d / gs.width).collect();
+        let (fill, line) = match mode {
+            DrawMode::Fill(r) => (Some(*r), None),
+            DrawMode::Stroke(s) => (None, Some(s)),
+            DrawMode::FillAndStroke(r, s) => (Some(*r), Some(s)),
+            DrawMode::Invisible => return,
+        };
+        let even_odd = matches!(fill, Some(FillRule::EvenOdd));
+        let mut v = if fill.is_some() { self.paint(&path, even_odd, &props.paint) } else { vec![] };
+        if let Some(st) = line {
+            match &props.paint {
+                Paint::Color(c) => {
+                    let (c, a) = colour(c);
+                    let mut l = art::filled_and_stroked(path, even_odd, vec![], Some(Self::stroke(st, scale, c)));
+                    l.iter_mut().for_each(|s| s.opacity = a);
+                    v.extend(l);
+                }
+                p => {
+                    let area = art::line_area(path, Self::stroke(st, scale, Color::BLACK));
+                    v.extend(self.paint(&area, false, p));
+                }
             }
-            st
-        });
-        s.opacity = gs.fill_alpha;
-        self.out.push(s);
-        self.report.objects += 1;
-    }
-
-    fn image(&mut self, gs: &Gs, stream: &lopdf::Stream) {
-        let d = &stream.dict;
-        let filter = d.get(b"Filter").ok().and_then(|f| match f {
-            Object::Name(n) => Some(n.clone()),
-            Object::Array(a) => a.last().and_then(|x| x.as_name().ok()).map(|n| n.to_vec()),
-            _ => None,
-        });
-        let png = if filter.as_deref() == Some(b"DCTDecode") {
-            image::load_from_memory_with_format(&stream.content, image::ImageFormat::Jpeg).ok().map(|i| {
-                let i = i.to_rgba8();
-                crate::psd::png(i.width(), i.height(), i.as_raw())
-            })
-        } else {
-            (|| {
-                let raw = stream.decompressed_content().ok().unwrap_or_else(|| stream.content.clone());
-                let w = d.get(b"Width").ok().and_then(num)? as u32;
-                let h = d.get(b"Height").ok().and_then(num)? as u32;
-                let bpc = d.get(b"BitsPerComponent").ok().and_then(num).unwrap_or(8.0) as u32;
-                let cs = d.get(b"ColorSpace").ok().and_then(|c| c.as_name().ok()).unwrap_or(b"DeviceRGB");
-                let comps = match cs {
-                    b"DeviceGray" => 1,
-                    b"DeviceCMYK" => 4,
-                    _ => 3,
-                };
-                if bpc != 8 || w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_none_or(|_| raw.len() < (w * h * comps) as usize) {
-                    return None;
-                }
-                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                for p in raw.chunks_exact(comps as usize).take((w * h) as usize) {
-                    rgba.extend(match comps {
-                        1 => [p[0], p[0], p[0], 255],
-                        4 => {
-                            let k = 255 - p[3] as u32;
-                            let f = |c: u8| ((255 - c as u32) * k / 255) as u8;
-                            [f(p[0]), f(p[1]), f(p[2]), 255]
-                        }
-                        _ => [p[0], p[1], p[2], 255],
-                    });
-                }
-                Some(crate::psd::png(w, h, &rgba))
-            })()
         }
-        .flatten();
-        let Some(png) = png else {
-            self.report.note("images in a form this reader can't decode");
-            return;
-        };
-        // An image fills the unit square of its space, top row at y = 1.
-        let place = self.to_page(gs) * Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 1.0]);
-        let mut s = Shape::new(Geometry::Image { w: 1.0, h: 1.0, png: png.into() }, place);
-        s.stroke = None;
-        self.out.push(s);
-        self.report.objects += 1;
+        let mask = self.soft(props.soft_mask.as_ref());
+        self.put(v, mask, blend(props.blend_mode));
     }
 
-    fn run(&mut self, content: &[u8], resources: Option<&Dictionary>, gs0: Gs, depth: u32) {
-        let Ok(ops) = Content::decode(content) else {
-            self.report.note("unreadable content streams");
-            return;
-        };
-        let mut gs = gs0;
-        let mut stack: Vec<Gs> = vec![];
-        let mut path = BezPath::new();
-        let mut cur = Point::ZERO;
-        let mut start = Point::ZERO;
-        // Text: the text matrix and the line matrix.
-        let (mut tm, mut tlm) = (Affine::IDENTITY, Affine::IDENTITY);
-        let lookup = |cat: &[u8], name: &[u8]| -> Option<&Object> {
-            let d = resources?.get(cat).ok()?;
-            let d = match d {
-                Object::Reference(r) => self.doc.get_dictionary(*r).ok()?,
-                Object::Dictionary(d) => d,
-                _ => return None,
+    /// Adds the letters to the line under way, or starts one; false if they can't be live text.
+    fn letters(&mut self, run: &GlyphRun<'_, '_>, props: &DrawProps<'_>, mode: &DrawMode) -> bool {
+        let Paint::Color(c) = &props.paint else { return false };
+        if !matches!(mode, DrawMode::Fill(_)) || props.soft_mask.is_some() || !matches!(props.blend_mode, BlendMode::Normal) {
+            return false;
+        }
+        let mut glyphs = vec![];
+        for g in run.glyphs() {
+            let Glyph::Outline(o) = &**g else { return false };
+            let word = match o.as_unicode() {
+                Some(BfString::Char(c)) => c.to_string(),
+                Some(BfString::String(s)) => s,
+                None => return false,
             };
-            let o = d.get(name).ok()?;
-            self.doc.dereference(o).ok().map(|x| x.1)
-        };
-        for op in &ops.operations {
-            let a = nums(&op.operands);
-            let p = |i: usize| Point::new(a.get(i).copied().unwrap_or(0.0), a.get(i + 1).copied().unwrap_or(0.0));
-            // A path that does not say where it starts.
-            if path.elements().is_empty() && matches!(op.operator.as_str(), "l" | "c" | "v" | "y") {
-                path.move_to(cur);
+            if word.chars().any(|c| c.is_control() || c == '\u{fffd}') {
+                return false;
             }
-            match op.operator.as_str() {
-                "q" => stack.push(gs.clone()),
-                "Q" => gs = stack.pop().unwrap_or_default(),
-                "cm" if a.len() == 6 => gs.ctm = gs.ctm * Affine::new([a[0], a[1], a[2], a[3], a[4], a[5]]),
-                "w" => gs.width = a.first().copied().unwrap_or(1.0),
-                "J" => gs.cap = match a.first().copied().unwrap_or(0.0) as i32 { 1 => curvexa_core::Cap::Round, 2 => curvexa_core::Cap::Square, _ => curvexa_core::Cap::Butt },
-                "j" => gs.join = match a.first().copied().unwrap_or(0.0) as i32 { 1 => curvexa_core::Join::Round, 2 => curvexa_core::Join::Bevel, _ => curvexa_core::Join::Miter },
-                "d" => gs.dash = op.operands.first().and_then(|x| x.as_array().ok()).map(|v| v.iter().filter_map(num).collect()).unwrap_or_default(),
-                "g" | "rg" | "k" => gs.fill = colour(&a).unwrap_or(gs.fill),
-                "G" | "RG" | "K" => gs.stroke = colour(&a).unwrap_or(gs.stroke),
-                // Colours in a named space: their components as given (spot tints come in as grey).
-                "sc" | "scn" => gs.fill = colour(&a).unwrap_or(gs.fill),
-                "SC" | "SCN" => gs.stroke = colour(&a).unwrap_or(gs.stroke),
-                "gs" => {
-                    if let Some(Object::Dictionary(d)) = op.operands.first().and_then(|n| n.as_name().ok()).and_then(|n| lookup(b"ExtGState", n)) {
-                        if let Some(ca) = d.get(b"ca").ok().and_then(num) {
-                            gs.fill_alpha = ca;
-                        }
-                        if let Some(lw) = d.get(b"LW").ok().and_then(num) {
-                            gs.width = lw;
-                        }
-                    }
-                }
-                "m" => {
-                    cur = p(0);
-                    start = cur;
-                    path.move_to(cur);
-                }
-                "l" => {
-                    cur = p(0);
-                    path.line_to(cur);
-                }
-                "c" => {
-                    path.curve_to(p(0), p(2), p(4));
-                    cur = p(4);
-                }
-                "v" => {
-                    path.curve_to(cur, p(0), p(2));
-                    cur = p(2);
-                }
-                "y" => {
-                    path.curve_to(p(0), p(2), p(2));
-                    cur = p(2);
-                }
-                "h" => {
-                    if !path.elements().is_empty() {
-                        path.close_path();
-                    }
-                    cur = start;
-                }
-                "re" if a.len() == 4 => {
-                    path.move_to((a[0], a[1]));
-                    path.line_to((a[0] + a[2], a[1]));
-                    path.line_to((a[0] + a[2], a[1] + a[3]));
-                    path.line_to((a[0], a[1] + a[3]));
-                    path.close_path();
-                }
-                "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n" => {
-                    let o = op.operator.as_str();
-                    if matches!(o, "s" | "b" | "b*") && !path.elements().is_empty() {
-                        path.close_path();
-                    }
-                    let fill = matches!(o, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
-                    let stroke = matches!(o, "S" | "s" | "B" | "B*" | "b" | "b*");
-                    if o != "n" {
-                        self.emit(&gs, &path, fill, stroke, o.ends_with('*'));
-                    }
-                    path = BezPath::new();
-                }
-                "W" | "W*" => {}
-                "BT" => (tm, tlm) = (Affine::IDENTITY, Affine::IDENTITY),
-                "Tf" => gs.font_size = a.first().copied().unwrap_or(12.0),
-                "TL" => gs.leading = a.first().copied().unwrap_or(0.0),
-                "Tc" => gs.char_space = a.first().copied().unwrap_or(0.0),
-                "Tw" => gs.word_space = a.first().copied().unwrap_or(0.0),
-                "Tr" => gs.invisible = a.first().copied().unwrap_or(0.0) as i32 == 3,
-                "Tz" => gs.hscale = a.first().copied().unwrap_or(100.0) / 100.0,
-                "Td" | "TD" if a.len() == 2 => {
-                    if op.operator == "TD" {
-                        gs.leading = -a[1];
-                    }
-                    tlm = tlm * Affine::translate((a[0], a[1]));
-                    tm = tlm;
-                }
-                "Tm" if a.len() == 6 => {
-                    tlm = Affine::new([a[0], a[1], a[2], a[3], a[4], a[5]]);
-                    tm = tlm;
-                }
-                "T*" => {
-                    tlm = tlm * Affine::translate((0.0, -gs.leading));
-                    tm = tlm;
-                }
-                "Tj" | "TJ" | "'" | "\"" => {
-                    if matches!(op.operator.as_str(), "'" | "\"") {
-                        tlm = tlm * Affine::translate((0.0, -gs.leading));
-                        tm = tlm;
-                    }
-                    let mut s = String::new();
-                    for o in &op.operands {
-                        match o {
-                            Object::String(b, _) => s.push_str(&pdf_text(b)),
-                            Object::Array(v) => {
-                                for x in v {
-                                    match x {
-                                        Object::String(b, _) => s.push_str(&pdf_text(b)),
-                                        // A big negative kern is a word space.
-                                        x if num(x).is_some_and(|k| k < -200.0) => s.push(' '),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if s.trim().is_empty() || gs.invisible {
-                        continue;
-                    }
-                    let m = self.to_page(&gs) * tm;
-                    // The glyphs' scale and slant from the text matrix; the baseline's start on the page.
-                    let size = gs.font_size * (m.as_coeffs()[2].powi(2) + m.as_coeffs()[3].powi(2)).sqrt();
-                    let at = m * Point::ZERO;
-                    let angle = -(m.as_coeffs()[1]).atan2(m.as_coeffs()[0]);
-                    let font = op_font(&ops.operations, op) ;
-                    let geometry = Geometry::Text { text: s.clone(), font: font.unwrap_or_else(|| "Arial".into()), size: size.max(1.0), spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() };
-                    let mut t = Shape::new(geometry, Affine::translate(at.to_vec2()) * Affine::rotate(-angle));
-                    (t.fill, t.stroke, t.opacity) = (Fill::Solid(gs.fill), None, gs.fill_alpha);
-                    // Move on along the line by roughly the text's width (for following runs).
-                    let adv = s.chars().count() as f64 * (gs.font_size * 0.5 + gs.char_space) * gs.hscale;
-                    tm = tm * Affine::translate((adv, 0.0));
-                    self.out.push(t);
-                    self.report.objects += 1;
-                }
-                "Do" => {
-                    let Some(name) = op.operands.first().and_then(|n| n.as_name().ok()) else { continue };
-                    let Some(Object::Stream(st)) = lookup(b"XObject", name) else { continue };
-                    match st.dict.get(b"Subtype").ok().and_then(|s| s.as_name().ok()) {
-                        Some(b"Image") => self.image(&gs, st),
-                        Some(b"Form") if depth < 12 => {
-                            let mut inner = gs.clone();
-                            if let Some(m) = st.dict.get(b"Matrix").ok().and_then(|m| m.as_array().ok()).map(|v| nums(v)).filter(|v| v.len() == 6) {
-                                inner.ctm = inner.ctm * Affine::new([m[0], m[1], m[2], m[3], m[4], m[5]]);
-                            }
-                            let res = st.dict.get(b"Resources").ok().and_then(|r| self.doc.dereference(r).ok()).and_then(|x| x.1.as_dict().ok()).or(resources);
-                            let body = st.decompressed_content().unwrap_or_else(|_| st.content.clone());
-                            self.run(&body, res, inner, depth + 1);
-                        }
-                        _ => {}
-                    }
-                }
-                "sh" => self.report.note("shadings left out"),
-                "BI" | "ID" | "EI" => self.report.note("inline images left out"),
-                _ => {}
-            }
+            glyphs.push((o, word));
         }
+        let Some(first) = run.glyphs().first() else { return true };
+        let name = glyphs[0].0.font_data().and_then(|f| f.postscript_name);
+        let Some(face) = self.faces.find(name.as_deref(), &glyphs) else { return false };
+        let place = props.transform * first.transform();
+        if place.determinant().abs() < 1e-12 {
+            return true;
+        }
+        let (fill, opacity) = colour(c);
+        // Whether they go on where the last ones stopped, on the same line.
+        let joins = self.line.as_ref().is_some_and(|l| {
+            let [a, b, c, d, x, y] = (l.place.inverse() * place).as_coeffs();
+            (a - 1.0).abs() < 0.01 && b.abs() < 0.01 && c.abs() < 0.01 && (d - 1.0).abs() < 0.01 && y.abs() < 20.0 && (x - l.end) > -150.0 && (x - l.end) < 700.0 && l.face == face && l.fill == fill && l.opacity == opacity
+        });
+        if !joins {
+            self.flush();
+        }
+        let l = self.line.get_or_insert_with(|| Line1 { place, face, fill, opacity, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0 });
+        let back = l.place.inverse();
+        for (g, (o, word)) in run.glyphs().iter().zip(&glyphs) {
+            let x = (back * props.transform * g.transform() * Point::ZERO).x;
+            if !l.words.is_empty() && !l.words.ends_with(' ') && word != " " {
+                // Words are often set apart by moving on, with no space between them.
+                if x - l.end > 180.0 {
+                    l.words.push(' ');
+                } else {
+                    l.apart += x - l.end;
+                    l.pairs += 1;
+                }
+            }
+            l.end = x + o.advance_width().unwrap_or(500.0) as f64;
+            if !word.trim().is_empty() {
+                l.ink = x + o.outline().bounding_box().x1;
+            }
+            l.words.push_str(word);
+        }
+        true
     }
 }
 
-/// The font name in effect for a text operation: the last Tf before it (by its resource name).
-fn op_font(ops: &[lopdf::content::Operation], at: &lopdf::content::Operation) -> Option<String> {
-    let idx = ops.iter().position(|o| std::ptr::eq(o, at))?;
-    ops[..idx].iter().rev().find(|o| o.operator == "Tf").and_then(|o| o.operands.first()?.as_name().ok().map(|n| String::from_utf8_lossy(n).into_owned())).map(|n| {
-        // Resource names (F1, TT2 ...) say nothing of the face; keep the usual sans for those.
-        if n.len() <= 4 && n.chars().any(|c| c.is_ascii_digit()) { "Arial".to_string() } else { n }
-    })
+fn rgba(img: &ImageData, alpha: Option<&LumaData>) -> Vec<u8> {
+    let (w, h) = (img.width(), img.height());
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for i in 0..w as usize * h as usize {
+        let c = match img {
+            ImageData::Rgb(d) => [d.data[i * 3], d.data[i * 3 + 1], d.data[i * 3 + 2]],
+            ImageData::Luma(d) => [d.data[i]; 3],
+        };
+        let a = alpha.map_or(255, |a| {
+            let (x, y) = (i as u64 % w as u64, i as u64 / w as u64);
+            a.data[((y * a.height as u64 / h as u64) * a.width as u64 + x * a.width as u64 / w as u64) as usize]
+        });
+        out.extend([c[0], c[1], c[2], a]);
+    }
+    out
+}
+
+impl<'a> Device<'a> for Art {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        self.draw(props.transform * path.clone(), props.transform.determinant().abs().sqrt(), &props, mode);
+    }
+
+    fn push_clip_path(&mut self, c: &ClipPath) {
+        self.enter(Inside::Clip(c.path.clone(), matches!(c.fill, FillRule::EvenOdd)));
+    }
+
+    fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, mode: BlendMode, _isolated: bool, _knockout: bool) {
+        let mask = self.soft(mask.as_ref());
+        self.enter(Inside::Group(opacity as f64, mask, blend(mode)));
+    }
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if matches!(mode, DrawMode::Invisible) || self.letters(run, &props, mode) {
+            return;
+        }
+        let mut path = BezPath::new();
+        for g in run.glyphs() {
+            match &**g {
+                Glyph::Outline(o) => path.extend(props.transform * g.transform() * o.outline()),
+                Glyph::Type3(t) => t.interpret(self, props.transform, g.transform(), &props.paint),
+            }
+        }
+        if !path.elements().is_empty() {
+            self.report.note("pieces of text kept as outlines (font not installed)");
+            self.draw(path, props.transform.determinant().abs().sqrt(), &props, mode);
+        }
+    }
+
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.flush();
+        let mut made = None;
+        let place = |w: u32, h: u32, k: (f32, f32)| props.transform * Affine::scale_non_uniform(w as f64 * k.0 as f64, h as f64 * k.1 as f64);
+        match &image {
+            Image::Raster(r) => r.with_rgba(|img, alpha| made = art::picture(img.width(), img.height(), &rgba(&img, alpha.as_ref()), place(img.width(), img.height(), img.scale_factors())), None),
+            Image::Stencil(s) => s.with_stencil(
+                |d, paint| {
+                    let [r, g, b, a] = match paint {
+                        Paint::Color(c) => c.to_rgba().to_rgba8(),
+                        _ => [0, 0, 0, 255],
+                    };
+                    let px: Vec<u8> = d.data.iter().flat_map(|v| [r, g, b, (*v as u16 * a as u16 / 255) as u8]).collect();
+                    made = art::picture(d.width, d.height, &px, place(d.width, d.height, d.scale_factors));
+                },
+                None,
+            ),
+        }
+        match made {
+            Some(s) => {
+                let mask = self.soft(props.soft_mask.as_ref());
+                self.put(vec![s], mask, blend(props.blend_mode));
+            }
+            None => self.report.note("pictures in a form this reader can't decode"),
+        }
+    }
+
+    fn pop_clip(&mut self) {
+        self.leave();
+    }
+
+    fn pop_transparency_group(&mut self) {
+        self.leave();
+    }
 }
 
 /// Reads a PDF (or a PDF-compatible .ai) into a document, page by page.
@@ -375,40 +561,34 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
 }
 
 fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
-    let pdf = lopdf::Document::load_mem(bytes).map_err(|e| format!("not a readable PDF: {e}"))?;
+    let pdf = Pdf::new(bytes.to_vec()).map_err(|e| match e {
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => "the PDF is locked with a password".to_string(),
+        LoadPdfError::Decryption(e) => format!("the PDF is locked: {e}"),
+        LoadPdfError::Invalid => "not a readable PDF".to_string(),
+    })?;
     let mut doc = Document::default();
     doc.pages.clear();
-    let mut report = Report::default();
-    for (_, page_id) in pdf.get_pages() {
-        // The page box, inherited from the page tree if need be.
-        let mut media = None;
-        let mut node = Some(page_id);
-        while let (Some(id), None) = (node, media.as_ref()) {
-            let Ok(d) = pdf.get_dictionary(id) else { break };
-            media = d.get(b"CropBox").or_else(|_| d.get(b"MediaBox")).ok().and_then(|m| pdf.dereference(m).ok()).and_then(|x| x.1.as_array().ok()).map(|v| nums(v));
-            node = d.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
-        }
-        let b = media.filter(|v| v.len() == 4).unwrap_or(vec![0.0, 0.0, 612.0, 792.0]);
-        let (w, h) = ((b[2] - b[0]).abs(), (b[3] - b[1]).abs());
-        let (res, _) = pdf.get_page_resources(page_id).unwrap_or((None, vec![]));
-        let mut it = Interp { doc: &pdf, page_h: h, out: vec![], report: std::mem::take(&mut report) };
-        let gs = Gs { ctm: Affine::translate((-b[0].min(b[2]), -b[1].min(b[3]))), ..Default::default() };
-        let content = pdf.get_page_content(page_id);
-        it.run(&content, res, gs, 0);
-        report = it.report;
-        report.pages += 1;
+    doc.next_id = 1;
+    let cache = InterpreterCache::new();
+    let mut art = Art::default();
+    for page in pdf.pages().iter() {
+        let (w, h) = page.render_dimensions();
+        let (w, h) = (w as f64, h as f64);
+        let mut cx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0.0, 0.0, w, h), &cache, pdf.xref(), InterpreterSettings::default());
+        art.page = Rect::new(0.0, 0.0, w, h);
+        interpret_page(page, &mut cx, &mut art);
+        art.close();
+        art.report.pages += 1;
         let mut layer = Layer::new("Layer 1");
-        for mut s in it.out {
-            s.id = doc.next_id;
-            doc.next_id += 1;
-            layer.shapes.push(s);
-        }
+        layer.shapes = std::mem::take(&mut art.out);
+        art.report.objects += layer.shapes.len();
+        art::number(&mut layer.shapes, &mut doc.next_id);
         doc.pages.push(Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() });
     }
     if doc.pages.is_empty() {
         return Err("the PDF has no pages".into());
     }
-    Ok((doc, report))
+    Ok((doc, art.report))
 }
 
 #[cfg(test)]
@@ -435,7 +615,7 @@ mod tests {
         let mut d = lopdf::Document::with_version("1.5");
         let stream = d.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), content.to_vec()));
         let pages = d.new_object_id();
-        let page = d.add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => stream, "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()] });
+        let page = d.add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => stream, "Resources" => lopdf::dictionary! { "Font" => lopdf::dictionary! { "F1" => lopdf::dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } } }, "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()] });
         d.objects.insert(pages, lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
         let cat = d.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages });
         d.trailer.set("Root", cat);
@@ -451,5 +631,41 @@ mod tests {
         let Geometry::Text { text, size, .. } = &s[2].geometry else { panic!() };
         assert_eq!((text.as_str(), *size), ("Hello PDF", 24.0));
         assert_eq!(s[2].transform * Point::ZERO, Point::new(20.0, 50.0));
+    }
+
+    #[test]
+    fn mask_curves_and_word_spacing_are_kept() {
+        use lopdf::{Dictionary, Object, Stream, dictionary};
+        let mut pdf = lopdf::Document::with_version("1.5");
+        let pages = pdf.new_object_id();
+        // A mask that covers everything, turned round: the square under it is gone.
+        let form = |s: &str| Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 300.into(), 200.into()], "Group" => dictionary! { "S" => "Transparency", "I" => true } }, s.as_bytes().to_vec());
+        let g = pdf.add_object(form("0 0 300 200 re f"));
+        let turn = pdf.add_object(Stream::new(dictionary! { "FunctionType" => 4, "Domain" => vec![0.into(), 1.into()], "Range" => vec![0.into(), 1.into()] }, b"{1 exch sub}".to_vec()));
+        let gs = |tr: bool| {
+            let mut m: Dictionary = dictionary! { "Type" => "Mask", "S" => "Alpha", "G" => g };
+            if tr {
+                m.set("TR", Object::Reference(turn));
+            }
+            dictionary! { "Type" => "ExtGState", "SMask" => m }
+        };
+        let res = dictionary! { "ExtGState" => dictionary! { "A" => gs(true), "B" => gs(false), "N" => dictionary! { "SMask" => "None" } }, "Font" => dictionary! { "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Times-Roman" } } };
+        let body = "/A gs 10 10 50 50 re f /B gs 100 10 50 50 re f /N gs BT /F1 20 Tf 9 Tw 10 100 Td (one two three) Tj ET";
+        let c = pdf.add_object(Stream::new(Dictionary::new(), body.as_bytes().to_vec()));
+        let page = pdf.add_object(dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => c, "Resources" => res, "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()] });
+        pdf.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+        let cat = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        pdf.trailer.set("Root", cat);
+        let mut bytes = vec![];
+        pdf.save_to(&mut bytes).unwrap();
+        let (doc, _) = import(&bytes).unwrap();
+        let v = &doc.pages[0].layers[0].shapes;
+        assert_eq!(v.len(), 2, "{v:#?}");
+        assert!((v[0].bbox().x0 - 100.0).abs() < 0.01);
+        // Where Times New Roman (or what stands in for it) is not installed, it stays outlines.
+        if let Geometry::Text { text, para, .. } = &v[1].geometry {
+            assert_eq!(text, "one two three");
+            assert!((para.word_spacing - 9.0).abs() < 0.3, "{}", para.word_spacing);
+        }
     }
 }

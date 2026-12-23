@@ -187,8 +187,22 @@ fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
     // The writer turns opacity into CorelDRAW's uniform transparency (not
     // kept in versions 13 to 15); a blend mode rides on a fully opaque mask.
     t.opacity = s.opacity;
-    if !s.blend.is_normal() {
-        t.effects.push(td::live::Effect::Transparency { mask: td::Fill::Solid(td::Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }), merge: merge_mode(s.blend), target: 2 });
+    // A fade is a fountain of greys, light where the object is opaque.
+    let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };
+    let mask = match (&s.mask, s.fade) {
+        (Some(m), _) => fill(m).unwrap_or_else(|| {
+            cx.report.note("pattern and texture transparency left out");
+            td::Fill::None
+        }),
+        (None, Some(f)) => {
+            let (a, b) = (grey(f.start), grey(f.end));
+            fill(&if f.radial { Fill::Fountain(Box::new(curvexa_core::fountain::Fountain::two(curvexa_core::fountain::Kind::Radial, a, b, 0.0))) } else { Fill::Linear { start: a, end: b, angle: f.angle } }).unwrap_or_default()
+        }
+        _ => td::Fill::None,
+    };
+    if !s.blend.is_normal() || !matches!(mask, td::Fill::None) {
+        let mask = if matches!(mask, td::Fill::None) { td::Fill::Solid(color(grey(1.0))) } else { mask };
+        t.effects.push(td::live::Effect::Transparency { mask, merge: merge_mode(s.blend), target: 2 });
     }
     t.fill_rule = if s.even_odd { td::shaping::FillRule::EvenOdd } else { td::shaping::FillRule::NonZero };
     t.stroke = s.stroke.as_ref().map(|st| {
