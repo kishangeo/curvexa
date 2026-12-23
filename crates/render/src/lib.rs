@@ -66,7 +66,7 @@ fn draw_pieces(pm: &mut Pixmap, pieces: &[(usize, Shape)], view: Affine) {
             // A shadow piece: its tinted, feathered silhouette, at the view's resolution.
             let c = view.as_coeffs();
             let px = (c[0] * c[3] - c[1] * c[2]).abs().sqrt();
-            if let Some((img, rect)) = shadow_image(shape, px) {
+            if let Some((img, rect, px)) = shadow_image(shape, px, Some(view.inverse().transform_rect_bbox(all))) {
                 let place = view * Affine::translate(rect.origin().to_vec2()) * Affine::scale(1.0 / px);
                 let paint = tiny_skia::PixmapPaint { blend_mode: blend_mode(sh.blend), quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
                 pm.draw_pixmap(0, 0, img.as_ref(), &paint, skia_ts(place), None);
@@ -86,60 +86,65 @@ fn draw_pieces(pm: &mut Pixmap, pieces: &[(usize, Shape)], view: Affine) {
         if !shape.clip.is_empty() && mask.is_none() {
             continue; // Clipped to nothing.
         }
-        // Fountain transparency: the object drawn apart, then laid down through a gradient mask.
-        let fade = shape.fade.and_then(|f| fade_mask(pm.width(), pm.height(), &f, shape.bbox(), ts));
-        // Pattern or texture transparency, multiplied into the fade.
-        if let Some(p) = shape.mask_pieces.as_ref().filter(|p| seen_through.as_ref().is_none_or(|s| !std::sync::Arc::ptr_eq(s.0, p))) {
-            seen_through = Some((p, pieces_mask(pm.width(), pm.height(), p, ts)));
+        if shape.opacity <= 0.0 {
+            continue;
         }
-        let fade = match (fade, shape.mask_pieces.as_ref().and_then(|_| seen_through.as_ref()?.1.clone())) {
-            (Some(mut a), Some(b)) => {
-                for (x, y) in a.data_mut().iter_mut().zip(b.data()) {
-                    *x = ((*x as u16 * *y as u16) / 255) as u8;
-                }
-                Some(a)
-            }
-            (a, b) => a.or(b),
-        };
-        if shape.opacity >= 1.0 && shape.blend.is_normal() && fade.is_none() {
+        if shape.opacity >= 1.0 && shape.blend.is_normal() && shape.fade.is_none() && shape.mask_pieces.is_none() {
             draw_shape(pm, shape, ts, mask);
-        } else if shape.opacity > 0.0 {
-            // Composite fill and outline together, so they do not show through each other.
-            let corel = matches!(shape.blend, curvexa_core::Blend::Add | curvexa_core::Blend::Subtract | curvexa_core::Blend::Texturize);
-            if mask.is_none() && fade.is_none() && !corel {
-                // Only the object's own box on screen needs a scratch image (masks, CorelDRAW's
-                // own merge modes and fades work on whole-canvas images, below).
-                let r = place;
-                let (x0, y0) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0));
-                let (x1, y1) = (r.x1.ceil().min(pm.width() as f64), r.y1.ceil().min(pm.height() as f64));
-                if x1 <= x0 || y1 <= y0 {
-                    continue;
-                }
-                let Some(mut tmp) = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32) else { continue };
-                draw_shape(&mut tmp, shape, ts.post_translate(-x0 as f32, -y0 as f32), None);
-                let paint = tiny_skia::PixmapPaint { opacity: shape.opacity as f32, blend_mode: blend_mode(shape.blend), ..Default::default() };
-                pm.draw_pixmap(x0 as i32, y0 as i32, tmp.as_ref(), &paint, Transform::identity(), None);
-                continue;
-            }
-            let Some(mut tmp) = Pixmap::new(pm.width(), pm.height()) else { continue };
-            draw_shape(&mut tmp, shape, ts, mask);
-            if matches!(shape.blend, curvexa_core::Blend::Add | curvexa_core::Blend::Subtract | curvexa_core::Blend::Texturize) {
-                composite_corel(pm, &tmp, shape.blend, shape.opacity, fade.as_ref());
-                continue;
-            }
-            let paint = tiny_skia::PixmapPaint { opacity: shape.opacity as f32, blend_mode: blend_mode(shape.blend), ..Default::default() };
-            pm.draw_pixmap(0, 0, tmp.as_ref(), &paint, Transform::identity(), fade.as_ref());
+            continue;
         }
+        // Drawn apart, so that fill and outline do not show through each other, then laid down.
+        // Only the object's own box on screen is needed; the merge modes done by hand work on
+        // the whole canvas.
+        let by_hand = matches!(shape.blend, curvexa_core::Blend::Add | curvexa_core::Blend::Subtract | curvexa_core::Blend::Texturize);
+        let r = if by_hand { all } else { place };
+        let (x0, y0) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0));
+        let (x1, y1) = (r.x1.ceil().min(all.x1), r.y1.ceil().min(all.y1));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (x, y, w, h) = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+        let here = ts.post_translate(-x0 as f32, -y0 as f32);
+        let Some(mut tmp) = Pixmap::new(w, h) else { continue };
+        draw_shape(&mut tmp, shape, here, mask.and_then(|m| cut(m, x, y, w, h)).as_ref());
+        // Fountain transparency.
+        if let Some(m) = shape.fade.and_then(|f| fade_mask(w, h, &f, shape.bbox(), here)) {
+            tmp.apply_mask(&m);
+        }
+        // Pattern or texture transparency.
+        if let Some(p) = &shape.mask_pieces {
+            if seen_through.as_ref().is_none_or(|s| !std::sync::Arc::ptr_eq(s.0, p)) {
+                seen_through = Some((p, pieces_mask(pm.width(), pm.height(), p, ts)));
+            }
+            if let Some(m) = seen_through.as_ref().and_then(|s| cut(s.1.as_ref()?, x, y, w, h)) {
+                tmp.apply_mask(&m);
+            }
+        }
+        if by_hand {
+            composite_corel(pm, &tmp, shape.blend, shape.opacity);
+            continue;
+        }
+        let paint = tiny_skia::PixmapPaint { opacity: shape.opacity as f32, blend_mode: blend_mode(shape.blend), ..Default::default() };
+        pm.draw_pixmap(x as i32, y as i32, tmp.as_ref(), &paint, Transform::identity(), None);
     }
 }
 
+/// The part of `m` from (`x`, `y`), `w` by `h`.
+fn cut(m: &tiny_skia::Mask, x: u32, y: u32, w: u32, h: u32) -> Option<tiny_skia::Mask> {
+    let mut out = tiny_skia::Mask::new(w, h)?;
+    for (row, to) in out.data_mut().chunks_exact_mut(w as usize).enumerate() {
+        let from = (y as usize + row) * m.width() as usize + x as usize;
+        to.copy_from_slice(&m.data()[from..from + w as usize]);
+    }
+    Some(out)
+}
+
 /// CorelDRAW's Add, Subtract and Texturize, which tiny-skia lacks: `src` laid
-/// over `dst` pixel by pixel, weighted by its coverage, `opacity` and `mask`.
-fn composite_corel(dst: &mut Pixmap, src: &Pixmap, mode: curvexa_core::Blend, opacity: f64, mask: Option<&tiny_skia::Mask>) {
-    let m = mask.map(|m| m.data());
+/// over `dst` pixel by pixel, weighted by its coverage and `opacity`.
+fn composite_corel(dst: &mut Pixmap, src: &Pixmap, mode: curvexa_core::Blend, opacity: f64) {
     let (d, s) = (dst.data_mut(), src.data());
     for i in 0..s.len() / 4 {
-        let a = s[i * 4 + 3] as f64 / 255.0 * opacity * m.map_or(1.0, |m| m[i] as f64 / 255.0);
+        let a = s[i * 4 + 3] as f64 / 255.0 * opacity;
         if a <= 0.0 {
             continue;
         }
@@ -241,20 +246,37 @@ fn blend_mode(b: curvexa_core::Blend) -> tiny_skia::BlendMode {
     }
 }
 
+/// A feather wider than this many pixels is drawn coarser: nothing finer is left in it.
+const FEATHER_MAX_PX: f64 = 48.0;
+
 /// Largest side of a shadow raster, in pixels; bigger shadows are drawn coarser.
 const SHADOW_MAX_PX: f64 = 6000.0;
 
 /// A shadow piece (see `Shape::leaves`) rasterised at `px_per_pt`: the tinted,
 /// feathered silhouette, and the page rectangle the pixels cover. The shadow's
 /// own opacity is in the pixels; its blend mode is for the caller.
-pub fn shadow_image(piece: &curvexa_core::Shape, px_per_pt: f64) -> Option<(Pixmap, kurbo::Rect)> {
+/// Only what falls in `seen` (page points) is drawn, if given. Also returns the pixels per point
+/// it was drawn at.
+pub fn shadow_image(piece: &curvexa_core::Shape, px_per_pt: f64, seen: Option<kurbo::Rect>) -> Option<(Pixmap, kurbo::Rect, f64)> {
     let sh = piece.shadow.as_ref()?;
     let parts = piece.silhouette();
     let bbox = parts.iter().map(|p| p.bbox()).reduce(|a, b| a.union(b))?;
     let line = parts.iter().filter_map(|p| p.stroke.as_ref()).map(|s| s.width).fold(0.0, f64::max);
     let margin = sh.blur * 1.5 + line + 1.0;
     let rect = (bbox + kurbo::Vec2::new(sh.dx, sh.dy)).inflate(margin, margin);
-    let px = px_per_pt.min(SHADOW_MAX_PX / rect.width().max(rect.height()).max(1e-9));
+    let mut px = px_per_pt.min(FEATHER_MAX_PX / sh.blur.max(1e-9));
+    let mut rect = rect;
+    if let Some(seen) = seen {
+        // With room for the feather to reach in from outside, and on the same pixel grid
+        // whatever part is seen, so that the canvas's bands join.
+        let seen = rect.intersect(seen.inflate(sh.blur * 2.0 + 4.0 / px, sh.blur * 2.0 + 4.0 / px));
+        if seen.width() <= 0.0 || seen.height() <= 0.0 {
+            return None;
+        }
+        let snap = |v: f64, from: f64| from + ((v - from) * px).floor() / px;
+        rect = kurbo::Rect::new(snap(seen.x0, rect.x0), snap(seen.y0, rect.y0), seen.x1, seen.y1);
+    }
+    px = px.min(SHADOW_MAX_PX / rect.width().max(rect.height()).max(1e-9));
     let (w, h) = ((rect.width() * px).ceil() as u32, (rect.height() * px).ceil() as u32);
     let mut pm = Pixmap::new(w.max(1), h.max(1))?;
     // Page -> pixels, with the shadow's offset: the whole silhouette (clips included) moves.
@@ -274,7 +296,7 @@ pub fn shadow_image(piece: &curvexa_core::Shape, px_per_pt: f64) -> Option<(Pixm
         let a = a as f64 / 255.0 * op;
         px.copy_from_slice(&[r * a, g * a, b * a, a].map(|v| (v * 255.0).round() as u8));
     }
-    Some((pm, rect))
+    Some((pm, rect, px))
 }
 
 /// Feathers an alpha mask: three box blurs, close to a Gaussian spreading about `radius` pixels.
@@ -311,7 +333,7 @@ fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal
 
 /// A shadow piece as an image object at `dpi`, for exports. The shadow's blend mode is kept.
 pub fn shadow_as_image(piece: &curvexa_core::Shape, dpi: f64) -> Option<curvexa_core::Shape> {
-    let (pm, rect) = shadow_image(piece, dpi / 72.0)?;
+    let (pm, rect, _) = shadow_image(piece, dpi / 72.0, None)?;
     let png = pm.encode_png().ok()?;
     let geometry = curvexa_core::Geometry::Image { w: rect.width(), h: rect.height(), png: png.into() };
     let mut img = curvexa_core::Shape::new(geometry, Affine::translate(rect.origin().to_vec2()));
@@ -655,6 +677,35 @@ mod clip_tests {
         let pm = super::render_page(&e.doc, 0, 72.0).unwrap();
         assert_eq!(pm.pixel(50, 50).unwrap().red(), 0, "inside the frame: black");
         assert_eq!(pm.pixel(5, 5).unwrap().red(), 255, "outside the frame: clipped away");
+    }
+
+    #[test]
+    fn the_seen_part_of_a_shadow_is_as_in_the_whole() {
+        use super::shadow_image;
+        use curvexa_core::{Geometry, Shadow, Shape};
+        use kurbo::Affine;
+        for blur in [0.0, 2.0, 5.0, 30.0] {
+            let mut s = Shape::new(Geometry::Rect { w: 60.0, h: 40.0, radius: 12.0 }, Affine::rotate(0.3));
+            s.shadow = Some(Shadow { dx: 7.0, dy: 9.0, blur, opacity: 1.0, ..Shadow::default() });
+            let (whole, at, px) = shadow_image(&s, 8.0, None).unwrap();
+            // A window over the shadow's corner, as a zoomed-in screen has.
+            let b = s.bbox() + kurbo::Vec2::new(7.0, 9.0);
+            let seen = kurbo::Rect::new(b.x1 - 25.0, b.y0 - 3.0, b.x1 + 3.0, b.center().y);
+            let (part, from, px2) = shadow_image(&s, 8.0, Some(seen)).unwrap();
+            assert_eq!(px, px2);
+            let shift = ((from.origin() - at.origin()) * px).round();
+            let (mut worst, mut n) = (0, 0);
+            for y in ((seen.y0 - from.y0) * px).ceil() as u32..((seen.y1 - from.y0) * px) as u32 {
+                for x in ((seen.x0 - from.x0) * px).ceil() as u32..(((seen.x1 - from.x0) * px) as u32).min(part.width()) {
+                    let (Some(a), Some(b)) = (part.pixel(x, y), whole.pixel(x + shift.x as u32, y + shift.y as u32)) else { continue };
+                    worst = worst.max(a.alpha().abs_diff(b.alpha()));
+                    n += 1;
+                }
+            }
+            println!("blur {blur}: {n} pixels, worst {worst}");
+            // A hard edge can land one step of its smoothing (64) apart.
+            assert!(n > 1000 && worst <= if blur == 0.0 { 64 } else { 3 }, "blur {blur}: {n} pixels, worst {worst}");
+        }
     }
 
     #[test]

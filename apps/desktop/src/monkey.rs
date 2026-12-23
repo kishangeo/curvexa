@@ -159,6 +159,16 @@ impl Monkey {
         self.frame(vec![press(to, false)], m);
     }
 
+    /// A stroke through `at`, as a hand draws it.
+    fn stroke(&mut self, at: &[Pos2], m: Modifiers) {
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: m };
+        self.frame(vec![Event::PointerMoved(at[0])], m);
+        self.frame(vec![press(at[0], true)], m);
+        // Several moves come in one frame, as from a real mouse.
+        at.chunks(4).for_each(|c| self.frame(c.iter().map(|&p| Event::PointerMoved(p)).collect(), m));
+        self.frame(vec![press(at[at.len() - 1], false)], m);
+    }
+
     fn step(&mut self) {
         let any = || Pos2::new(random(1280) as f32, random(800) as f32);
         let canvas = || Pos2::new(60.0 + random(980) as f32, 80.0 + random(640) as f32);
@@ -187,7 +197,21 @@ impl Monkey {
                     self.mouse(r.center(), to, PointerButton::Primary, Modifiers::NONE);
                 }
             }
-            40..=61 => {
+            40..=46 => {
+                // Loops and waves, shaken.
+                let (c, r) = (canvas(), 10.0 + random(200) as f32);
+                let (n, turns, drift) = (5 + random(60), random(300) as f32 / 100.0, random(200) as f32 - 100.0);
+                let at: Vec<Pos2> = (0..n)
+                    .map(|i| {
+                        let t = i as f32 / n as f32;
+                        let (s, k) = (t * turns * std::f32::consts::TAU).sin_cos();
+                        (c + Vec2::new(r * k + drift * t + random(3) as f32, r * s + random(3) as f32)).round()
+                    })
+                    .collect();
+                note(format!("stroke of {n} points, {turns} turns, round {c:?} by {r} {m:?} with {:?}", self.app.tool));
+                self.stroke(&at, m);
+            }
+            47..=61 => {
                 let (a, b) = (canvas(), canvas());
                 note(format!("drag {a:?} -> {b:?} {m:?} with {:?}", self.app.tool));
                 self.mouse(a, b, PointerButton::Primary, m);
@@ -306,7 +330,6 @@ fn a_shaky_hand_draws_a_smooth_curve() {
     let m = Modifiers::default();
     (0..3).for_each(|_| k.frame(vec![], m));
     k.app.tool = crate::Tool::Freehand;
-    let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: m };
     let at: Vec<Pos2> = (0..=150)
         .map(|i| {
             let t = i as f32 / 150.0 * std::f32::consts::TAU;
@@ -314,10 +337,7 @@ fn a_shaky_hand_draws_a_smooth_curve() {
             Pos2::new((600.0 + 150.0 * t.cos()).round() + random(2) as f32, (400.0 + 100.0 * t.sin()).round() + random(2) as f32)
         })
         .collect();
-    k.frame(vec![Event::PointerMoved(at[0])], m);
-    k.frame(vec![press(at[0], true)], m);
-    at.iter().for_each(|&p| k.frame(vec![Event::PointerMoved(p)], m));
-    k.frame(vec![press(at[150], false)], m);
+    k.stroke(&at, m);
     let shapes: Vec<_> = k.app.engine.doc.shapes().cloned().collect();
     assert_eq!(shapes.len(), 1);
     let path = shapes[0].to_path();

@@ -42,7 +42,11 @@ pub fn untangled(s: &Shape) -> BezPath {
 /// The solid shadow `s` casts when swept `by` (CorelDRAW's Block Shadow): the
 /// object, its copy moved `by`, and everything between, as one outline.
 pub fn block_shadow(s: &Shape, by: Vec2) -> Option<BezPath> {
-    let r = region(s)?;
+    let mut r = region(s)?;
+    if r.elements().len() > 200 {
+        // A brush stroke has thousands of points, each of which would sweep a piece.
+        r = crate::nodes::reduce(&r, 0.05);
+    }
     let mut all = BezPath::new();
     let mut add = |p: BezPath| {
         // Every piece counts positively, so overlaps join under non-zero filling.
@@ -72,7 +76,8 @@ pub fn block_shadow(s: &Shape, by: Vec2) -> Option<BezPath> {
         add(sub.clone());
         add(Affine::translate(by) * sub);
     }
-    let out = boolean(&all, &BezPath::new(), BoolOp::Union).ok()?;
+    // Swept in short straight pieces: made curves again.
+    let out = crate::fit::curves(boolean(&all, &BezPath::new(), BoolOp::Union).ok()?, 0.05);
     (!out.is_empty()).then_some(out)
 }
 
@@ -591,6 +596,11 @@ mod tests {
         let area = sh.area().abs();
         assert!((area - 500.0).abs() < 1.0, "{area}");
         assert!(sh.contains(Point::new(15.0, 15.0)) && sh.contains(Point::new(25.0, 25.0)) && !sh.contains(Point::new(25.0, 2.0)));
+        // A round object's is two half circles and two straight sides, of few nodes.
+        let round = Shape::new(crate::Geometry::Ellipse { rx: 50.0, ry: 50.0 }, Affine::IDENTITY);
+        let sh = block_shadow(&round, Vec2::new(60.0, 80.0)).unwrap();
+        let exact = std::f64::consts::PI * 2500.0 + 100.0 * 100.0;
+        assert!((sh.area().abs() - exact).abs() < exact * 0.001 && sh.elements().len() < 24, "{} {exact}, {} elements", sh.area(), sh.elements().len());
     }
 
     #[test]
