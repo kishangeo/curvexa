@@ -68,6 +68,9 @@ pub struct Stroke {
     /// Alternating on/off lengths in multiples of the width; empty = solid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dash: Vec<f64>,
+    /// How far into the dash pattern the line begins, in multiples of the width.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub dash_start: f64,
     #[serde(default, skip_serializing_if = "is_default")]
     pub cap: Cap,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -97,7 +100,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 
 impl Stroke {
     pub fn solid(color: Color, width: f64) -> Stroke {
-        Stroke { color, width, dash: vec![], cap: Cap::Butt, join: Join::Miter, start_arrow: None, end_arrow: None, behind: false, scale: false, miter: 0.0, nib: None }
+        Stroke { color, width, dash: vec![], dash_start: 0.0, cap: Cap::Butt, join: Join::Miter, start_arrow: None, end_arrow: None, behind: false, scale: false, miter: 0.0, nib: None }
     }
 
     /// The miter limit in degrees (CorelDRAW's default is 5).
@@ -119,6 +122,13 @@ impl Stroke {
             return vec![];
         }
         if v.len() % 2 == 1 { [v.clone(), v].concat() } else { v }
+    }
+
+    /// How far into [`Stroke::dash_lengths`] the line begins, in points: 0 up to one whole pattern.
+    pub fn dash_offset(&self) -> f64 {
+        let whole: f64 = self.dash_lengths().iter().sum();
+        let at = self.dash_start * if self.width > 0.0 { self.width } else { 1.0 };
+        if whole > 0.0 && at.is_finite() { at.rem_euclid(whole) } else { 0.0 }
     }
 }
 
@@ -269,7 +279,10 @@ mod tests {
         let mut st = Stroke::solid(Color::BLACK, 2.0);
         st.dash = vec![3.0];
         assert_eq!(st.dash_lengths(), vec![6.0, 6.0]);
+        (st.dash_start, st.width) = (-1.0, 2.0);
+        assert_eq!(st.dash_offset(), 10.0);
         st.dash = vec![0.0, 0.0];
+        assert_eq!(st.dash_offset(), 0.0);
         assert!(st.dash_lengths().is_empty());
     }
 }

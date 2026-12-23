@@ -1165,7 +1165,7 @@ impl App {
                     ComboBox::from_id_salt("pen_style").selected_text(dash).width(160.0).show_ui(ui, |ui| {
                         for (name, x) in crate::DASHES {
                             if ui.selectable_label(dash == *name, *name).clicked() {
-                                st.dash = x.to_vec();
+                                (st.dash, st.dash_start) = (x.to_vec(), 0.0);
                             }
                         }
                     });

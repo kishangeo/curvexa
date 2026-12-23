@@ -19,7 +19,7 @@ impl Report {
     pub fn summary(&self) -> String {
         let mut s = format!("SVG: {} objects", self.objects);
         for (k, n) in &self.skipped {
-            s.push_str(&format!("; {n} {k} left out"));
+            s.push_str(&format!("; {n} {k}"));
         }
         s
     }
@@ -97,6 +97,24 @@ struct Reader {
     grad: Option<(Rect, Grad)>,
 }
 
+/// The shadow a group's filter comes to, when it is only that and is not cut off; `m` puts the
+/// group's inside on the page.
+fn shadow(g: &usvg::Group, m: Affine) -> Option<curvexa_core::Shadow> {
+    use usvg::filtra_types::{Input, Primitive};
+    let [f] = g.filters() else { return None };
+    let [n] = f.nodes() else { return None };
+    let Primitive::DropShadow(d) = &n.primitive else { return None };
+    let ([Input::SourceGraphic], [a, b, c, e, ..]) = (n.inputs.as_slice(), m.as_coeffs()) else { return None };
+    let k = m.determinant().abs().sqrt();
+    let even = (a.hypot(b) - k).abs() < 0.01 * k && (c.hypot(e) - k).abs() < 0.01 * k && (d.std_dev_x - d.std_dev_y).abs() < 0.01 * d.std_dev_x.max(0.1);
+    let (own, seen) = (g.stroke_bounding_box()?, f.subregions()[0]);
+    let far = 2.5 * d.std_dev_x;
+    let whole = own.left() + (d.dx - far).min(0.0) >= seen.x && own.top() + (d.dy - far).min(0.0) >= seen.y && own.right() + (d.dx + far).max(0.0) <= seen.x + seen.width && own.bottom() + (d.dy + far).max(0.0) <= seen.y + seen.height;
+    let off = m * Point::new(d.dx as f64, d.dy as f64) - m * Point::ZERO;
+    // A shadow's feather spreads 1.7 times as far as the blur is measured.
+    (even && whole).then(|| curvexa_core::Shadow { dx: off.x, dy: off.y, blur: 1.7 * d.std_dev_x as f64 * k, color: Color::Rgb { r: d.color.r as f64, g: d.color.g as f64, b: d.color.b as f64 }, opacity: (d.opacity * d.color.a) as f64, blend: Blend::Normal })
+}
+
 impl Reader {
     fn note(&mut self, what: &str) {
         *self.report.skipped.entry(what.into()).or_default() += 1;
@@ -133,7 +151,7 @@ impl Reader {
                         v
                     }
                     None => {
-                        self.note("patterns with too many tiles");
+                        self.note("patterns with too many tiles left out");
                         vec![]
                     }
                 };
@@ -176,8 +194,8 @@ impl Reader {
             _ => curvexa_core::Join::Miter,
         };
         st.miter = (2.0 * (1.0 / k.miterlimit().get().max(1.0) as f64).asin()).to_degrees();
-        // Limitation: where a dash pattern starts is not kept.
         st.dash = k.dasharray().map_or(vec![], |d| d.iter().map(|v| *v as f64 / (k.width().get() as f64)).collect());
+        st.dash_start = k.dashoffset() as f64 / k.width().get() as f64;
         if c.is_none() {
             // A line of many colours is the area it covers, painted.
             let area = art::line_area(path, st);
@@ -273,7 +291,7 @@ impl Reader {
         });
         match made {
             Some(s) => out.push(s),
-            None => self.note("pictures in a form this reader can't decode"),
+            None => self.note("pictures in a form this reader can't decode left out"),
         }
     }
 
@@ -300,6 +318,7 @@ impl Reader {
     fn children(&mut self, g: &usvg::Group, m: Affine, out: &mut Vec<Shape>) {
         for n in g.children() {
             match n {
+                usvg::Node::Group(g) if !g.filters().is_empty() && shadow(g, m * affine(g.transform())).is_none() => self.filtered(n, g, m, out),
                 usvg::Node::Group(g) => self.group(g, m, out),
                 usvg::Node::Path(p) => self.path(p, m, out),
                 usvg::Node::Image(i) => self.image(i, m, out),
@@ -308,12 +327,34 @@ impl Reader {
         }
     }
 
+    /// A group with a filter that is no plain shadow (a blur, say): a picture of it as drawn.
+    fn filtered(&mut self, n: &usvg::Node, g: &usvg::Group, m: Affine, out: &mut Vec<Shape>) {
+        self.note("filter effects brought in as pictures");
+        let (Some(area), Some(at)) = (g.layer_bounding_box(), n.abs_layer_bounding_box()) else { return };
+        let b = (m * affine(g.transform())).transform_rect_bbox(Rect::new(area.left() as f64, area.top() as f64, area.right() as f64, area.bottom() as f64));
+        // 200 dots an inch, coarser when very large.
+        let k = (2000.0 / b.width().max(b.height())).min(200.0 / 72.0);
+        let (w, h) = ((b.width() * k).ceil().max(1.0), (b.height() * k).ceil().max(1.0));
+        let Some(mut pm) = resvg::tiny_skia::Pixmap::new(w as u32, h as u32) else { return };
+        let place = Affine::scale_non_uniform(w / b.width(), h / b.height()) * Affine::translate(-b.origin().to_vec2()) * m * Affine::translate((at.x() as f64, at.y() as f64));
+        let c = place.as_coeffs().map(|v| v as f32);
+        if resvg::render_node(n, resvg::tiny_skia::Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]), &mut pm.as_mut()).is_none() {
+            return;
+        }
+        let px: Vec<u8> = pm.pixels().iter().flat_map(|p| { let p = p.demultiply(); [p.red(), p.green(), p.blue(), p.alpha()] }).collect();
+        if let Some(mut s) = art::picture(w as u32, h as u32, &px, Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height())) {
+            s.blend = blend(g.blend_mode());
+            out.push(s);
+        }
+    }
+
     fn group(&mut self, g: &usvg::Group, m: Affine, out: &mut Vec<Shape>) {
         let m = m * affine(g.transform());
         let mut inside = vec![];
         self.children(g, m, &mut inside);
-        if !g.filters().is_empty() {
-            self.note("filter effects");
+        // What comes after works on the object and its shadow as one.
+        if let Some(sh) = shadow(g, m) {
+            inside = art::group(inside).into_iter().map(|s| Shape { stroke: None, shadow: Some(sh.clone()), ..Shape::new(Geometry::Group(vec![s]), Affine::IDENTITY) }).collect();
         }
         let mut next = g.clip_path();
         while let Some(c) = next {
@@ -337,6 +378,9 @@ impl Reader {
         let (opacity, mode) = (g.opacity().get() as f64, blend(g.blend_mode()));
         if opacity < 1.0 || !mode.is_normal() {
             inside = art::group(inside).into_iter().collect();
+            if inside.iter().any(|s| s.shadow.is_some()) {
+                inside = vec![Shape { stroke: None, ..Shape::new(Geometry::Group(inside), Affine::IDENTITY) }];
+            }
             for s in &mut inside {
                 s.together = true;
                 s.opacity *= opacity;
@@ -407,6 +451,31 @@ mod tests {
         let want = if times { "Times New Roman" } else { db.family_name(&usvg::fontdb::Family::Serif) };
         assert_eq!((text.as_str(), font.as_str()), ("Achondrite", want));
         assert!(import("<html/>").is_err());
+    }
+
+    /// A plain shadow stays live, other filters come as a picture where they show, and a line
+    /// begins as far into its dashes as the file says.
+    #[test]
+    fn filters_and_dash_starts() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">
+            <filter id="s" x="-1" y="-1" width="3" height="3"><feDropShadow dx="8" dy="4" stdDeviation="3" flood-color="#00f" flood-opacity="0.5"/></filter>
+            <filter id="b" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="4"/></filter>
+            <g transform="scale(2)"><rect x="10" y="10" width="40" height="40" fill="red" filter="url(#s)" opacity="0.5"/>
+            <rect x="110" y="20" width="40" height="40" fill="green" filter="url(#b)"/></g>
+            <path d="M10 190H390" fill="none" stroke="black" stroke-width="2" stroke-dasharray="8 4" stroke-dashoffset="6"/></svg>"##;
+        let (doc, _) = import(svg).unwrap();
+        let s = &doc.pages[0].layers[0].shapes;
+        assert_eq!(s.len(), 3);
+        let Geometry::Group(kids) = &s[0].geometry else { panic!("{:?}", s[0]) };
+        let sh = kids[0].shadow.as_ref().unwrap();
+        assert!((sh.dx - 12.0).abs() < 1e-3 && (sh.dy - 6.0).abs() < 1e-3 && (sh.blur - 1.7 * 4.5).abs() < 1e-3 && s[0].opacity == 0.5 && s[0].together, "{sh:?}");
+        assert!(matches!(s[1].geometry, Geometry::Image { .. }));
+        assert_eq!(s[2].stroke.as_ref().unwrap().dash_offset(), 4.5);
+        let pm = curvexa_render::render_page(&doc, 0, 96.0).unwrap();
+        let g = |x, y| { let p = pm.pixel(x, y).unwrap(); [p.red(), p.green(), p.blue()] };
+        assert_eq!(g(260, 80), [0, 128, 0], "the middle of the blurred square");
+        let edge = g(220, 80);
+        assert!((120..136).contains(&edge[0]), "half gone at its edge: {edge:?}");
     }
 
     /// What other programs' files hold: style sheets, symbols, clips, masks, group opacity,

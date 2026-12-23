@@ -12,9 +12,12 @@ use hayro_interpret::gradient::SvgGradientKind;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro_interpret::pattern::Pattern;
-use hayro_interpret::{BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, LumaData, MaskType, Paint, SoftMask, StrokeProps, TransformExt, interpret_page};
+use hayro_interpret::{Function, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, LumaData, MaskType, Paint, SoftMask, StrokeProps, TransformExt, interpret_page};
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Default, Debug)]
 pub struct Report {
@@ -59,7 +62,7 @@ fn blend(b: BlendMode) -> Blend {
 }
 
 /// The colour as the file gives it: CMYK and greys as inks, the rest as RGB.
-// Limitation: spot colours come in as the RGB they look like.
+// Limitation: spot colours in gradients and pictures come in as the RGB they look like.
 fn colour(c: &hayro_interpret::color::Color) -> (Color, f64) {
     let tidy = |v: f32| (v as f64 * 1e5).round() / 1e5;
     let [r, g, b, a] = c.to_rgba().components().map(tidy);
@@ -70,6 +73,138 @@ fn colour(c: &hayro_interpret::color::Color) -> (Color, f64) {
         _ => Color::Rgb { r, g, b },
     };
     (col, a)
+}
+
+/// How the only ink of a colour looks at `tint`, when it is one that darkens paper (a spot colour's).
+fn ink_look(c: &hayro_interpret::color::Color, tint: f32) -> Option<[f32; 3]> {
+    let s = c.color_space();
+    let at = |t: f32| {
+        let [r, g, b, _] = s.to_rgba(&[t], 1.0).components();
+        [r, g, b]
+    };
+    (s.num_components() == 1 && c.components().len() == 1 && at(0.0).iter().all(|v| *v > 0.98)).then(|| at(tint))
+}
+
+/// The spot inks of the file being read. The reader hands over what a spot colour looks like but
+/// not its name, so on the first one the file's inks are listed with how each looks.
+#[derive(Default)]
+struct Spots {
+    file: Arc<Vec<u8>>,
+    /// Name, process stand-in, and the look at full strength and at half.
+    known: Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>>,
+    used: Vec<curvexa_core::Ink>,
+}
+
+impl Spots {
+    fn colour(&mut self, c: &hayro_interpret::color::Color) -> Option<Color> {
+        let look = [ink_look(c, 1.0)?, ink_look(c, 0.5)?];
+        let known = self.known.get_or_insert_with(|| file_inks(&self.file).unwrap_or_default());
+        let mut same = known.iter().filter(|k| k.2.iter().flatten().zip(look.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.006));
+        let (name, cmyk, _) = same.next()?;
+        // Two inks that look alike can't be told apart: better no ink than the wrong plate.
+        if same.any(|k| k.0 != *name) {
+            return None;
+        }
+        let tint = c.components()[0].clamp(0.0, 1.0) as f64;
+        if let Some(i) = ["Cyan", "Magenta", "Yellow", "Black"].iter().position(|p| p == name) {
+            let v: [f64; 4] = std::array::from_fn(|k| if k == i { tint } else { 0.0 });
+            return Some(Color::cmyk(v[0], v[1], v[2], v[3]));
+        }
+        if name == "All" || name == "None" {
+            return None;
+        }
+        let i = self.used.iter().position(|i| i.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
+            self.used.push(curvexa_core::Ink { id: self.used.len() as u32 + 1, name: name.clone(), cmyk: *cmyk });
+            self.used.len() - 1
+        });
+        Some(self.used[i].at(tint))
+    }
+}
+
+/// Every spot ink the file names, as [`Spots::known`] has them. How they look is found by
+/// drawing each on a page of its own making, by the same reader.
+fn file_inks(file: &[u8]) -> Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>> {
+    use lopdf::{Dictionary, Object, Stream, dictionary};
+    fn walk(o: &Object, out: &mut Vec<(String, Vec<Object>)>) {
+        match o {
+            Object::Array(a) => {
+                let name = match a.as_slice() {
+                    [Object::Name(k), Object::Name(n), _, _] if k == b"Separation" => Some(n),
+                    [Object::Name(k), Object::Array(n), _, _, ..] if k == b"DeviceN" => match n.as_slice() {
+                        [Object::Name(n)] => Some(n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match name {
+                    Some(n) if !out.iter().any(|x| x.1 == *a) => out.push((String::from_utf8_lossy(n).into_owned(), a.clone())),
+                    Some(_) => {}
+                    None => a.iter().for_each(|o| walk(o, out)),
+                }
+            }
+            Object::Dictionary(d) => d.iter().for_each(|(_, o)| walk(o, out)),
+            Object::Stream(s) => s.dict.iter().for_each(|(_, o)| walk(o, out)),
+            _ => {}
+        }
+    }
+    let mut pdf = lopdf::Document::load_mem(file).ok()?;
+    let mut inks = vec![];
+    pdf.objects.values().for_each(|o| walk(o, &mut inks));
+    let mut spaces = Dictionary::new();
+    let mut body = String::new();
+    for (i, (_, a)) in inks.iter().enumerate() {
+        spaces.set(format!("I{i}"), Object::Array(a.clone()));
+        body.push_str(&format!("/I{i} cs 1 scn {i} 0 1 1 re f 0.5 scn {i} 1 1 1 re f "));
+    }
+    let (tree, w) = (pdf.new_object_id(), inks.len().max(1) as i64);
+    let c = pdf.add_object(Stream::new(Dictionary::new(), body.into_bytes()));
+    let page = pdf.add_object(dictionary! { "Type" => "Page", "Parent" => tree, "Contents" => c, "Resources" => dictionary! { "ColorSpace" => spaces }, "MediaBox" => vec![0.into(), 0.into(), w.into(), 2.into()] });
+    pdf.objects.insert(tree, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+    let cat = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    pdf.trailer = dictionary! { "Root" => cat };
+    pdf.prune_objects();
+    let mut bytes = vec![];
+    pdf.save_to(&mut bytes).ok()?;
+    let mut looks = vec![[None; 2]; inks.len()];
+    struct Looks<'a>(&'a mut Vec<[Option<[f32; 3]>; 2]>, f64);
+    impl<'a> Device<'a> for Looks<'_> {
+        fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
+            let at = (props.transform * path.clone()).bounding_box().center();
+            // The page is drawn with its top at 0: full strength lies in the lower row.
+            if let (Paint::Color(c), Some(l)) = (&props.paint, self.0.get_mut(at.x.max(0.0) as usize)) {
+                let row = (at.y < self.1 / 2.0) as usize;
+                l[row] = ink_look(c, if row == 0 { 1.0 } else { 0.5 });
+            }
+        }
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+        fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+        fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        fn pop_clip(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let made = Pdf::new(bytes).ok()?;
+    let page = made.pages().first()?;
+    let cache = InterpreterCache::new();
+    let mut cx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0.0, 0.0, w as f64, 2.0), &cache, made.xref(), InterpreterSettings::default());
+    interpret_page(page, &mut cx, &mut Looks(&mut looks, 2.0));
+    // The process stand-in, where the file gives one: a formula with four results.
+    let spaces = &page.resources().color_spaces;
+    let cmyk: Vec<Option<[f64; 4]>> = (0..inks.len())
+        .map(|i| {
+            let f = spaces.get::<hayro_interpret::hayro_syntax::object::Array<'_>>(format!("I{i}"))?.iter::<hayro_interpret::hayro_syntax::object::Object<'_>>().nth(3)?;
+            let f = Function::new(&f).filter(|f| f.num_inputs() == 1 && f.num_outputs() == 4)?;
+            let mut v = [0.0; 4];
+            f.eval(&[1.0], &mut v)?;
+            Some(v.map(|v| v.clamp(0.0, 1.0) as f64))
+        })
+        .collect();
+    let naive = |[r, g, b]: [f32; 3]| {
+        let k = 1.0 - r.max(g).max(b) as f64;
+        let ink = |v: f32| (1.0 - v as f64 - k) / (1.0 - k).max(1e-9);
+        [ink(r), ink(g), ink(b), k]
+    };
+    Some(inks.into_iter().zip(cmyk).zip(looks).filter_map(|(((n, _), k), l)| Some((n, k.unwrap_or_else(|| naive(l[0].unwrap_or_default())), [l[0]?, l[1]?]))).collect())
 }
 
 /// What the pieces drawn since are inside of.
@@ -191,9 +326,16 @@ struct Art {
     drawn: usize,
     grad: Option<(Rect, Grad)>,
     page: Rect,
+    spots: Rc<RefCell<Spots>>,
 }
 
 impl Art {
+    /// The colour as the file gives it, spot colours as their inks, and its opacity.
+    fn colour(&self, c: &hayro_interpret::color::Color) -> (Color, f64) {
+        let (look, a) = colour(c);
+        (self.spots.borrow_mut().colour(c).unwrap_or(look), a)
+    }
+
     /// Adds finished shapes, seen through `mask` and mixed as `mode` says.
     fn put(&mut self, mut v: Vec<Shape>, mask: Option<art::Mask>, mode: Blend) {
         self.drawn += 1;
@@ -301,7 +443,7 @@ impl Art {
     fn paint(&mut self, path: &BezPath, even_odd: bool, paint: &Paint<'_>) -> Vec<Shape> {
         let pattern = match paint {
             Paint::Color(c) => {
-                let (c, a) = colour(c);
+                let (c, a) = self.colour(c);
                 return vec![art::solid(path, even_odd, c, a)];
             }
             Paint::Pattern(p) => p.as_ref(),
@@ -344,7 +486,7 @@ impl Art {
                 (v, p.opacity)
             }
             Pattern::Tiling(t) => {
-                let mut d = Art::default();
+                let mut d = Art { spots: self.spots.clone(), ..Default::default() };
                 t.interpret(&mut d, Affine::IDENTITY);
                 d.close();
                 match art::tiled(&path, even_odd, &d.out, t.bbox, (t.x_step as f64, t.y_step as f64), t.matrix) {
@@ -374,9 +516,9 @@ impl Art {
             kurbo::Join::Bevel => curvexa_core::Join::Bevel,
         };
         k.miter = (2.0 * (1.0 / st.miter_limit.max(1.0) as f64).asin()).to_degrees();
-        // Limitation: where a dash pattern starts is not kept.
         if width > 0.0 {
             k.dash = st.dash_array.iter().map(|d| *d as f64 / width).collect();
+            k.dash_start = st.dash_offset as f64 / width;
         }
         k
     }
@@ -398,7 +540,7 @@ impl Art {
         if let Some(st) = line {
             match &props.paint {
                 Paint::Color(c) => {
-                    let (c, a) = colour(c);
+                    let (c, a) = self.colour(c);
                     let mut l = art::filled_and_stroked(path, even_odd, vec![], Some(Self::stroke(st, scale, c)));
                     l.iter_mut().for_each(|s| s.opacity = a);
                     v.extend(l);
@@ -439,7 +581,7 @@ impl Art {
         if place.determinant().abs() < 1e-12 {
             return true;
         }
-        let (fill, opacity) = colour(c);
+        let (fill, opacity) = self.colour(c);
         // Whether they go on where the last ones stopped, on the same line.
         let joins = self.line.as_ref().is_some_and(|l| {
             let [a, b, c, d, x, y] = (l.place.inverse() * place).as_coeffs();
@@ -561,7 +703,8 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
 }
 
 fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
-    let pdf = Pdf::new(bytes.to_vec()).map_err(|e| match e {
+    let file = Arc::new(bytes.to_vec());
+    let pdf = Pdf::new(file.clone()).map_err(|e| match e {
         LoadPdfError::Decryption(DecryptionError::PasswordProtected) => "the PDF is locked with a password".to_string(),
         LoadPdfError::Decryption(e) => format!("the PDF is locked: {e}"),
         LoadPdfError::Invalid => "not a readable PDF".to_string(),
@@ -570,7 +713,7 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     doc.pages.clear();
     doc.next_id = 1;
     let cache = InterpreterCache::new();
-    let mut art = Art::default();
+    let mut art = Art { spots: Rc::new(RefCell::new(Spots { file, ..Default::default() })), ..Default::default() };
     for page in pdf.pages().iter() {
         let (w, h) = page.render_dimensions();
         let (w, h) = (w as f64, h as f64);
@@ -585,6 +728,7 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
         art::number(&mut layer.shapes, &mut doc.next_id);
         doc.pages.push(Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() });
     }
+    doc.inks = std::mem::take(&mut art.spots.borrow_mut().used);
     if doc.pages.is_empty() {
         return Err("the PDF has no pages".into());
     }
@@ -631,6 +775,30 @@ mod tests {
         let Geometry::Text { text, size, .. } = &s[2].geometry else { panic!() };
         assert_eq!((text.as_str(), *size), ("Hello PDF", 24.0));
         assert_eq!(s[2].transform * Point::ZERO, Point::new(20.0, 50.0));
+    }
+
+    /// Spot colours come back on their own inks with their tints; the process plates as process.
+    #[test]
+    fn spot_inks_are_kept() {
+        let mut e = curvexa_core::Engine::new(Document::new(200.0, 100.0));
+        let mut ids = vec![];
+        for (n, k) in [("Deep Gold", [0.0, 0.2, 0.9, 0.1]), ("PANTONE 286 C", [1.0, 0.75, 0.0, 0.0])] {
+            ids.push(e.apply(curvexa_core::Command::AddInk { name: n.into(), cmyk: k }).unwrap()[0] as u32);
+        }
+        let tints = [(1, 0.4), (0, 1.0), (1, 1.0)];
+        for (i, (ink, t)) in tints.into_iter().enumerate() {
+            let mut s = Shape::new(Geometry::Rect { w: 20.0, h: 20.0, radius: 0.0 }, Affine::translate((10.0 + 30.0 * i as f64, 10.0)));
+            (s.fill, s.stroke) = (Fill::Solid(e.doc.ink(ids[ink]).unwrap().at(t)), None);
+            e.apply(curvexa_core::Command::AddShape { page: 0, layer: 0, shape: s }).unwrap();
+        }
+        let (doc, _) = import(&crate::to_pdf(&e.doc)).unwrap();
+        assert_eq!(doc.inks.len(), 2);
+        for (s, (ink, t)) in doc.pages[0].layers[0].shapes.iter().zip(tints) {
+            let Fill::Solid(Color::Spot { ink: i, tint, .. }) = s.fill else { panic!("{:?}", s.fill) };
+            let (got, want) = (doc.ink(i).unwrap(), e.doc.ink(ids[ink]).unwrap());
+            assert!(got.name == want.name && (tint - t).abs() < 0.001, "{got:?} {tint}");
+            assert!((0..4).all(|k| (got.cmyk[k] - want.cmyk[k]).abs() < 0.001), "{got:?}");
+        }
     }
 
     #[test]

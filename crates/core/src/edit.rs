@@ -28,7 +28,7 @@ pub fn outline_to_object(s: &Shape) -> Option<Shape> {
         });
     let dashes = st.dash_lengths();
     if !dashes.is_empty() {
-        pen = pen.with_dashes(0.0, dashes);
+        pen = pen.with_dashes(st.dash_offset(), dashes);
     }
     let mut out = kurbo::stroke(line.iter(), &pen, &Default::default(), (width * 0.01).clamp(0.005, 0.1));
     heads.iter().flat_map(|h| h.iter()).for_each(|e| out.push(e));

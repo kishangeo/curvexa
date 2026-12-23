@@ -440,7 +440,7 @@ fn draw_shape(pm: &mut Pixmap, shape: &curvexa_core::Shape, ts: Transform, mask:
         };
         let dash = s.dash_lengths();
         if !dash.is_empty() {
-            st.dash = tiny_skia::StrokeDash::new(dash.iter().map(|&d| d as f32).collect(), 0.0);
+            st.dash = tiny_skia::StrokeDash::new(dash.iter().map(|&d| d as f32).collect(), s.dash_offset() as f32);
         }
         pm.stroke_path(&path, &solid(s.color), &st, ts, mask);
         for head in heads.iter().filter_map(to_skia) {

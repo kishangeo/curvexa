@@ -195,6 +195,9 @@ fn svg_stroke(st: &curvexa_core::Stroke) -> String {
     if !dash.is_empty() {
         let list: Vec<String> = dash.iter().map(|d| d.to_string()).collect();
         a.push_str(&format!(" stroke-dasharray=\"{}\"", list.join(" ")));
+        if st.dash_offset() > 0.0 {
+            a.push_str(&format!(" stroke-dashoffset=\"{}\"", st.dash_offset()));
+        }
     }
     match st.cap {
         Cap::Butt => {}
@@ -1027,7 +1030,7 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                     curvexa_core::Join::Bevel => LineJoinStyle::BevelJoin,
                 });
                 c.set_miter_limit(st.miter_ratio() as f32);
-                c.set_dash_pattern(st.dash_lengths().iter().map(|&d| d as f32), 0.0);
+                c.set_dash_pattern(st.dash_lengths().iter().map(|&d| d as f32), st.dash_offset() as f32);
                 write_path(&mut c, &line);
                 c.stroke();
                 if !heads.is_empty() {

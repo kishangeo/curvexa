@@ -483,6 +483,7 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             color: color(st.color),
             width: st.width * k,
             dash: st.dash.clone(),
+            dash_start: 0.0,
             cap: match st.cap {
                 td::LineCap::Butt => Cap::Butt,
                 td::LineCap::Round => Cap::Round,
