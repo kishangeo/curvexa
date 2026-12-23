@@ -400,7 +400,11 @@ mod tests {
         assert!(matches!(s[2].fill, Fill::Linear { .. }) && (s[2].opacity - 0.5).abs() < 1e-9);
         assert_eq!(s[3].fill, Fill::None);
         let Geometry::Text { text, font, .. } = &s[4].geometry else { panic!() };
-        assert_eq!((text.as_str(), font.as_str()), ("Achondrite", "Times New Roman"));
+        // Without Times New Roman (Linux), the file's second choice: this computer's serif.
+        let db = curvexa_core::text::fonts();
+        let times = db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Times New Roman"));
+        let want = if times { "Times New Roman" } else { db.family_name(&usvg::fontdb::Family::Serif) };
+        assert_eq!((text.as_str(), font.as_str()), ("Achondrite", want));
         assert!(import("<html/>").is_err());
     }
 
