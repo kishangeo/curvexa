@@ -39,9 +39,9 @@ jobs:
           # the same window, saying that it has the latest version.
           New-Item -ItemType Directory shots | Out-Null
           $env:CURVEXA_SHOT = "$PWD\shots\updated.png"
-          $env:CURVEXA_SHOT_SIZE = "1280x800"
+          $env:CURVEXA_SHOT_SIZE = "1024x768" # the whole screen of the test machine
           $env:CURVEXA_SHOT_OPEN = "updates"
-          $env:CURVEXA_SHOT_CLICKS = (";" * 60) + "551,409" + (";" * 300)
+          $env:CURVEXA_SHOT_CLICKS = (";" * 60) + "423,393" + (";" * 300)
           $p = Start-Process $exe -PassThru
           if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "$old did not close for the update" }
           if (Test-Path shots\updated.png) { throw "$old took the picture itself: the update did not start" }
