@@ -447,7 +447,7 @@ fn draw_shape(pm: &mut Pixmap, shape: &curvexa_core::Shape, ts: Transform, mask:
                 let c = pt(f.centre(b));
                 RadialGradient::new(c, 0.0, c, f.radius(b) as f32, stops, SpreadMode::Pad, Transform::identity())
             } else {
-                let (a, e) = gradient_line(b, f.angle);
+                let (a, e) = f.line(b);
                 LinearGradient::new(pt(a), pt(e), stops, SpreadMode::Pad, Transform::identity())
             };
             Some(shader.map_or_else(|| solid(f.average()), |shader| Paint { shader, ..Default::default() }))

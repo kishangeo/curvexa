@@ -117,7 +117,7 @@ impl Grad {
         let mut stops = vec![(0.0, self.at(t0 + IN * k))];
         stops.extend(self.stops.iter().map(|&(p, c)| ((p - t0) / k.max(1e-12), c)).filter(|s| s.0 > IN && s.0 < 1.0 - IN));
         stops.push((1.0, self.at(t0 + (1.0 - IN) * k)));
-        let fountain = Fountain { kind, stops: stops.iter().map(|&(pos, c)| Stop { pos, color: rgb(c) }).collect(), angle, offset, edge_pad: 0.0, hue: Default::default() };
+        let fountain = Fountain { kind, stops: stops.iter().map(|&(pos, c)| Stop { pos, color: rgb(c) }).collect(), angle, offset, edge_pad: 0.0, hue: Default::default(), frame: None, full_turn: false };
         Some((fountain, stops.iter().map(|&(p, c)| (p, c[3])).collect()))
     }
 

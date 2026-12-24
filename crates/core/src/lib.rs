@@ -248,6 +248,18 @@ pub struct Fade {
 }
 
 impl Fade {
+    /// The fade as a fountain of greys, white where the object is opaque.
+    pub fn fountain(&self, bbox: Rect) -> fountain::Fountain {
+        let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };
+        let kind = if self.radial { fountain::Kind::Radial } else { fountain::Kind::Linear };
+        let mut f = fountain::Fountain::two(kind, grey(self.start), grey(self.end), self.angle);
+        if self.radial {
+            let r = bbox.width().hypot(bbox.height());
+            f.frame = Some([r / bbox.width().max(1e-9), 0.0, 0.0, r / bbox.height().max(1e-9), 0.0, 0.0]);
+        }
+        f
+    }
+
     /// The fade's two ends on the page for an object filling `bbox`: a line, or centre and rim.
     pub fn ends(&self, bbox: Rect) -> (Point, Point) {
         if self.radial {
@@ -904,7 +916,7 @@ impl Shape {
                 Fill::Pattern(p) => pattern::expand(self, p),
                 Fill::Texture(t) => pattern::expand(self, &t.as_pattern()),
                 Fill::Mesh(m) => mesh::expand(self, m),
-                Fill::Fountain(f) if !f.native() => fountain::expand(self, f),
+                Fill::Fountain(f) if !f.native(self.bbox()) => fountain::expand(self, f),
                 _ => vec![self.clone()],
             },
         }

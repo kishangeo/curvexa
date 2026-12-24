@@ -164,6 +164,22 @@ fn face(family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, bool)> {
     Some((id, italic && upright))
 }
 
+/// How far the font's letters reach above and below the baseline, as parts of the type size.
+pub fn reach(family: &str, bold: bool, italic: bool) -> (f64, f64) {
+    face(family, bold, italic)
+        .and_then(|(id, _)| {
+            fonts().with_face_data(id, |data, index| {
+                let f = rustybuzz::ttf_parser::Face::parse(data, index).ok()?;
+                // Windows' own measures where the font has them: CorelDRAW spaces its lines by those.
+                let (up, down) = f.tables().os2.map_or((f.ascender(), f.descender()), |o| (o.windows_ascender(), o.windows_descender()));
+                let em = f.units_per_em() as f64;
+                (up > 0).then_some((up as f64 / em, -(down as f64) / em))
+            })
+        })
+        .flatten()
+        .unwrap_or((0.9, 0.2))
+}
+
 /// Where each line sits relative to the text's origin (x = 0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
@@ -174,13 +190,15 @@ pub enum Align {
     Center,
     /// Lines end at the origin.
     Right,
+    /// As `Left`, and in a frame every line but a paragraph's last is spread to the frame's full width.
+    Justify,
 }
 
 impl Align {
     /// How far right of the left edge of a frame `width` wide the text's origin is.
     pub fn origin(self, width: f64) -> f64 {
         match self {
-            Align::Left => 0.0,
+            Align::Left | Align::Justify => 0.0,
             Align::Center => width / 2.0,
             Align::Right => width,
         }
@@ -541,6 +559,12 @@ fn with_drop_cap(spans: &[TextSpan], size: f64, line_height: f64, n: u32) -> (Ve
 
 // Limitation: caret lookup is O(chars x glyphs) per run and ligatures put inner carets after the ligature; fine for artistic text.
 fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+    shape_stretched(spans, font, size, line_height, align, para, None)
+}
+
+/// `stretch`: extra room after every space of each line, which justified text works out for itself in a first pass.
+fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[f64]>) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+    let align = if align == Align::Justify && (para.frame_width <= 0.0 || para.on_path.is_some()) { Align::Left } else { align };
     // On a path, centred or right-aligned text is moved along the path by the room left over
     // (measured off the path first: ponytail, shapes twice, fine for path-length text).
     if let Some(f) = para.on_path.as_ref().filter(|_| align != Align::Left) {
@@ -554,6 +578,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
     }
     let db = fonts();
     let n_out = spans.len();
+    let spans_in = spans;
     let (spans, origin) = with_drop_cap(spans, size, line_height, para.drop_cap);
     let spans = &spans[..];
     // Lines beside a drop cap start after it (set once the cap is shaped).
@@ -688,7 +713,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
                     placed.push(((line, jumped.contains_key(&line)), PlacedGlyph { span: origin[si], face: face_id, glyph: info.glyph_id as u16, transform: t, text, units_per_em: face.units_per_em() as u16 }));
                     x += pos.x_advance as f64 * scale * (1.0 + span.hscale) + span.tracking * glyph_size + para.char_spacing;
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(' ')) {
-                        x += para.word_spacing;
+                        x += para.word_spacing + stretch.map_or(0.0, |s| s[line]);
                     }
                 }
                 bars(&mut path, part, x, baseline);
@@ -719,10 +744,27 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
         }
     }
     carets.push((x, line));
+    if align == Align::Justify && stretch.is_none() {
+        let text = plain(spans);
+        let mut extra: Vec<f64> = vec![];
+        for (l, words) in text.split_inclusive(['\n', HYPHEN_BREAK, SOFT_BREAK]).enumerate() {
+            let gaps = words.chars().filter(|&c| c == ' ').count();
+            let room = rooms[l].0.1 - para.indent_right - widths[l];
+            // Not a paragraph's last line, nor one that jumps an object.
+            let full = words.ends_with([HYPHEN_BREAK, SOFT_BREAK]) && gaps > 0 && !jumped.contains_key(&l);
+            extra.push(if full { room.max(0.0) / gaps as f64 } else { 0.0 });
+        }
+        extra.resize(lines, 0.0);
+        // The spans went in with any drop cap split off already; start again from the ones given.
+        return shape_stretched(spans_in, font, size, line_height, align, para, Some(&extra));
+    }
     let dx = |(line, past): (usize, bool)| {
         let align = if on_path.is_some() { Align::Left } else { align };
         // The room the text is aligned in, from the column's left edge, and where the text ends.
         let (w, (mut room, gap), mut end) = (para.frame_width, rooms[line], widths[line]);
+        if w > 0.0 {
+            room.1 -= para.indent_right;
+        }
         if let Some(g) = gap {
             if past {
                 room.0 = g.1;
@@ -735,7 +777,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
             }
         }
         match align {
-            Align::Left => 0.0,
+            Align::Left | Align::Justify => 0.0,
             Align::Center => (room.1 - end - w) / 2.0,
             Align::Right => room.1 - end - w,
         }
@@ -1269,6 +1311,26 @@ pub fn outline(text: &str, family: &str, size: f64, align: Align) -> BezPath {
 #[cfg(test)]
 mod glyph_tests {
     use super::*;
+
+    /// Justified lines fill the frame, a paragraph's last keeps its own width.
+    #[test]
+    fn justified_lines_fill_the_frame() {
+        let words = vec![TextSpan { text: "one two three four five six seven eight nine ten".into(), ..Default::default() }];
+        let para = Para { frame_width: 120.0, ..Default::default() };
+        let runs = wrap_para(&words, "Arial", 12.0, 120.0, &para);
+        let ends = |align| {
+            let carets = carets_para(&runs, "Arial", 12.0, 14.4, align, &para);
+            let lines = carets.last().unwrap().1;
+            (0..=lines).map(|l| carets.iter().filter(|c| c.1 == l).map(|c| c.0).fold(0.0, f64::max)).collect::<Vec<f64>>()
+        };
+        let (left, full) = (ends(Align::Left), ends(Align::Justify));
+        if left.len() < 3 {
+            return; // no fonts on this machine
+        }
+        let last = left.len() - 1;
+        assert!(full[..last].iter().all(|x| (x - 120.0).abs() < 1e-6), "{full:?}");
+        assert!(left[..last].iter().any(|x| *x < 119.0) && full[last] == left[last], "{left:?} {full:?}");
+    }
 
     #[test]
     fn placed_glyphs_match_the_outlines() {

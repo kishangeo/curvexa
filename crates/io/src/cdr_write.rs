@@ -41,7 +41,7 @@ pub const DEFAULT_VERSION: u16 = 14;
 /// The document as a .cdr of `version` (see [`versions`]; 14 opens in CorelDRAW X4 and later).
 pub fn export(doc: &Document, version: u16) -> (Vec<u8>, Report) {
     let mut report = Report::default();
-    let td_doc = to_tracedraw(doc, &mut report);
+    let td_doc = to_tracedraw(doc, version, &mut report);
     (tracedraw_cdr::write::document_to_cdr_version(&td_doc, version), report)
 }
 
@@ -55,6 +55,8 @@ pub fn versions() -> std::ops::RangeInclusive<u16> {
 struct Ctx<'a> {
     ids: &'a mut td::id::IdSource,
     report: &'a mut Report,
+    /// Before version 17 circles, squares and cones of fountain fills cannot be stretched.
+    even_fills: bool,
 }
 
 impl Ctx<'_> {
@@ -73,7 +75,7 @@ fn play_metafile(bytes: &[u8], ids: &mut td::id::IdSource) -> Option<(Vec<td::Sh
     let page = doc.pages.first()?;
     let to_td = Affine::new([1.0 / MM, 0.0, 0.0, -1.0 / MM, 0.0, page.height / MM]);
     let mut report = Report::default();
-    let mut cx = Ctx { ids, report: &mut report };
+    let mut cx = Ctx { ids, report: &mut report, even_fills: false };
     let shapes: Vec<td::Shape> = page.layers.iter().flat_map(|l| &l.shapes).flat_map(|s| convert(s, to_td, &mut cx)).collect();
     // emf::import pads the page by 4 pt past the drawing; the picture's frame is without it.
     (!shapes.is_empty()).then(|| (shapes, td::Size::new((page.width - 4.0).max(1.0) / MM, (page.height - 4.0).max(1.0) / MM)))
@@ -84,7 +86,7 @@ pub fn register_metafile_player() {
     td::document::metafile::set(play_metafile);
 }
 
-pub fn to_tracedraw(doc: &Document, report: &mut Report) -> td::Document {
+pub fn to_tracedraw(doc: &Document, version: u16, report: &mut Report) -> td::Document {
     let first = &doc.pages[0];
     let mut out = td::Document::new("Curvexa", td::Size::new(first.width / MM, first.height / MM));
     let mut ids = out.ids().clone();
@@ -101,7 +103,7 @@ pub fn to_tracedraw(doc: &Document, report: &mut Report) -> td::Document {
             .map(|l| {
                 let mut layer = td::document::Layer::new(ids.layer(), l.name.clone());
                 (layer.visible, layer.locked) = (l.visible, l.locked);
-                let mut cx = Ctx { ids: &mut ids, report: &mut *report };
+                let mut cx = Ctx { ids: &mut ids, report: &mut *report, even_fills: version < 17 };
                 layer.shapes = l.shapes.iter().flat_map(|s| convert(s, to_td, &mut cx)).collect();
                 layer
             })
@@ -121,36 +123,48 @@ fn color(c: Color) -> td::Color {
     }
 }
 
-/// The fill, or None when it can only go out as pieces.
-fn fill(f: &Fill) -> Option<td::Fill> {
-    use curvexa_core::fountain::Kind;
+/// The fill of an object filling `b`, or None when it can only go out as pieces.
+pub(crate) fn fill(f: &Fill, b: kurbo::Rect) -> Option<td::Fill> {
+    use curvexa_core::fountain::{Fountain, Kind, Stop};
     Some(match f {
         Fill::None => td::Fill::None,
         Fill::Solid(c) => td::Fill::Solid(color(*c)),
-        Fill::Linear { start, end, angle } => td::Fill::Fountain(td::style::Fountain {
-            kind: td::FountainKind::Linear,
-            stops: vec![td::style::Stop::new(0.0, color(*start)), td::style::Stop::new(1.0, color(*end))],
-            angle: *angle,
-            ..Default::default()
-        }),
-        Fill::Fountain(fo) => td::Fill::Fountain(td::style::Fountain {
+        Fill::Linear { start, end, angle } => return fill(&Fill::Fountain(Box::new(Fountain::two(Kind::Linear, *start, *end, *angle))), b),
+        Fill::Fountain(fo) => {
+            // The pad goes into the line's ends, or for the others into the colours.
+            let pad = fo.edge_pad.clamp(0.0, 0.49);
+            let [mut ux, mut uy, vx, vy, mut ox, mut oy] = fo.frame_in(b);
+            let mut stops = fo.stops.clone();
+            if pad > 0.0 && fo.kind == Kind::Linear {
+                (ox, oy) = (ox + pad * ux, oy + pad * uy);
+                (ux, uy) = (ux * (1.0 - 2.0 * pad), uy * (1.0 - 2.0 * pad));
+            } else if pad > 0.0 && stops.len() > 1 {
+                stops = fo.padded_stops();
+                stops.insert(0, Stop { pos: 0.0, ..stops[0] });
+                stops.push(Stop { pos: 1.0, ..stops[stops.len() - 1] });
+            }
+            // Y up there: the start, the end and the side.
+            let at = |x: f64, y: f64| td::Point::new(x, -y);
+            td::Fill::Fountain(td::style::Fountain {
             kind: match fo.kind {
                 Kind::Linear => td::FountainKind::Linear,
                 Kind::Radial => td::FountainKind::Radial,
                 Kind::Conical => td::FountainKind::Conical,
                 Kind::Square => td::FountainKind::Square,
             },
-            stops: fo.stops.iter().map(|s| td::style::Stop::new(s.pos, color(s.color))).collect(),
+            stops: stops.iter().map(|s| td::style::Stop::new(s.pos, color(s.color))).collect(),
             angle: fo.angle,
             offset: td::Point::new(fo.offset[0], -fo.offset[1]),
-            edge_pad: fo.edge_pad,
+            handles: Some(td::style::FountainHandles { start: at(ox, oy), end: at(ox + ux, oy + uy), skew: at(ox + vx, oy + vy) }),
+            once_round: fo.full_turn && fo.kind == Kind::Conical,
             blend_direction: match fo.hue {
                 curvexa_core::blend::Hue::Clockwise => td::style::ColorBlend::Clockwise,
                 curvexa_core::blend::Hue::CounterClockwise => td::style::ColorBlend::CounterClockwise,
                 _ => td::style::ColorBlend::Direct,
             },
             ..Default::default()
-        }),
+            })
+        }
         Fill::Pattern(_) | Fill::Texture(_) | Fill::Mesh(_) => return None,
     })
 }
@@ -190,17 +204,14 @@ fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
         cx.report.note("groups with transparency as one object written with it on each piece");
     }
     t.opacity = s.opacity;
-    // A fade is a fountain of greys, light where the object is opaque.
+    let bbox = s.bbox();
     let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };
     let mask = match (&s.mask, s.fade) {
-        (Some(m), _) => fill(m).unwrap_or_else(|| {
+        (Some(m), _) => fill(m, bbox).unwrap_or_else(|| {
             cx.report.note("pattern and texture transparency left out");
             td::Fill::None
         }),
-        (None, Some(f)) => {
-            let (a, b) = (grey(f.start), grey(f.end));
-            fill(&if f.radial { Fill::Fountain(Box::new(curvexa_core::fountain::Fountain::two(curvexa_core::fountain::Kind::Radial, a, b, 0.0))) } else { Fill::Linear { start: a, end: b, angle: f.angle } }).unwrap_or_default()
-        }
+        (None, Some(f)) => fill(&Fill::Fountain(Box::new(f.fountain(bbox))), bbox).unwrap_or_default(),
         _ => td::Fill::None,
     };
     if !s.blend.is_normal() || !matches!(mask, td::Fill::None) {
@@ -230,7 +241,7 @@ fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
             scale_with_object: st.scale,
             behind_fill: st.behind,
             stretch: st.nib.map_or(1.0, |n| n.0),
-            nib_angle: st.nib.map_or(0.0, |n| n.1),
+            nib_angle: st.nib.map_or(0.0, |n| -n.1),
             start_arrow: head(&st.start_arrow),
             end_arrow: head(&st.end_arrow),
             ..Default::default()
@@ -258,15 +269,31 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
     if s.lens.is_some() {
         cx.report.note("lenses written as plain objects");
     }
-    let Some(f) = fill(&s.fill) else {
+    if let (Fill::Fountain(f), true) = (&s.fill, cx.even_fills) {
+        use curvexa_core::fountain::Kind;
+        if f.kind != Kind::Linear && (!f.even(s.bbox()) || (f.kind == Kind::Conical && f.full_turn)) {
+            cx.report.note("stretched fountain fills and cones once round written as bitmaps (versions from X7 keep them)");
+            return pieces(s, to_td, cx);
+        }
+    }
+    let Some(f) = fill(&s.fill, s.bbox()) else {
         cx.report.note("pattern, texture and mesh fills written as their pieces");
         return pieces(s, to_td, cx);
     };
     // CorelDRAW has these letter settings for whole paragraphs only, or not at all: the look counts.
-    if let Geometry::Text { spans, .. } = &s.geometry
-        && spans.iter().any(|sp| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline)
-    {
+    let odd_letters = matches!(&s.geometry, Geometry::Text { spans, .. } if spans.iter().any(|sp| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline));
+    // Paragraph text goes out as text with its line breaks (newer CorelDRAWs hang on the frames TraceDraw writes);
+    // settings that place letters or lines in other ways need curves.
+    let odd_lines = matches!(&s.geometry, Geometry::Text { para, align, wrap, .. } if {
+        let simple = curvexa_core::text::Para { line_spacing: para.line_spacing, frame_height: para.frame_height, no_start: para.no_start.clone(), no_end: para.no_end.clone(), ..Default::default() };
+        *para != simple || (wrap.is_some() && *align == Align::Justify)
+    });
+    if odd_letters {
         cx.report.note("texts with letter spacing, stretched or overlined letters written as curves");
+    } else if odd_lines {
+        cx.report.note("texts on a path, justified, or with indents, columns, tabs or spacing written as curves");
+    }
+    if odd_letters || odd_lines {
         let mut parts = Shape::new(Geometry::Group(s.leaves().into_iter().map(|mut l| {
             l.geometry = Geometry::Path(l.geometry.to_local_path());
             l
@@ -281,11 +308,17 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         Geometry::Ellipse { rx, ry } => td::ShapeKind::Ellipse { rect: td::Rect::new(-rx, -ry, *rx, *ry), arc: None },
         Geometry::Path(p) => path_kind(&(Affine::FLIP_Y * p.clone())),
         Geometry::Polygon { .. } | Geometry::Pie { .. } => path_kind(&(Affine::FLIP_Y * s.geometry.to_local_path())),
-        // Limitation: tab stops and drop caps are not written to .cdr yet; the text keeps CorelDRAW's defaults.
-        Geometry::Text { text, font, size, spans, align, wrap, para: _ } => {
-            // Unstyled text has no spans: the whole text is one plain run.
-            let plain = [curvexa_core::text::TextSpan { text: text.clone(), ..Default::default() }];
-            let spans: Vec<td::TextSpan> = (if spans.is_empty() { &plain[..] } else { &spans[..] })
+        Geometry::Text { font, size, align, para, .. } => {
+            use curvexa_core::text::{HYPHEN_BREAK, SOFT_BREAK};
+            // The runs as laid out, so the lines break where they do here.
+            let mut runs = s.geometry.text_runs().unwrap().0;
+            for r in &mut runs {
+                r.text = r.text.replace(HYPHEN_BREAK, "-\n").replace(SOFT_BREAK, "\n").replace('\u{AD}', "");
+            }
+            let first = &runs[0];
+            let (up, down) = curvexa_core::text::reach(first.font.as_deref().unwrap_or(font), first.bold, first.italic);
+            let leading = td::ParagraphStyle { leading_pct: para.line_height(1.0) / (up + down) * 100.0, ..Default::default() };
+            let spans: Vec<td::TextSpan> = runs
                 .iter()
                 .map(|sp| {
                     let mut t = td::TextSpan::new(sp.text.clone(), sp.font.clone().unwrap_or_else(|| font.clone()), sp.size.unwrap_or(*size) * MM);
@@ -309,13 +342,13 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
             let kind = td::ShapeKind::Text {
                 spans,
                 origin: td::Point::ORIGIN,
-                frame: wrap.map(|w| td::Size::new(w, 1e4)),
+                frame: None,
                 align: match align {
                     Align::Center => td::document::TextAlign::Center,
                     Align::Right => td::document::TextAlign::Right,
                     _ => td::document::TextAlign::Left,
                 },
-                para: Default::default(),
+                para: leading,
                 on_path: None,
             };
             kind
@@ -366,7 +399,7 @@ fn pieces(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
     for mut leaf in plain.leaves() {
         let clips = std::mem::take(&mut leaf.clip);
         // A piece is a plain object now: draw it through the native mapping.
-        let mut shapes = if fill(&leaf.fill).is_some() && !matches!(leaf.geometry, Geometry::Group(_)) {
+        let mut shapes = if fill(&leaf.fill, leaf.bbox()).is_some() && !matches!(leaf.geometry, Geometry::Group(_)) {
             convert(&leaf, to_td, cx)
         } else {
             // A piece's own fill still can't be written: keep its outline shape, grey.
@@ -397,7 +430,7 @@ fn pieces(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use curvexa_core::text::TextSpan;
 
@@ -416,6 +449,97 @@ mod tests {
             let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
             let got: Vec<(Blend, f64)> = back.pages[0].layers[0].shapes.iter().map(|s| (s.blend, (s.opacity * 100.0).round() / 100.0)).collect();
             assert_eq!(got, [(Blend::Multiply, 0.8), (Blend::Screen, 0.8), (Blend::Difference, 1.0), (Blend::Normal, 0.5)], "v{version}");
+        }
+    }
+
+    /// Paragraphs come back where they were, line for line, and a slanted pen keeps its slant.
+    #[test]
+    fn paragraphs_and_pens_round_trip() {
+        use curvexa_core::text::{OnPath, Para};
+        let words = "The quick brown fox jumps over the lazy dog while seven wizards box with jugs of ink.";
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.curve_to((60.0, -60.0), (120.0, -60.0), (240.0, 0.0));
+        let looks = [
+            (Align::Left, Some(110.0), Para::default()),
+            (Align::Center, Some(110.0), Para { line_spacing: 1.8, ..Default::default() }),
+            (Align::Right, Some(110.0), Para::default()),
+            (Align::Justify, Some(110.0), Para::default()),
+            (Align::Left, Some(110.0), Para { indent_left: 10.0, indent_first: 15.0, ..Default::default() }),
+            (Align::Left, Some(200.0), Para { columns: 2, gutter: 10.0, ..Default::default() }),
+            (Align::Left, None, Para { char_spacing: 2.0, word_spacing: 3.0, ..Default::default() }),
+            (Align::Left, None, Para { on_path: Some(OnPath { path, offset: 0.0 }), ..Default::default() }),
+        ];
+        for version in versions() {
+            for (align, wrap, para) in &looks {
+                let mut doc = Document::new(600.0, 400.0);
+                let mut s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align: *align, wrap: *wrap, para: para.clone() }, Affine::translate((200.0, 150.0)));
+                (s.id, s.stroke) = (1, None);
+                let want = s.bbox();
+                doc.pages[0].layers[0].shapes.push(s);
+                let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+                let got = back.pages[0].layers[0].shapes[0].bbox();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].into_iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+                assert!(off < 0.5, "v{version} {align:?} {para:?}: {want:?} came back as {got:?}");
+            }
+            let mut doc = Document::new(400.0, 300.0);
+            let mut s = Shape::new(Geometry::Ellipse { rx: 50.0, ry: 30.0 }, Affine::translate((200.0, 150.0)));
+            s.id = 1;
+            s.stroke.get_or_insert_with(|| curvexa_core::Stroke::solid(Color::BLACK, 1.0)).nib = Some((0.2, 45.0));
+            doc.pages[0].layers[0].shapes.push(s);
+            let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+            let nib = back.pages[0].layers[0].shapes[0].stroke.as_ref().unwrap().nib.unwrap();
+            assert!((nib.0 - 0.2).abs() < 0.01 && (nib.1 - 45.0).abs() < 0.01, "v{version} {nib:?}");
+        }
+    }
+
+    /// Gradients of every kind, slanted, off centre, padded; and, `free`, stretched and once round.
+    pub(crate) fn gradients(free: bool) -> Vec<curvexa_core::fountain::Fountain> {
+        use curvexa_core::fountain::{Fountain, Kind, Stop};
+        let mut all = vec![];
+        for kind in [Kind::Linear, Kind::Radial, Kind::Conical, Kind::Square] {
+            let mut f = Fountain::two(kind, Color::Rgb { r: 0.1, g: 0.25, b: 0.75 }, Color::Rgb { r: 1.0, g: 0.75, b: 0.0 }, 0.0);
+            f.stops.insert(1, Stop { pos: 0.4, color: Color::Rgb { r: 1.0, g: 1.0, b: 1.0 } });
+            all.push(f.clone());
+            all.push(Fountain { angle: 30.0, offset: [0.3, -0.2], ..f.clone() });
+            if kind != Kind::Conical {
+                all.push(Fountain { edge_pad: 0.2, ..f.clone() });
+            }
+            if free {
+                all.push(Fountain { frame: Some([0.6, 0.2, -0.1, 0.5, 0.1, 0.1]), ..f.clone() });
+                all.push(Fountain { full_turn: kind == Kind::Conical, ..f });
+            }
+        }
+        all
+    }
+
+    /// The most a gradient's colour differs from `f`'s over the middle `part` of a 120 x 60 shape, after `trip`.
+    pub(crate) fn gradient_error(f: &curvexa_core::fountain::Fountain, part: f64, trip: impl Fn(&Document) -> Document) -> f64 {
+        let mut doc = Document::new(400.0, 300.0);
+        let mut s = Shape::new(Geometry::Rect { w: 120.0, h: 60.0, radius: 0.0 }, Affine::translate((100.0, 100.0)));
+        (s.id, s.fill, s.stroke) = (1, Fill::Fountain(Box::new(f.clone())), None);
+        let b = s.bbox();
+        let seen = kurbo::Rect::from_center_size(b.center(), (b.width() * part, b.height() * part));
+        doc.pages[0].layers[0].shapes.push(s);
+        let back = trip(&doc);
+        let Fill::Fountain(got) = &back.pages[0].layers[0].shapes[0].fill else { return f64::INFINITY };
+        let mut most = 0.0f64;
+        for k in 0..81 {
+            let p = kurbo::Point::new(seen.x0 + seen.width() * (k % 9) as f64 / 8.0 + 0.3, seen.y0 + seen.height() * (k / 9) as f64 / 8.0 + 0.2);
+            let (x, y) = (f.color_at(b, p).to_rgb(), got.color_at(b, p).to_rgb());
+            most = x.iter().zip(y).map(|(x, y)| (x - y).abs()).fold(most, f64::max);
+        }
+        most
+    }
+
+    #[test]
+    fn gradients_round_trip() {
+        for (version, free) in [(14, false), (20, true)] {
+            // Squares as wide as the shape go out as pictures before version 17.
+            for f in gradients(free).into_iter().filter(|f| free || f.kind != curvexa_core::fountain::Kind::Square) {
+                let e = gradient_error(&f, 1.0, |d| crate::cdr::import(&export(d, version).0).unwrap().0);
+                assert!(e < 0.06, "v{version} off by {e:.3}: {f:?}");
+            }
         }
     }
 

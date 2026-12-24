@@ -92,7 +92,7 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     Ok((doc, report))
 }
 
-fn color(c: td::Color) -> Color {
+pub(crate) fn color(c: td::Color) -> Color {
     match c {
         td::Color::Rgb { r, g, b } => Color::Rgb { r: r as f64, g: g as f64, b: b as f64 },
         td::Color::Cmyk { c, m, y, k } => Color::cmyk(c as f64, m as f64, y as f64, k as f64),
@@ -130,9 +130,11 @@ fn fill(f: &td::Fill, report: &mut Report) -> Fill {
                 let half: Vec<Stop> = stops.iter().map(|s| Stop { pos: s.pos / 2.0, ..*s }).collect();
                 stops = half.iter().copied().chain(half.iter().rev().map(|s| Stop { pos: 1.0 - s.pos, ..*s })).collect();
             }
-            if fo.handles.is_some() {
-                report.note("freely placed fountain fill nodes drawn by angle and offset");
-            }
+            // The nodes, Y up there: the start, the end and the side.
+            let frame = fo.handles.map(|h| {
+                let (u, v) = (h.end - h.start, h.skew - h.start);
+                [u.x, -u.y, v.x, -v.y, h.start.x, -h.start.y]
+            });
             // Repeats, acceleration, smoothing, steps and stop midpoints: the colours sampled
             // densely with every setting worked in (invert, bilinear and edge pad too).
             let plain = matches!(fo.repeat, td::style::FountainRepeat::None) && fo.acceleration == 0 && !fo.smooth && fo.stops.iter().all(|s| (s.mid - 0.5).abs() < 1e-6) && !fo.stepped();
@@ -143,7 +145,7 @@ fn fill(f: &td::Fill, report: &mut Report) -> Fill {
                     Stop { pos: t, color: color(fo.color_at(t)) }
                 }).collect();
                 let hue = Hue::Direct;
-                return Fill::Fountain(Box::new(Fountain { kind, stops, angle: fo.angle, offset: [fo.offset.x, -fo.offset.y], edge_pad: 0.0, hue }));
+                return Fill::Fountain(Box::new(Fountain { kind, stops, angle: fo.angle, offset: [fo.offset.x, -fo.offset.y], edge_pad: 0.0, hue, frame, full_turn: fo.once_round }));
             }
             let hue = match fo.blend_direction {
                 td::style::ColorBlend::Clockwise => Hue::Clockwise,
@@ -151,7 +153,7 @@ fn fill(f: &td::Fill, report: &mut Report) -> Fill {
                 _ => Hue::Direct,
             };
             // TraceDraw's offsets are Y up; Curvexa's page is Y down.
-            Fill::Fountain(Box::new(Fountain { kind, stops, angle: fo.angle, offset: [fo.offset.x, -fo.offset.y], edge_pad: fo.edge_pad, hue }))
+            Fill::Fountain(Box::new(Fountain { kind, stops, angle: fo.angle, offset: [fo.offset.x, -fo.offset.y], edge_pad: fo.edge_pad, hue, frame, full_turn: fo.once_round }))
         }
         td::Fill::Fountain(fo) => fo.stops.first().map_or(Fill::None, |s| Fill::Solid(color(s.color))),
         td::Fill::Pattern(td::style::Pattern::TwoColor { tile, front, back, size_mm, placement }) => {
@@ -206,6 +208,51 @@ fn fill(f: &td::Fill, report: &mut Report) -> Fill {
 
 /// A TraceDraw text span as an Curvexa span. Font and size are only kept
 /// where they differ from the text's first span, which sets the object's own.
+/// Paragraph settings, in the text's own space (millimetres); `size` is the type size there.
+fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>, frame: Option<td::Size>, first: &td::TextSpan, size: f64, align: Align, report: &mut Report) -> curvexa_core::text::Para {
+    use curvexa_core::text;
+    use td::document::LeadingUnit;
+    let (up, down) = text::reach(&first.font_family, first.bold, first.italic);
+    let blank = TextSpan { text: " ".into(), ..Default::default() };
+    let space = text::carets(&[blank], &first.font_family, size, size, Align::Left).last().map_or(0.0, |c| c.0);
+    if p.bullets {
+        report.note("bullets left out");
+    }
+    if frame.is_some() && (p.space_before.abs() > 1e-6 || p.space_after.abs() > 1e-6) {
+        report.note("texts without their space between paragraphs");
+    }
+    let mut out = text::Para {
+        line_spacing: match p.leading_unit {
+            LeadingUnit::PercentCharHeight => p.leading_pct / 100.0 * (up + down),
+            LeadingUnit::Points => p.leading_pct / MM / size.max(1e-9),
+            LeadingUnit::PercentPointSize => p.leading_pct / 100.0,
+        }
+        .max(0.01),
+        char_spacing: p.char_spacing_pct / 100.0 * space,
+        word_spacing: (p.word_spacing_pct / 100.0 - 1.0) * space,
+        ..Default::default()
+    };
+    if let Some(f) = frame {
+        (out.indent_left, out.indent_first, out.indent_right) = (p.left_indent, p.first_line_indent, p.right_indent);
+        (out.columns, out.gutter, out.frame_height) = (if p.columns > 1 { p.columns } else { 0 }, p.gutter, f.height);
+        out.drop_cap = if p.drop_cap_lines > 1 { p.drop_cap_lines } else { 0 };
+        out.tabs = p.tabs.iter().map(|t| t.pos).filter(|t| *t > 0.0).collect();
+        if out.columns == 0 {
+            out.gutter = 0.0;
+        }
+    }
+    if let Some(f) = on_path {
+        // Centred text here shares the room after the offset out on both sides: the offset counts half.
+        let centred = align == Align::Center;
+        if f.distance.abs() > 1e-6 {
+            report.note("texts on a path set back onto the path itself");
+        }
+        out.on_path = Some(text::OnPath { path: Affine::FLIP_Y * f.path.clone(), offset: if centred { 2.0 * f.offset } else { f.offset } });
+        (out.path_mirror_h, out.path_mirror_v) = (f.mirror != f.mirror_h, f.mirror != f.mirror_v);
+    }
+    out
+}
+
 fn text_span(sp: &td::TextSpan, first: &td::TextSpan, report: &mut Report) -> TextSpan {
     use td::document::{LineStyle, TextPosition};
     let color = match &sp.fill {
@@ -371,7 +418,7 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             };
             (Geometry::Path(geometry), Affine::IDENTITY)
         }
-        td::ShapeKind::Text { spans, origin, frame, align, .. } => {
+        td::ShapeKind::Text { spans, origin, frame, align, para, on_path } => {
             let first = spans.first()?;
             let out: Vec<TextSpan> = spans.iter().map(|sp| text_span(sp, first, report)).collect();
             let text: String = out.iter().map(|sp| sp.text.as_str()).collect();
@@ -381,13 +428,23 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             let align = match align {
                 td::document::TextAlign::Center => Align::Center,
                 td::document::TextAlign::Right => Align::Right,
+                td::document::TextAlign::Justify | td::document::TextAlign::ForceJustify if frame.is_some() => Align::Justify,
                 _ => Align::Left,
             };
-            // Limitation: paragraph frames keep their width (lines wrap) but not their height or
-            // columns, and the first baseline sits at the text's origin.
+            let (font, size) = (first.font_family.clone(), first.size_pt / MM);
             let wrap = frame.map(|f| f.width);
-            let geometry = Geometry::Text { text, font: first.font_family.clone(), size: first.size_pt / MM, spans: out, align, wrap, para: Default::default() };
-            (geometry, Affine::translate(origin.to_vec2()) * Affine::FLIP_Y)
+            let para = paragraph(para, on_path.as_ref(), *frame, first, size, align, report);
+            // A frame hangs from its top left corner, its first baseline one letter height down.
+            let at = match frame {
+                Some(f) => {
+                    let line = out.iter().scan(false, |over, sp| (!std::mem::replace(over, *over || sp.text.contains('\n'))).then_some(sp));
+                    let up = line.map(|sp| sp.size.unwrap_or(size) * curvexa_core::text::reach(sp.font.as_deref().unwrap_or(&font), sp.bold, sp.italic).0).fold(0.0, f64::max);
+                    kurbo::Vec2::new(origin.x + align.origin(f.width), origin.y + f.height - up)
+                }
+                None if on_path.is_some() => kurbo::Vec2::ZERO,
+                None => origin.to_vec2(),
+            };
+            (Geometry::Text { text, font, size, spans: out, align, wrap, para }, Affine::translate(at) * Affine::FLIP_Y)
         }
         td::ShapeKind::Group { children } => {
             let kids: Vec<Shape> = children.iter().filter_map(|c| convert(c, Affine::IDENTITY, world, next_id, report)).collect();
@@ -438,7 +495,7 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
         _ => (Geometry::Path(force_closed(&s.local_path())), Affine::IDENTITY),
     };
     // Transparency effects: blend mode and the mask's overall opacity.
-    let (mut opacity, mut blend, mut fade, mut tmask) = (s.opacity, curvexa_core::Blend::Normal, None, None);
+    let (mut opacity, mut blend, mut tmask) = (s.opacity, curvexa_core::Blend::Normal, None);
     for e in &s.effects {
         match e {
             td::live::Effect::Transparency { mask, merge, .. } => {
@@ -447,21 +504,9 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
                     td::Fill::Solid(c) => Some(c.to_rgb_f32()[1] as f64),
                     _ => None,
                 };
-                let lv = |c: &td::Color| c.to_rgb_f32()[1] as f64;
                 match (level, mask) {
                     (Some(v), _) => opacity *= v,
-                    // A fountain mask becomes a two-ended fade: its first and last stops.
-                    (None, td::Fill::Fountain(fo)) if !fo.stops.is_empty() => {
-                        let (mut a, mut b) = (lv(&fo.stops[0].color), lv(&fo.stops[fo.stops.len() - 1].color));
-                        if fo.invert {
-                            (a, b) = (b, a);
-                        }
-                        if fo.stops.len() > 2 || !matches!(fo.kind, td::FountainKind::Linear | td::FountainKind::Radial) {
-                            report.note("fountain transparency simplified to two ends");
-                        }
-                        fade = Some(curvexa_core::Fade { radial: !matches!(fo.kind, td::FountainKind::Linear), angle: fo.angle, start: a, end: b });
-                    }
-                    // Pattern, texture and bitmap masks: their lightness is the transparency.
+                    // Fountain, pattern, texture and bitmap masks: their lightness is the transparency.
                     (None, m) => match self::fill(m, report) {
                         Fill::None => report.note("transparency of an unknown kind left out"),
                         f => tmask = Some(Box::new(f)),
@@ -499,10 +544,28 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             behind: st.behind_fill,
             scale: st.scale_with_object,
             miter: 0.0,
-            nib: (st.stretch < 0.995).then_some((st.stretch, st.nib_angle)),
+            nib: (st.stretch < 0.995).then_some((st.stretch, -st.nib_angle)),
         }
     });
-    Some(Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade, mask: tmask, mask_pieces: None, together: false })
+    let mut out = Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade: None, mask: tmask, mask_pieces: None, together: false };
+    if matches!(out.fill, Fill::Fountain(_)) || out.mask.is_some() {
+        let b = out.bbox();
+        if let Fill::Fountain(f) = &mut out.fill {
+            f.settle(b);
+        }
+        // Two greys along a line or out from the middle are a plain fade; others stay a mask.
+        if let Some(Fill::Fountain(f)) = out.mask.as_deref_mut() {
+            use curvexa_core::fountain::Kind;
+            f.settle(b);
+            if let ([first, last], Kind::Linear | Kind::Radial) = (&f.stops[..], f.kind) {
+                let fade = curvexa_core::Fade { radial: f.kind == Kind::Radial, angle: f.angle, start: first.color.to_rgb()[1], end: last.color.to_rgb()[1] };
+                if f.edge_pad == 0.0 && f.runs_like(&fade.fountain(b), b) {
+                    (out.fade, out.mask) = (Some(fade), None);
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 fn take_id(next: &mut u64) -> u64 {

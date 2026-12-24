@@ -1975,19 +1975,29 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut offset = Point::new(
-            (cx as f64 / 100.0).clamp(-1.0, 1.0),
-            (cy as f64 / 100.0).clamp(-1.0, 1.0),
+            // Curvexa's patch: percent of the whole box; ours are of half of it.
+            (cx as f64 / 50.0).clamp(-2.0, 2.0),
+            (cy as f64 / 50.0).clamp(-2.0, 2.0),
         );
+        let mut once_round = false;
         let mut edge_pad = (edge as f64 / 100.0).clamp(0.0, 0.49);
         // version 16+: four doubles relative to the object (centre x, centre y,
         // width, height) follow when the body is long enough.
         let mut object_handles = None;
+        let mut tail_flags = None;
         if v >= 16 {
             r.skip(3);
+            tail_flags = body.get(r.pos + 64).copied();
             if kind == FountainKind::Linear {
                 object_handles = linear_frame(body.get(r.pos..).unwrap_or(&[]));
-            } else if kind == FountainKind::Radial {
+            } else {
                 object_handles = radial_frame(body.get(r.pos..).unwrap_or(&[]));
+                // Curvexa's patch: a cone starts on the far side of its axis; it goes there and
+                // back with bit 1 of the flags after the frame, else once round.
+                if let (FountainKind::Conical, Some(h)) = (kind, &mut object_handles) {
+                    once_round = body.get(r.pos + 64).is_some_and(|flags| flags & 2 == 0);
+                    h.end = Point::new(2.0 * h.start.x - h.end.x, 2.0 * h.start.y - h.end.y);
+                }
             }
             if r.remaining() >= 32 {
                 let (Some(ox), Some(oy), Some(w), Some(h)) = (r.f64(), r.f64(), r.f64(), r.f64())
@@ -1996,7 +2006,7 @@ impl<'a> Ctx<'a> {
                 };
                 if [ox, oy, w, h].iter().all(|x| x.is_finite()) {
                     if cx == 0 && cy == 0 && (ox != 0.0 || oy != 0.0) {
-                        offset = Point::new(ox.clamp(-1.0, 1.0), oy.clamp(-1.0, 1.0));
+                        offset = Point::new((2.0 * ox).clamp(-2.0, 2.0), (2.0 * oy).clamp(-2.0, 2.0));
                     }
                     // A fill narrower than its object leaves a padded edge.
                     let extent = w.min(h);
@@ -2012,6 +2022,18 @@ impl<'a> Ctx<'a> {
         if object_handles.is_some() {
             edge_pad = 0.0;
         }
+        // Curvexa's patch: without bit 0 of those flags nothing is stretched with the object, and
+        // the bands of a line stay square to it on the page: placed by the older rule.
+        let mut angle = angle;
+        if let (true, FountainKind::Linear, Some(h), Some(flags)) = (v >= 17, kind, object_handles, tail_flags) {
+            if flags & 1 == 0 {
+                let run = h.end - h.start;
+                offset = h.start.midpoint(h.end);
+                angle = run.y.atan2(run.x).to_degrees();
+                edge_pad = (1.0 - run.hypot() / 2.0) / 2.0;
+                object_handles = None;
+            }
+        }
         let mut fountain = Fountain {
             kind,
             stops,
@@ -2019,6 +2041,8 @@ impl<'a> Ctx<'a> {
             offset,
             edge_pad,
             handles: object_handles,
+            once_round,
+            unstretched: v >= 17 && object_handles.is_some() && tail_flags.is_some_and(|flags| flags & 1 == 0),
             ..Default::default()
         };
         crate::mirror_centred_stops(&mut fountain);
@@ -5216,6 +5240,7 @@ impl<'a> Ctx<'a> {
             transform *= turn;
         }
         // The fill's angle is measured from the object's x axis (#1257).
+        let own_angle = if let Fill::Fountain(f) = &fill { f.angle } else { 0.0 };
         if let Fill::Fountain(f) = &mut fill {
             crate::turn_fountain(f, fill_axes.unwrap_or(transform), 1.0);
         }
@@ -5229,8 +5254,15 @@ impl<'a> Ctx<'a> {
         // envelope's object keeps the fill of its outline before the
         // envelope, through all its matrices.
         if let Fill::Fountain(f) = &mut fill {
+            use tracedraw_core::geometry::Shape as _;
+            // Curvexa's patch: without a frame, placed by the older versions' rule.
+            let b = unbent.as_ref().map_or_else(|| shape.local_path().bounding_box(), |u| u.bounding_box());
+            if f.handles.is_none() {
+                crate::place_by_rule(f, own_angle, b, false);
+            } else if f.unstretched {
+                crate::place_unstretched(f, b);
+            }
             if let Some(h) = f.handles {
-                use tracedraw_core::geometry::Shape as _;
                 let local = shape.local_path();
                 let pb = (shape.transform * local.clone()).bounding_box();
                 let (lb, m) = match (&unbent, fill_axes) {

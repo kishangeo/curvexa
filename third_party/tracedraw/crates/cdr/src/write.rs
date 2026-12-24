@@ -1840,8 +1840,8 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
                 b.zeros(11).bytes(&SCREEN);
                 b.i32((f.edge_pad * 100.0).round() as i32)
                     .i32((f.angle * 1_000_000.0).round() as i32)
-                    .i32((f.offset.x * 100.0).round() as i32)
-                    .i32((f.offset.y * 100.0).round() as i32)
+                    .i32((f.offset.x * 50.0).round() as i32)
+                    .i32((f.offset.y * 50.0).round() as i32)
                     .zeros(2)
                     .bytes(&[3, 0, 1, 0])
                     .u8(50)
@@ -1884,8 +1884,8 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
                 .bytes(&SCREEN)
                 .u16((f.edge_pad * 100.0).round().clamp(0.0, 49.0) as u16)
                 .i32((f.angle * 1_000_000.0).round() as i32)
-                .i32((f.offset.x * 100.0).round() as i32)
-                .i32((f.offset.y * 100.0).round() as i32)
+                .i32((f.offset.x * 50.0).round() as i32)
+                .i32((f.offset.y * 50.0).round() as i32)
                 .zeros(2)
                 .bytes(&[3, 0, 1, 0])
                 .u8(50)
@@ -1901,16 +1901,46 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
                     .zeros(5)
                     .u16((s.pos.clamp(0.0, 1.0) * 100.0).round() as u16);
             }
-            inner.zeros(8);
-            if late {
-                // The fill's place and size relative to the object.
-                inner.f64(0.0).f64(0.0).f64(1.0).f64(1.0);
+            // Curvexa's patch: from version 17 the frame follows in a record of its own, as
+            // CorelDRAW 2018 saves it: centre, axes, flags (1: may be stretched, 2: a cone goes
+            // there and back) and five bytes a stop.
+            let mut frame = Buf::default();
+            if let (true, Some(h)) = (v.0 >= 17, f.handles) {
+                use tracedraw_core::FountainKind;
+                let (mut x, y) = (h.end - h.start, h.skew - h.start);
+                let mut centre = h.start;
+                match f.kind {
+                    FountainKind::Linear => {
+                        centre = h.start.midpoint(h.end);
+                        x = x * 0.5;
+                    }
+                    FountainKind::Conical => x = -x,
+                    _ => {}
+                }
+                let there_and_back = f.kind == FountainKind::Conical && !f.once_round;
+                let mut own = Buf::default();
+                for d in [centre.x / 2.0, centre.y / 2.0, x.x, y.x, 0.0, x.y, y.y, 0.0] {
+                    own.f64(d);
+                }
+                own.u32(if there_and_back { 3 } else { 1 }).zeros(12);
+                for _ in f.stops.iter().take(64) {
+                    own.bytes(&[0xff, 0, 0, 0x32, 0]);
+                }
+                let own = own.done();
+                frame.u32(1700).u32(own.len() as u32).bytes(&own);
+            } else {
+                inner.zeros(8);
+                if late {
+                    // The fill's place and size relative to the object.
+                    inner.f64(0.0).f64(0.0).f64(1.0).f64(1.0);
+                }
             }
             let inner = inner.done();
             body.u16(2)
                 .u32(SINCE_13)
                 .u32(inner.len() as u32)
                 .bytes(&inner)
+                .bytes(&frame.done())
                 .zeros(8);
         }
         _ => {
@@ -2862,6 +2892,8 @@ struct TextFormat {
     flags: u32,
     fill: u32,
     align: usize,
+    /// Curvexa's patch: the line spacing, in millionths of the character height.
+    leading: u32,
 }
 
 /// Decoration lines of the character settings (`set5`), as files of every
@@ -2907,7 +2939,9 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     let font = id();
     let format_fonts: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
     let aligns: Vec<u32> = STYLE_ALIGNS.iter().map(|_| id()).collect();
-    let (interval, set5) = (id(), id());
+    let interval = id();
+    let format_intervals: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
+    let set5 = id();
     let set11 = id();
     let format_entries: Vec<(u32, u32)> = format_fills.into_iter().zip(format_fonts).collect();
     let mut t = Buf::default();
@@ -2979,10 +3013,16 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     // 0, then 0, 100 %, the line spacing (100 %), 100 %, 0, 200 %, 60 %,
     // 300 % and 0 in millionths: the values every sample file has, of
     // which only the character and line spacings are understood.
-    t.u32(1).u32(interval).u32(0);
-    t.u32(if v.redirects() { 0x3ff } else { 0xffff });
-    t.u32(0).u32(0).u32(1_000_000).u32(1_000_000).u32(1_000_000);
-    t.u32(0).u32(2_000_000).u32(600_000).u32(3_000_000).u32(0);
+    // Curvexa's patch: an entry for each text format, with its line spacing, and the space before
+    // a paragraph the same: every line is a paragraph here, and CorelDRAW parts paragraphs by that.
+    t.u32(1 + uses.formats.len() as u32);
+    let own = uses.formats.iter().map(|f| f.leading);
+    for (entry, line) in std::iter::once((interval, 1_000_000)).chain(format_intervals.iter().copied().zip(own)) {
+        t.u32(entry).u32(0);
+        t.u32(if v.redirects() { 0x3ff } else { 0xffff });
+        t.u32(0).u32(0).u32(1_000_000).u32(line).u32(line);
+        t.u32(0).u32(2_000_000).u32(600_000).u32(3_000_000).u32(0);
+    }
     // Character settings: id, 0, then each decoration line as 0,
     // position, thickness.
     t.u32(1).u32(set5).u32(0);
@@ -3034,7 +3074,7 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
         name(&mut t, &label);
         t.u32(*fill).u32(outline);
         let align = aligns.get(f.align).copied().unwrap_or(aligns[0]);
-        t.u32(*font).u32(align).u32(interval).u32(set5);
+        t.u32(*font).u32(align).u32(format_intervals[i]).u32(set5);
         if v.set11() {
             t.u32(set11);
         }
@@ -3629,25 +3669,34 @@ fn graded_transparency_json(g: (&tracedraw_core::Fountain, u8)) -> Option<String
     // A radial run's scales are its radius in half sizes of the object
     // (#2735): our own run reaches the box's corners, half its diagonal
     // (exact for a square box), unless its nodes place it.
-    if f.kind == FountainKind::Radial {
-        match f.handles {
-            Some(h) => {
-                sx = (h.end - h.start).hypot();
-                sy = (h.skew - h.start).hypot();
-                offset = h.start;
+    // Curvexa's patch: every kind by its nodes.
+    let mut angle = f.angle;
+    match f.handles {
+        Some(h) => {
+            let (mut x, y) = (h.end - h.start, h.skew - h.start);
+            offset = h.start;
+            if f.kind == FountainKind::Linear {
+                offset = h.start.midpoint(h.end);
+                x = x * 0.5;
+            } else if f.kind == FountainKind::Conical {
+                x = -x;
             }
-            None => {
-                sx = scale * std::f64::consts::SQRT_2;
-                sy = sx;
-            }
+            angle = x.y.atan2(x.x).to_degrees();
+            (sx, sy) = (x.hypot(), y.hypot());
         }
+        None if f.kind == FountainKind::Radial => {
+            sx = scale * std::f64::consts::SQRT_2;
+            sy = sx;
+        }
+        None => {}
     }
+    let spread = u8::from(f.kind == FountainKind::Conical && !f.once_round);
     let nil = "00000000-0000-0000-0000-000000000000";
     Some(format!(
-        r#"{{"mode":"0","fill":{{"type":"2","fountainType":"{kind}","angle":"{}","xCenterOffset":"{}","yCenterOffset":"{}","xScale":"{sx}","yScale":"{sy}","primaryColor":"GRAY255,USER,{},100,{nil}","secondaryColor":"GRAY255,USER,{},100,{nil}","primaryAlpha":"255","secondaryAlpha":"255","spreadMethod":"0","numSteps":"0","mergeMode":"0"}},"appliesTo":"{}","startTransparency":"0","endTransparency":"1"}}"#,
-        f.angle,
-        offset.x * 100.0,
-        offset.y * 100.0,
+        r#"{{"mode":"0","fill":{{"type":"2","fountainType":"{kind}","angle":"{}","xCenterOffset":"{}","yCenterOffset":"{}","xScale":"{sx}","yScale":"{sy}","primaryColor":"GRAY255,USER,{},100,{nil}","secondaryColor":"GRAY255,USER,{},100,{nil}","primaryAlpha":"255","secondaryAlpha":"255","spreadMethod":"{spread}","numSteps":"0","mergeMode":"0"}},"appliesTo":"{}","startTransparency":"0","endTransparency":"1"}}"#,
+        angle,
+        offset.x * 50.0,
+        offset.y * 50.0,
         grey(&first.color),
         grey(&last.color),
         target.min(2),
@@ -4053,7 +4102,7 @@ fn full_text_style(
             r#"{{"character":{{{fill},"#,
             r#""angle":"{angle}","outline":{outline},"#,
             r#""RTL":{rtl},"latin":{latin},"h_shift":"{along}","v_shift":"{up}","farEast":{far}}},"frame":{{}},"#,
-            r#""paragraph":{{{frame_members}"interCharSpacing":"0","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"0","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"1000000","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"1000000","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
+            r#""paragraph":{{{frame_members}"interCharSpacing":"0","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"0","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"1000000","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{leading}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
         ),
         tabs = tabs,
         fill = fill_json(&colour),
@@ -5921,6 +5970,21 @@ impl<'a> Writer<'a> {
             Fill::Fountain(f) => {
                 let mut f = f.clone();
                 crate::turn_fountain(&mut f, transform, -1.0);
+                // Curvexa's patch: the nodes in the object's own box, or what shows the same
+                // by the older versions' rule.
+                if let Some(h) = f.handles {
+                    use tracedraw_core::{geometry::Shape as _, Fountain};
+                    let local = s.local_path();
+                    let (lb, pb) = (local.bounding_box(), (s.transform * local.clone()).bounding_box());
+                    let back = s.transform.inverse();
+                    let own = |p: Point| Fountain::page_to_rel(lb, back * Fountain::rel_to_page(pb, p));
+                    if s.transform.determinant().abs() > 1e-12 {
+                        f.handles = Some(tracedraw_core::style::FountainHandles { start: own(h.start), end: own(h.end), skew: own(h.skew) });
+                    }
+                    if v.0 < 17 {
+                        f = crate::by_rule(&f, lb, false);
+                    }
+                }
                 self.fill_id(&Fill::Fountain(f))
             }
             _ => self.fill_id(fill),
@@ -6678,7 +6742,7 @@ impl<'a> Writer<'a> {
                         frame,
                     )
                 } else {
-                    self.txsm7(spans, own_align, &s.fill, frame)
+                    self.txsm7(spans, own_align, &s.fill, frame, para)
                 };
                 if let Some(f) = frame {
                     // Its box on the page is the frame's, as files have it.
@@ -6971,6 +7035,7 @@ impl<'a> Writer<'a> {
         align: TextAlign,
         fill: &Fill,
         frame: Option<Size>,
+        para: &tracedraw_core::ParagraphStyle,
     ) -> Vec<u8> {
         let v = self.v;
         let n = v.0;
@@ -7042,6 +7107,7 @@ impl<'a> Writer<'a> {
         let paragraphs = Self::paragraphs(spans);
         t.u32(paragraphs.len() as u32);
         let aligns = paragraph_aligns(spans, align);
+        let formats = tracedraw_core::paragraphs::paragraph_formats_of(spans, align, para);
         for (pi, runs) in paragraphs.iter().enumerate() {
             let a = aligns.get(pi).copied().unwrap_or(align);
             let align_index = STYLE_ALIGNS.iter().position(|(x, _)| *x == a).unwrap_or(0);
@@ -7056,8 +7122,10 @@ impl<'a> Writer<'a> {
                 flags: style_flags(sp),
                 fill: w.fill_id(sp.fill.as_ref().unwrap_or(fill)),
                 align: align_index,
+                leading: (formats.get(pi).map_or(1.0, |f| line_spacing_factor(f, sp.size_pt)) * 1e6).round() as u32,
             };
-            let base = match runs.first() {
+            // An empty line is as tall as the text's first letters.
+            let base = match runs.first().or(spans.first()) {
                 Some(sp) => format_of(self, sp),
                 None => format_of(self, &TextSpan::new("", "Arial", 12.0)),
             };

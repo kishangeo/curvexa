@@ -185,6 +185,47 @@ pub(crate) fn export_pieces(page: &curvexa_core::Page) -> Vec<(usize, curvexa_co
     page.drawn_flat().into_iter().filter_map(|(i, l)| Some((i, no_shadows(l)?))).collect()
 }
 
+/// What formats of outlines alone hold of a page, as (layer index, piece, its path): no pictures
+/// and shadows. Fills drawn as pictures become plain, so their shapes stay; arrowheads are paths too.
+pub(crate) fn outline_pieces(page: &curvexa_core::Page) -> Vec<(usize, curvexa_core::Shape, BezPath)> {
+    use curvexa_core::{Fill, Geometry, Shape};
+    fn plain(s: &mut Shape) {
+        s.fill = match &s.fill {
+            Fill::Fountain(f) => Fill::Solid(f.average()),
+            Fill::Mesh(m) => Fill::Solid(m.average()),
+            Fill::Texture(t) => Fill::Solid(t.average()),
+            Fill::Pattern(p) => Fill::Solid(p.average()),
+            _ => return,
+        }
+    }
+    fn walk(s: &mut Shape) {
+        plain(s);
+        match &mut s.geometry {
+            Geometry::Group(kids) => kids.iter_mut().for_each(walk),
+            Geometry::Clip { frame, contents } => {
+                walk(frame);
+                contents.iter_mut().for_each(walk);
+            }
+            _ => {}
+        }
+    }
+    let mut page = page.clone();
+    page.layers.iter_mut().flat_map(|l| &mut l.shapes).for_each(walk);
+    let mut out = vec![];
+    for (i, piece) in export_pieces(&page) {
+        if matches!(piece.geometry, Geometry::Image { .. }) || piece.shadow.is_some() {
+            continue;
+        }
+        let path = piece.to_path();
+        let (line, heads) = match &piece.stroke {
+            Some(st) => curvexa_core::outline::arrows(&path, st),
+            None => (path, vec![]),
+        };
+        out.extend(std::iter::once(line).chain(heads).map(|p| (i, piece.clone(), p)));
+    }
+    out
+}
+
 /// SVG presentation attributes for an outline.
 fn svg_stroke(st: &curvexa_core::Stroke) -> String {
     use curvexa_core::{Cap, Join};
@@ -290,7 +331,7 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
                 let c = f.centre(b);
                 writeln!(s, "<radialGradient id=\"f{n}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">{stops}</radialGradient>", c.x, c.y, f.radius(b)).unwrap();
             } else {
-                let (a, e) = gradient_line(b, f.angle);
+                let (a, e) = f.line(b);
                 writeln!(s, "<linearGradient id=\"f{n}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>", a.x, a.y, e.x, e.y).unwrap();
             }
             format!("url(#f{n})")
@@ -646,7 +687,7 @@ fn soft_mask(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std:
                 }
                 Fill::Fountain(f) => {
                     let b = path.bounding_box();
-                    let (r, (a, e)) = if f.kind == curvexa_core::fountain::Kind::Radial { (Some(f.radius(b)), (f.centre(b), f.centre(b))) } else { (None, gradient_line(b, f.angle)) };
+                    let (r, (a, e)) = if f.kind == curvexa_core::fountain::Kind::Radial { (Some(f.radius(b)), (f.centre(b), f.centre(b))) } else { (None, f.line(b)) };
                     Some((r, a, e, f.render_stops().iter().map(|s| (s.pos, grey(s.color) as f64)).collect()))
                 }
                 _ => None,
@@ -969,7 +1010,7 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                         shading.shading_type(FunctionShadingType::Radial);
                         shading.coords([c.x, c.y, 0.0, c.x, c.y, f.radius(b)].map(|v| v as f32));
                     } else {
-                        let (a, e) = gradient_line(b, f.angle);
+                        let (a, e) = f.line(b);
                         shading.shading_type(FunctionShadingType::Axial);
                         shading.coords([a.x, a.y, e.x, e.y].map(|v| v as f32));
                     }
@@ -1212,6 +1253,25 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files of outlines keep shapes whose fill is drawn as a picture, and arrowheads.
+    #[test]
+    fn outline_files_keep_every_shape() {
+        use curvexa_core::{fountain, Geometry, Shape, Stroke};
+        let kinds = [fountain::Kind::Linear, fountain::Kind::Radial, fountain::Kind::Conical, fountain::Kind::Square];
+        let mut doc = Document::new(400.0, 300.0);
+        for (i, k) in kinds.into_iter().enumerate() {
+            let mut s = Shape::new(Geometry::Ellipse { rx: 30.0, ry: 20.0 }, kurbo::Affine::translate((50.0 + 80.0 * i as f64, 50.0)));
+            (s.id, s.fill, s.stroke) = (i as u64 + 1, Fill::Fountain(Box::new(fountain::Fountain::two(k, Color::BLACK, Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }, 20.0))), None);
+            doc.pages[0].layers[0].shapes.push(s);
+        }
+        assert_eq!(hpgl::cut_paths(&doc, 0, &Default::default()).unwrap().len(), 4);
+        assert_eq!(dxf::import(&dxf::to_dxf(&doc, 0, dxf::DEFAULT_VERSION).unwrap()).unwrap().1.objects, 4);
+        let mut line = Shape::new(Geometry::Path(BezPath::from_svg("M50,200 L150,200").unwrap()), kurbo::Affine::IDENTITY);
+        line.stroke = Some(Stroke { end_arrow: Some(curvexa_core::Arrow::standard(0.5)), ..Stroke::solid(Color::BLACK, 2.0) });
+        doc.pages[0].layers[0].shapes = vec![line];
+        assert_eq!(outline_pieces(&doc.pages[0]).len(), 2, "the line and its arrowhead");
+    }
 
     #[test]
     fn transparency_fades_reach_pdf() {

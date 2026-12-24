@@ -373,7 +373,7 @@ pub fn to_ps_at(doc: &Document, title: &str, flat_dpi: f64) -> String {
                         let c = f.centre(b);
                         writeln!(out, "{clip_op} newpath\n<< /ShadingType 3 /ColorSpace /Device{space} /Coords [{:.3} {:.3} 0 {:.3} {:.3} {:.3}] /Extend [true true] /Function ", c.x, c.y, c.x, c.y, f.radius(b)).unwrap();
                     } else {
-                        let (a, e) = curvexa_core::gradient_line(b, f.angle);
+                        let (a, e) = f.line(b);
                         writeln!(out, "{clip_op} newpath\n<< /ShadingType 2 /ColorSpace /Device{space} /Coords [{:.3} {:.3} {:.3} {:.3}] /Extend [true true] /Function ", a.x, a.y, e.x, e.y).unwrap();
                     }
                     function(&mut out, &stops, cmyk);

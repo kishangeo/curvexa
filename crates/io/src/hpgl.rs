@@ -3,7 +3,7 @@
 //! overcut, drag-knife offset and a weeding box.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use curvexa_core::{Document, Geometry};
+use curvexa_core::Document;
 use kurbo::{Affine, Point, Vec2};
 use std::fmt::Write;
 
@@ -35,16 +35,13 @@ pub fn cut_paths(doc: &Document, page: usize, o: &CutOptions) -> Result<Vec<Vec<
     let pg = &composed;
     let to_mm = Affine::new([1.0 / MM, 0.0, 0.0, -1.0 / MM, 0.0, pg.height / MM]);
     let mut out: Vec<Vec<Point>> = vec![];
-    for (_, piece) in crate::export_pieces(pg) {
-        if matches!(piece.geometry, Geometry::Image { .. }) || piece.shadow.is_some() {
-            continue;
-        }
+    for (_, piece, path) in crate::outline_pieces(pg) {
         if let Some(ink) = &o.only_ink {
             if !curvexa_core::cutting::is_role(doc, piece.stroke.as_ref(), ink) {
                 continue;
             }
         }
-        for (mut pts, closed) in crate::dxf::polylines(&(to_mm * piece.to_path()), 0.01) {
+        for (mut pts, closed) in crate::dxf::polylines(&(to_mm * path), 0.01) {
             if closed {
                 pts.push(pts[0]);
                 overcut(&mut pts, o.overcut_mm);
@@ -191,7 +188,7 @@ pub fn to_gcode(doc: &Document, page: usize, cut: &CutOptions, g: &GcodeOptions)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use curvexa_core::{Command, Engine, Shape};
+    use curvexa_core::{Command, Engine, Geometry, Shape};
 
     fn square_doc() -> (Engine, u64) {
         let mut e = Engine::new(Document::new(100.0 * MM, 100.0 * MM));

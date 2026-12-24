@@ -62,6 +62,160 @@ pub(crate) fn mirror_centred_stops(f: &mut tracedraw_core::Fountain) {
     }
 }
 
+/// Curvexa's patch: how far from its centre a fill of versions before 17 reaches over a box of
+/// half sizes `hw` and `hh`, as CorelDRAW 2018 opens them: a radial one to the farthest corner,
+/// a square one (square on the page, turned by its angle) until it holds the whole box.
+fn old_reach(kind: tracedraw_core::FountainKind, angle: f64, at: tracedraw_core::Point, hw: f64, hh: f64, cmx: bool) -> f64 {
+    // Circles in CMX files reach as far wherever their centre is.
+    if cmx && kind == tracedraw_core::FountainKind::Radial {
+        return hw.hypot(hh);
+    }
+    let (s, c) = angle.to_radians().sin_cos();
+    [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+        .iter()
+        .map(|(x, y)| {
+            let (x, y) = ((x - at.x) * hw, (y - at.y) * hh);
+            if kind == tracedraw_core::FountainKind::Radial {
+                x.hypot(y)
+            } else {
+                (x * c + y * s).abs().max((y * c - x * s).abs())
+            }
+        })
+        .fold(1e-9, f64::max)
+}
+
+/// Curvexa's patch: the nodes that place a fill the way versions before 17 (and CMX files) do by
+/// angle, centre and edge pad, over the object's box `b`. A line's run is measured in units
+/// of the box, its bands square to it on the page; a cone starts opposite to its angle.
+pub(crate) fn place_by_rule(f: &mut tracedraw_core::Fountain, angle: f64, b: tracedraw_core::Rect, cmx: bool) {
+    use tracedraw_core::{FountainKind, Point};
+    let (hw, hh) = ((b.width() / 2.0).max(1e-9), (b.height() / 2.0).max(1e-9));
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let run = 1.0 - 2.0 * f.edge_pad;
+    let o = f.offset;
+    let (start, end, skew) = match f.kind {
+        FountainKind::Linear => {
+            let s = Point::new(o.x - run * cos, o.y - run * sin);
+            let side = Point::new(s.x - run * sin * hh / hw, s.y + run * cos * hw / hh);
+            (s, Point::new(o.x + run * cos, o.y + run * sin), side)
+        }
+        // Cones in CMX files start by the angle in units of the box, and go once round, clockwise.
+        FountainKind::Conical if cmx => {
+            f.once_round = true;
+            let (x, y) = (-cos * hw, -sin * hh);
+            (o, Point::new(o.x + x / hw, o.y + y / hh), Point::new(o.x + y / hw, o.y - x / hh))
+        }
+        FountainKind::Conical => (o, Point::new(o.x - cos / hw, o.y - sin / hh), Point::new(o.x - sin / hw, o.y + cos / hh)),
+        FountainKind::Radial | FountainKind::Square => {
+            let r = run * old_reach(f.kind, angle, o, hw, hh, cmx);
+            (o, Point::new(o.x + r * cos / hw, o.y + r * sin / hh), Point::new(o.x - r * sin / hw, o.y + r * cos / hh))
+        }
+        _ => return,
+    };
+    if f.kind != FountainKind::Conical {
+        f.edge_pad = 0.0;
+    }
+    f.handles = Some(tracedraw_core::style::FountainHandles { start, end, skew });
+}
+
+/// Curvexa's patch: circles, squares and cones a file keeps from being stretched with their object
+/// (from version 17), over its box `b`. Files made from CMX ones hold axes of the box, which stand
+/// for the fill the CMX rule places.
+pub(crate) fn place_unstretched(f: &mut tracedraw_core::Fountain, b: tracedraw_core::Rect) {
+    use tracedraw_core::FountainKind;
+    let (Some(h), FountainKind::Radial | FountainKind::Square | FountainKind::Conical) = (f.handles, f.kind) else { return };
+    let (x, y) = (h.end - h.start, h.skew - h.start);
+    let on_page = |v: tracedraw_core::Vec2| tracedraw_core::Vec2::new(v.x * b.width(), v.y * b.height());
+    let (px, py) = (on_page(x), on_page(y));
+    if (px.hypot() - py.hypot()).abs() < 0.01 * px.hypot() && px.dot(py).abs() < 0.01 * px.hypot2() {
+        return;
+    }
+    let turn = if f.kind == FountainKind::Conical { 180.0 } else { 0.0 };
+    f.offset = h.start;
+    f.edge_pad = if f.kind == FountainKind::Conical { 0.0 } else { (1.0 - x.hypot()) / 2.0 };
+    let once = f.once_round;
+    place_by_rule(f, x.y.atan2(x.x).to_degrees() + turn, b, true);
+    f.once_round = once;
+}
+
+/// Curvexa's patch: the other way round, the angle, centre, edge pad and stops that show the fill
+/// its nodes place over `b` in versions before 17 and CMX files. Those hold no stretched or
+/// slanted circles, squares and cones: these come out even.
+pub fn by_rule(f: &tracedraw_core::Fountain, b: tracedraw_core::Rect, cmx: bool) -> tracedraw_core::Fountain {
+    use tracedraw_core::{style::Stop, FountainKind};
+    let Some(h) = f.handles else { return f.clone() };
+    let mut out = f.to_plain(64);
+    out.handles = None;
+    out.edge_pad = 0.0;
+    let (hw, hh) = ((b.width() / 2.0).max(1e-9), (b.height() / 2.0).max(1e-9));
+    let (e, k) = (h.end - h.start, h.skew - h.start);
+    // The part of the fill's run, from `from` to `to`, that the plain fill's own run shows.
+    let mut show = |from: f64, to: f64| {
+        let all = out.clone();
+        let mut stops = vec![Stop::new(0.0, all.color_at(from))];
+        stops.extend(all.stops.iter().map(|s| Stop { pos: (s.pos - from) / (to - from), ..*s }).filter(|s| s.pos > 0.001 && s.pos < 0.999));
+        stops.push(Stop::new(1.0, all.color_at(to)));
+        out.stops = stops;
+    };
+    match f.kind {
+        FountainKind::Linear => {
+            let det = e.x * k.y - e.y * k.x;
+            if det.abs() < 1e-12 {
+                return out;
+            }
+            let (gx, gy) = (k.y / det, -k.x / det);
+            // How the colours run on the page, and how far over the plain fill's half run.
+            let (px, py) = (gx / hw, gy / hh);
+            let angle = (py / hh).atan2(px / hw);
+            let steep = px * hw * angle.cos() + py * hh * angle.sin();
+            let middle = -gx * h.start.x - gy * h.start.y;
+            let run = 0.5 / steep;
+            if (middle - 0.5).abs() < 1e-3 && run < 1.005 {
+                out.edge_pad = ((1.0 - run) / 2.0).max(0.0);
+            } else {
+                show(middle - steep, middle + steep);
+            }
+            out.angle = angle.to_degrees();
+            // Counted in `middle`: a line's own centre means nothing.
+            out.offset = tracedraw_core::Point::ZERO;
+        }
+        FountainKind::Radial | FountainKind::Conical | FountainKind::Square => {
+            if cmx && f.kind == FountainKind::Conical {
+                // Once round and clockwise: there and back is the run and its mirror image.
+                if !out.once_round {
+                    let back: Vec<Stop> = out.stops.iter().rev().skip(1).map(|s| Stop { pos: 1.0 - s.pos / 2.0, ..*s }).collect();
+                    out.stops.iter_mut().for_each(|s| s.pos /= 2.0);
+                    out.stops.extend(back);
+                } else if (e.x * k.y - e.y * k.x) > 0.0 {
+                    out.stops.reverse();
+                    out.stops.iter_mut().for_each(|s| s.pos = 1.0 - s.pos);
+                }
+                (out.offset, out.angle) = (h.start, e.y.atan2(e.x).to_degrees() + 180.0);
+                return out;
+            }
+            let turned = (e.y * hh).atan2(e.x * hw).to_degrees();
+            let r = (e.x * hw).hypot(e.y * hh);
+            let angle = match f.kind {
+                FountainKind::Conical => turned + 180.0,
+                FountainKind::Square => turned,
+                _ => 0.0,
+            };
+            if f.kind != FountainKind::Conical {
+                let part = r / old_reach(f.kind, angle, h.start, hw, hh, cmx);
+                if (0.02..=1.001).contains(&part) {
+                    out.edge_pad = ((1.0 - part) / 2.0).max(0.0);
+                } else if part > 1.0 {
+                    show(0.0, 1.0 / part);
+                }
+            }
+            out.offset = h.start;
+            out.angle = angle;
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Files measure a fountain fill's angle from its object's own x axis:
 /// the fill turns with the object (#1257); ours is an angle on the page.
 /// Turn `f` by `sign` times the angle the object's matrix `t` turns its x

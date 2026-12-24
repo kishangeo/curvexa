@@ -75,15 +75,12 @@ pub fn to_dxf(doc: &Document, page: usize, version: AcadVersion) -> Result<Vec<u
         layer.name = layer_name(&l.name);
         d.add_layer(layer);
     }
-    for (li, piece) in crate::export_pieces(pg) {
-        if matches!(piece.geometry, Geometry::Image { .. }) || piece.shadow.is_some() {
-            continue;
-        }
+    for (li, piece, path) in crate::outline_pieces(pg) {
         let colour = piece.stroke.as_ref().map(|s| s.color).or(match &piece.fill {
             Fill::Solid(c) => Some(*c),
             _ => None,
         });
-        let path = to_mm * piece.to_path();
+        let path = to_mm * path;
         for (pts, closed) in polylines(&path, 0.01) {
             let mut common = de::EntityCommon::default();
             common.layer = layer_name(&pg.layers[li].name);

@@ -1527,7 +1527,7 @@ impl App {
             // An existing fountain (or Linear) fill keeps its colours; only the direction changes.
             Tool::InteractiveFill if shape.fill.as_fountain().is_some() => {
                 let mut f = Box::new(shape.fill.as_fountain().unwrap().into_owned());
-                f.angle = angle;
+                (f.angle, f.frame) = (angle, None);
                 if ctrl {
                     f.kind = curvexa_core::fountain::Kind::Radial;
                 }
@@ -2791,10 +2791,11 @@ fn direction(angle: f64) -> kurbo::Vec2 {
 /// gradient line for linear fills, from the centre to the end colour's radius otherwise.
 fn fill_ends(f: &curvexa_core::fountain::Fountain, b: Rect) -> (Point, Point) {
     if f.kind == curvexa_core::fountain::Kind::Linear {
-        curvexa_core::gradient_line(b, f.angle)
+        f.line(b)
     } else {
         let c = f.centre(b);
-        (c, c + direction(f.angle) * f.radius(b))
+        let [ux, uy, ..] = f.frame_on(b).as_coeffs();
+        (c, c + if f.frame.is_some() { kurbo::Vec2::new(ux, uy) } else { direction(f.angle) * f.radius(b) })
     }
 }
 

@@ -662,6 +662,8 @@ fn tint_edit(ui: &mut egui::Ui, c: &mut Color, doc: &Document) {
 fn fountain_props(ui: &mut egui::Ui, f: &mut curvexa_core::fountain::Fountain) {
     use curvexa_core::blend::Hue;
     use curvexa_core::fountain::{KINDS, Kind, Stop};
+    let place = |f: &curvexa_core::fountain::Fountain| (f.kind, f.angle, f.offset, f.edge_pad);
+    let was = place(f);
     ComboBox::from_id_salt("fountain_kind").selected_text(KINDS.iter().find(|k| k.0 == f.kind).map_or("", |k| k.1)).width(70.0).show_ui(ui, |ui| {
         for (k, name) in KINDS {
             ui.selectable_value(&mut f.kind, k, name);
@@ -681,6 +683,13 @@ fn fountain_props(ui: &mut egui::Ui, f: &mut curvexa_core::fountain::Fountain) {
     let mut pad = (f.edge_pad * 100.0).round();
     if ui.add(DragValue::new(&mut pad).range(0.0..=49.0).suffix("%")).on_hover_text("Edge pad: share held at the end colours").changed() {
         f.edge_pad = pad / 100.0;
+    }
+    if f.kind == Kind::Conical {
+        ui.toggle_value(&mut f.full_turn, "360°").on_hover_text("The colours go round once, rather than there and back");
+    }
+    // A fill placed freely (by the file it came from) goes by its angle and centre once they are set here.
+    if place(f) != was {
+        f.frame = None;
     }
     for (h, label, tip) in [(Hue::Direct, "→", "Direct colour blend"), (Hue::Clockwise, "↻", "Clockwise round the colour wheel"), (Hue::CounterClockwise, "↺", "Counter-clockwise round the colour wheel")] {
         if ui.add(egui::Button::selectable(f.hue == h, label)).on_hover_text(tip).clicked() {
@@ -2871,7 +2880,7 @@ impl App {
             if let Some(first) = self.sel.first().and_then(|&id| self.engine.doc.find(id)) {
                 let c = first.transform.as_coeffs();
                 let shown = -c[1].atan2(c[0]).to_degrees();
-                let mut angle = (shown * 100.0).round() / 100.0;
+                let mut angle = (shown * 100.0).round() / 100.0 + 0.0; // never "-0"
                 if ui.add(DragValue::new(&mut angle).speed(1.0).suffix("°").max_decimals(2)).on_hover_text("Rotation angle").changed() {
                     let base_shown = self.engine.base().find(first.id).map_or(shown, |s| {
                         let c = s.transform.as_coeffs();
@@ -3033,7 +3042,10 @@ impl App {
             }
         }
         use curvexa_core::text::Align;
-        for (a, label, tip) in [(Align::Left, "⇤", "Align left"), (Align::Center, "↔", "Centre"), (Align::Right, "⇥", "Align right")] {
+        for (a, label, tip) in [(Align::Left, "⇤", "Align left"), (Align::Center, "↔", "Centre"), (Align::Right, "⇥", "Align right"), (Align::Justify, "≡", "Full justify: every line but a paragraph's last fills the frame")] {
+            if a == Align::Justify && wrap.is_none() {
+                continue;
+            }
             if ui.add(egui::Button::selectable(align == a, label)).on_hover_text(tip).clicked() {
                 align = a;
             }
@@ -3075,7 +3087,15 @@ impl App {
         let geometry = Geometry::Text { text, font: font.clone(), size, spans, align, wrap, para };
         if shape.geometry != geometry {
             self.font = font;
-            self.preview(Command::SetGeometry { id, geometry });
+            // Text hangs from its alignment's edge: another alignment keeps the frame where it is.
+            if let (Geometry::Text { align: old, wrap: Some(_), .. }, Some(w)) = (&shape.geometry, wrap)
+                && align.origin(w) != old.origin(w)
+            {
+                let by = shape.transform * Affine::translate((align.origin(w) - old.origin(w), 0.0)) * shape.transform.inverse();
+                self.apply(Command::Batch(vec![Command::Transform { id, by }, Command::SetGeometry { id, geometry }]));
+            } else {
+                self.preview(Command::SetGeometry { id, geometry });
+            }
         }
         ui.separator();
     }

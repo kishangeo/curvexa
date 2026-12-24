@@ -2720,7 +2720,7 @@ pub(crate) fn object_transparency_mask(style: &str) -> Option<(tracedraw_core::F
         4 => FountainKind::Square,
         _ => FountainKind::Linear,
     };
-    let pct = |key: &str| (num(&fill, key).unwrap_or(0.0) / 100.0).clamp(-1.0, 1.0);
+    let pct = |key: &str| (num(&fill, key).unwrap_or(0.0) / 50.0).clamp(-2.0, 2.0);
     let extent = num(&fill, "xScale")
         .unwrap_or(1.0)
         .min(num(&fill, "yScale").unwrap_or(1.0));
@@ -2746,18 +2746,25 @@ pub(crate) fn object_transparency_mask(style: &str) -> Option<(tracedraw_core::F
     // the run reached the box's corners, half the diagonal, and the rim
     // stayed part way). The run is placed by nodes in half sizes, the
     // scales the radius across and down.
-    if kind == FountainKind::Radial {
-        let sx = num(&fill, "xScale").unwrap_or(1.0).abs();
-        let sy = num(&fill, "yScale").unwrap_or(sx).abs();
-        if (1e-3..=1e3).contains(&sx) && (1e-3..=1e3).contains(&sy) {
-            let c = fountain.offset;
-            fountain.edge_pad = 0.0;
-            fountain.handles = Some(tracedraw_core::style::FountainHandles {
-                start: c,
-                end: tracedraw_core::geometry::Point::new(c.x + sx, c.y),
-                skew: tracedraw_core::geometry::Point::new(c.x, c.y + sy),
-            });
-        }
+    // Curvexa's patch: every kind has its nodes so, turned by the angle; a line runs from one
+    // side of the centre to the other, a cone starts on the far side of its
+    // axis and goes once round or, spread 1, there and back.
+    let sx = num(&fill, "xScale").unwrap_or(1.0);
+    let sy = num(&fill, "yScale").unwrap_or(sx);
+    if (1e-3..=1e3).contains(&sx.abs()) && (1e-3..=1e3).contains(&sy.abs()) {
+        let (sin, cos) = fountain.angle.to_radians().sin_cos();
+        let c = fountain.offset;
+        let (x, y) = ((cos * sx, sin * sx), (-sin * sy, cos * sy));
+        fountain.once_round = kind == FountainKind::Conical && num(&fill, "spreadMethod").unwrap_or(0.0) as i64 != 1;
+        let back = if kind == FountainKind::Conical { -1.0 } else { 1.0 };
+        let at = |x: f64, y: f64| tracedraw_core::geometry::Point::new(x, y);
+        let start = if kind == FountainKind::Linear { at(c.x - x.0, c.y - x.1) } else { c };
+        fountain.edge_pad = 0.0;
+        fountain.handles = Some(tracedraw_core::style::FountainHandles {
+            start,
+            end: at(c.x + back * x.0, c.y + back * x.1),
+            skew: at(start.x + y.0, start.y + y.1),
+        });
     }
     crate::mirror_centred_stops(&mut fountain);
     let target = num(&tr, "appliesTo").unwrap_or(2.0).clamp(0.0, 2.0) as u8;

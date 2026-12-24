@@ -76,7 +76,8 @@ fn instr(code: i16, fields: &[Vec<u8>]) -> Vec<u8> {
     if body.len() % 2 == 1 {
         body.push(0);
     }
-    if body.len() + 4 <= 0xFFFE {
+    // CorelDRAW reads the short size as a signed number.
+    if body.len() + 4 < 0x8000 {
         let mut i = ((body.len() + 4) as u16).to_le_bytes().to_vec();
         i.extend(code.to_le_bytes());
         i.extend(body);
@@ -184,8 +185,9 @@ impl Tables {
             Join::Round => 1,
             Join::Bevel => 2,
         };
-        // Dash lengths are whole pen widths here. Limitation: where the dashes start can't be told.
-        let dash: Vec<u16> = if s.dash_lengths().is_empty() { vec![] } else { s.dash.iter().map(|d| d.round().clamp(1.0, 1000.0) as u16).collect() };
+        // Dash lengths are whole pen widths here. Dots are dashes of no length with
+        // round caps. Limitation: where the dashes start can't be told.
+        let dash: Vec<u16> = if s.dash_lengths().is_empty() { vec![] } else { s.dash.iter().enumerate().map(|(i, d)| d.round().clamp(if i % 2 == 0 && s.cap != Cap::Butt { 0.0 } else { 1.0 }, 1000.0) as u16).collect() };
         // Solid or dashed.
         let lt = Self::index(&mut self.line_types, (if dash.is_empty() { 2 } else { 4 }, caps | (join << 4)));
         // The first pattern is always the empty one.
@@ -303,12 +305,14 @@ fn curve(attrs: &[u8], pts: &[(i32, i32)], types: &[u8], bb: [i32; 4]) -> Vec<u8
 /// data a jump passes over.
 enum Piece {
     Curve(Vec<u8>),
-    Image { draw: Vec<u8>, data: Vec<u8> },
+    Image { frame: Vec<u8>, draw: Vec<u8>, data: Vec<u8> },
 }
 
 /// Fills Curvexa draws as image pieces (mesh, texture, bitmap patterns)
 /// become their average colour, so they stay vector and need no clipping.
 fn plain_fills(s: &Shape, rep: &mut Report) -> Shape {
+    use curvexa_core::fountain::Kind;
+    let s_path = s.to_path();
     let mut s = s.clone();
     let avg = match &s.fill {
         Fill::Mesh(m) => Some(m.average()),
@@ -319,6 +323,20 @@ fn plain_fills(s: &Shape, rep: &mut Report) -> Shape {
     if let Some(c) = avg {
         rep.note("pattern, texture and mesh fills written as their average colour");
         s.fill = Fill::Solid(c);
+    }
+    // Circles, squares and cones are drawn as pictures, clipped to the shape; a CMX file holds them
+    // as fills, but no clip and no stretched ones. So a picture stays only where it is right: a
+    // stretched fill on a plain rectangle. The others pass as lines, marked in the edge pad (see `fountain`).
+    let b = s.bbox();
+    if let Fill::Fountain(f) = &mut s.fill {
+        let exact = f.even(b);
+        let kind = [Kind::Linear, Kind::Radial, Kind::Conical, Kind::Square].iter().position(|k| *k == f.kind).unwrap_or(0);
+        if kind > 0 && (exact || (kurbo::Shape::area(&s_path).abs() - b.area()).abs() > 1e-3 * b.area()) {
+            if !exact {
+                rep.note("stretched fountain fills written even");
+            }
+            (f.kind, f.edge_pad) = (Kind::Linear, f.edge_pad.clamp(0.0, 0.49) + kind as f64);
+        }
     }
     if s.shadow.take().is_some() {
         rep.note("shadows left out");
@@ -363,11 +381,16 @@ fn image_data(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     ri.resize(78, 0);
     ri.extend(px);
+    // The resolution, pixels a metre (72 dpi; the placement gives the size).
+    ri[10 + 40..10 + 48].copy_from_slice(&le(&[2835 * 1000; 2]));
+    ri[10 + 52] = 64; // CorelDRAW drops the image without this
+    let size = ri.len() as i32;
     let mut data = vec![2u8];
     data.extend(((ri.len() + 5) as u32).to_le_bytes());
     data.extend(ri);
+    data.push(0xff); // the end of the fields: without it CorelDRAW drops the image
     let mut list = b"imag".to_vec();
-    list.extend([chunk(b"info", &flist(&[fld(1, &[0; 12])])), chunk(b"data", &data)].concat());
+    list.extend([chunk(b"info", &flist(&[fld(1, &[u16s(&[16, 1]), le(&[size, size])].concat()), fld(4, &[0, 0, 0xff])])), chunk(b"data", &data)].concat());
     Some((w, h, chunk(b"LIST", &list)))
 }
 
@@ -385,17 +408,39 @@ fn curvexa_trace_free_decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// A fountain fill (type 2): settings (kind, screen, edge pad %, angle in
 /// millionths of a degree, centre offsets in % with y up, steps, blend,
 /// rate) and colours (index, position %), thinned to at most 100 stops.
-fn fountain(t: &mut Tables, kind: u16, stops: &[(f64, Color)], angle: f64, offset: [f64; 2], pad: f64) -> Vec<u8> {
+fn fountain(t: &mut Tables, f: &curvexa_core::fountain::Fountain, b: kurbo::Rect) -> Vec<u8> {
+    use curvexa_core::fountain::Kind;
+    let mut f = f.clone();
+    if f.edge_pad >= 1.0 {
+        f.kind = [Kind::Radial, Kind::Conical, Kind::Square][(f.edge_pad as usize - 1).min(2)];
+        f.edge_pad = f.edge_pad.fract();
+    }
+    let kind = match f.kind {
+        Kind::Linear => 0,
+        Kind::Radial => 1,
+        Kind::Conical => 2,
+        Kind::Square => 3,
+    };
+    // Placed by nearly the same rule as in CDR files of old.
+    let plain = match crate::cdr_write::fill(&Fill::Fountain(Box::new(f.clone())), b) {
+        Some(tracedraw_core::Fill::Fountain(g)) => tracedraw_cdr::by_rule(&g, tracedraw_core::Rect::new(0.0, 0.0, b.width(), b.height()), true),
+        _ => unreachable!("a fountain stays one"),
+    };
     let mut picked: Vec<(u16, u16)> = vec![];
-    for &(pos, c) in stops {
+    for s in &plain.stops {
+        let (pos, c) = (s.pos, crate::cdr::color(s.color));
         let p = (pos.clamp(0.0, 1.0) * 100.0).round() as u16;
         if picked.last().is_some_and(|l| l.1 == p) {
             continue;
         }
         picked.push((t.color(c), p));
     }
-    let mut settings = u16s(&[kind, 1, (pad.clamp(0.0, 0.49) * 100.0).round() as u16]);
-    settings.extend(le(&[(angle * 1_000_000.0).round() as i32, (offset[0] * 100.0).round() as i32, (-offset[1] * 100.0).round() as i32]));
+    // Files list the colours of circles and squares from the rim inwards.
+    if matches!(f.kind, Kind::Radial | Kind::Square) {
+        picked = picked.iter().rev().map(|&(c, p)| (c, 100 - p)).collect();
+    }
+    let mut settings = u16s(&[kind, 1, (plain.edge_pad.clamp(0.0, 0.49) * 100.0).round() as u16]);
+    settings.extend(le(&[(plain.angle * 1_000_000.0).round() as i32, (plain.offset.x * 50.0).round() as i32, (plain.offset.y * 50.0).round() as i32]));
     settings.extend(u16s(&[0, 3, 0, 50]));
     let mut colours = (picked.len() as u16).to_le_bytes().to_vec();
     for (c, p) in picked {
@@ -413,7 +458,13 @@ fn shape(s: &Shape, page_to_cmx: Affine, to: &dyn Fn(Point) -> (i32, i32), t: &m
         if l.shadow.is_some() {
             continue;
         }
-        if !l.clip.is_empty() {
+        // A clip that is a plain rectangle round the whole piece takes nothing away.
+        let cuts = |c: &BezPath| {
+            let r = kurbo::Shape::bounding_box(c);
+            let b = l.bbox();
+            (kurbo::Shape::area(c).abs() - r.area()).abs() > 1e-6 * r.area() || (r.union(b).area() - r.area()) > 1e-6 * r.area()
+        };
+        if l.clip.iter().any(|(c, _)| cuts(c)) {
             rep.note("PowerClip contents written unclipped");
         }
         if l.opacity < 1.0 || l.fade.is_some() || !l.blend.is_normal() || l.mask.is_some() {
@@ -434,7 +485,13 @@ fn shape(s: &Shape, page_to_cmx: Affine, to: &dyn Fn(Point) -> (i32, i32), t: &m
                 g.extend(v.to_le_bytes());
             }
             g.extend(u16s(&[5, 0, 0]));
-            out.push(Piece::Image { draw: instr(69, &[fld(1, &[0]), fld(2, &g), fld(5, &[0])]), data });
+            // Its box, as CorelDRAW opens every image with.
+            let b = l.bbox();
+            let (tl, br) = (to(b.origin()), to(Point::new(b.x1, b.y1)));
+            let mut frame = u16s(&[3]);
+            frame.extend(le(&[tl.0, tl.1, br.0, br.1]));
+            let frame = instr(88, &[fld(1, &frame), fld(2, &u16s(&[2, 1]))]);
+            out.push(Piece::Image { frame, draw: instr(69, &[fld(1, &[0]), fld(2, &g), fld(5, &[0])]), data });
             continue;
         }
         let solid = |t: &mut Tables, c: Color| {
@@ -445,43 +502,51 @@ fn shape(s: &Shape, page_to_cmx: Affine, to: &dyn Fn(Point) -> (i32, i32), t: &m
         let fill = match &l.fill {
             Fill::None => None,
             Fill::Solid(c) => Some(solid(t, *c)),
-            Fill::Linear { start, end, angle } => Some(fountain(t, 0, &[(0.0, *start), (1.0, *end)], *angle, [0.0, 0.0], 0.0)),
-            Fill::Fountain(f) => {
-                use curvexa_core::fountain::Kind;
-                let kind = match f.kind {
-                    Kind::Linear => 0,
-                    Kind::Radial => 1,
-                    Kind::Conical => 2,
-                    _ => 3,
-                };
-                if !matches!(f.hue, curvexa_core::blend::Hue::Direct) {
-                    rep.note("fountain colour blending round the hue wheel written straight");
-                }
-                let stops: Vec<(f64, Color)> = f.stops.iter().map(|s| (s.pos, s.color)).collect();
-                Some(fountain(t, kind, &stops, f.angle, f.offset, f.edge_pad))
-            }
+            Fill::Linear { start, end, angle } => Some(fountain(t, &curvexa_core::fountain::Fountain::two(curvexa_core::fountain::Kind::Linear, *start, *end, *angle), l.bbox())),
+            Fill::Fountain(f) => Some(fountain(t, f, l.bbox())),
             Fill::Pattern(p) => Some(solid(t, p.average())),
             Fill::Texture(x) => Some(solid(t, x.average())),
             Fill::Mesh(m) => Some(solid(t, m.average())),
         };
         // Curvexa fills a shape's open subpaths as if closed; CorelDRAW fills only closed ones.
-        let path = if fill.is_some() { curvexa_core::close_subpaths(&l.to_path()) } else { l.to_path() };
-        if path.elements().is_empty() {
-            continue;
-        }
-        let (pts, ty) = nodes(&path, to);
-        if pts.is_empty() || pts.len() > u16::MAX as usize {
-            rep.note("curves too long for CMX left out");
-            continue;
-        }
+        let whole = l.to_path();
+        // Arrowheads become shapes of their own, and the line stops where they start.
+        let (line, heads) = match &l.stroke {
+            Some(st) if st.start_arrow.is_some() || st.end_arrow.is_some() => curvexa_core::outline::arrows(&whole, st),
+            _ => (whole.clone(), vec![]),
+        };
         let o = l.stroke.as_ref().map(|st| t.outline(st));
-        // The curve's own box (not its control points'), left, top, right, bottom.
-        let r = kurbo::Shape::bounding_box(&path);
-        let (a, b) = (to(Point::new(r.x0, r.y0)), to(Point::new(r.x1, r.y1)));
-        out.push(Piece::Curve(curve(&attrs(fill, o), &pts, &ty, [a.0, a.1, b.0, b.1])));
+        let mut parts = vec![];
+        if heads.is_empty() {
+            parts.push((if fill.is_some() { curvexa_core::close_subpaths(&whole) } else { whole }, fill, o));
+        } else {
+            if fill.is_some() {
+                parts.push((curvexa_core::close_subpaths(&whole), fill, None));
+            }
+            parts.push((line, None, o));
+            let colour = l.stroke.as_ref().map(|st| solid(t, st.color));
+            parts.extend(heads.into_iter().map(|h| (h, colour.clone(), None)));
+        }
+        for (path, fill, o) in parts {
+            if path.elements().is_empty() {
+                continue;
+            }
+            let (pts, ty) = nodes(&path, to);
+            if pts.is_empty() || pts.len() > u16::MAX as usize {
+                rep.note("curves too long for CMX left out");
+                continue;
+            }
+            // The curve's own box (not its control points'), left, top, right, bottom.
+            let r = kurbo::Shape::bounding_box(&path);
+            let (a, b) = (to(Point::new(r.x0, r.y0)), to(Point::new(r.x1, r.y1)));
+            out.push(Piece::Curve(curve(&attrs(fill, o), &pts, &ty, [a.0, a.1, b.0, b.1])));
+        }
     }
     out
 }
+
+/// Where an image placement holds the image's number, from the instruction's end.
+const IMAGE_NUMBER: usize = 9;
 
 /// `rlst` as CorelDRAW 2018 writes it (one reference list).
 const RLST: [u8; 8] = [1, 0, 2, 0, 9, 0, 1, 0];
@@ -545,10 +610,13 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
     let cont_at = f.push(&cont()) as usize;
     let disp_at = f.push(&disp());
     let mut page_at = vec![];
+    // Where each image's list is in the file.
+    let mut images_at: Vec<u32> = vec![];
     let mut page_bbox = [0i32; 4];
     let mut page_count = 0u16;
     // Layer names per page, for the layer indexes.
-    let mut layer_names: Vec<Vec<String>> = vec![];
+    // Each page's layers: the name, and where its instruction is in the file.
+    let mut layer_names: Vec<Vec<(String, u32)>> = vec![];
     for (pi, _) in doc.pages.iter().enumerate() {
         // Master layers are drawn on every page, as the other exporters do.
         let page = curvexa_core::library::composed(doc, pi);
@@ -589,7 +657,7 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
                 rep.note("hidden layers left out");
                 continue;
             }
-            names.push(layer.name.clone());
+            names.push((layer.name.clone(), (data_start + ins.len()) as u32));
             let ascii: String = layer.name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
             let mut f1 = u16s(&[names.len() as u16, 1]);
             f1.extend([0; 4]);
@@ -612,14 +680,22 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
                             ins.extend(c);
                             in_layer += 1;
                         }
-                        Piece::Image { draw, data } => {
-                            // The placement, then a jump over the image data to the file offset after it.
+                        Piece::Image { frame, draw, data } => {
+                            ins.extend(frame);
+                            // The placement, with the image's number, then a jump over the image
+                            // data to the file offset after it.
+                            images_at.push(0);
+                            let at = ins.len() + draw.len() - IMAGE_NUMBER;
                             ins.extend(draw);
+                            ins[at..at + 2].copy_from_slice(&(images_at.len() as u16).to_le_bytes());
                             let jump_len = instr(111, &[fld(1, &[0; 4])]).len();
                             let target = (data_start + ins.len() + jump_len + data.len()) as i32;
                             ins.extend(instr(111, &[fld(1, &le(&[target]))]));
+                            *images_at.last_mut().unwrap() = (data_start + ins.len()) as u32;
                             ins.extend(data);
-                            in_layer += 2;
+                            ins.extend(instr(89, &[]));
+                            // The jump does not count.
+                            in_layer += 3;
                         }
                     }
                 }
@@ -655,11 +731,11 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
     let mut ixlr_at = vec![];
     for names in &layer_names {
         let mut d = (names.len() as u16).to_le_bytes().to_vec();
-        for (i, n) in names.iter().enumerate() {
+        for (i, (n, at)) in names.iter().enumerate() {
             let ascii: String = n.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
             d.extend(((i + 1) as u16).to_le_bytes());
-            d.extend(0x0308_000Fu32.to_le_bytes());
-            d.extend(1u16.to_le_bytes());
+            d.extend(15u16.to_le_bytes());
+            d.extend(at.to_le_bytes());
             d.extend((ascii.len() as u16).to_le_bytes());
             d.extend(ascii.as_bytes());
             d.extend((-1i32).to_le_bytes());
@@ -680,8 +756,20 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
         d.extend(rlst_at.to_le_bytes());
     }
     idx.extend(chunk(b"ixpg", &d));
+    let mut all = vec![(2u16, ixpg_at), (3, ixtl_at)];
+    // The images; CorelDRAW leaves them empty without this.
+    if !images_at.is_empty() {
+        all.push((8, (list_at + idx.len()) as u32));
+        let mut d = u16s(&[images_at.len() as u16]);
+        for at in &images_at {
+            d.extend(6u16.to_le_bytes());
+            d.extend(at.to_le_bytes());
+            d.extend(0x11u16.to_le_bytes());
+        }
+        idx.extend(chunk(b"ixef", &d));
+    }
     let ixmr_at = (list_at + idx.len()) as u32;
-    let mut all = vec![(1u16, ixmr_at), (2, ixpg_at), (3, ixtl_at)];
+    all.push((1, ixmr_at));
     all.extend(ids);
     all.sort_by_key(|r| r.0);
     let mut d = u16s(&[1, 0x19, all.len() as u16]);
@@ -714,6 +802,52 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
 mod tests {
     use super::*;
     use curvexa_core::{Command, Engine, Stroke};
+
+    #[test]
+    fn gradients_round_trip() {
+        // Limitation: slanted lines end short of the corners in CMX files, so the middle counts.
+        // Squares as wide as a rectangle go out as pictures.
+        for f in crate::cdr_write::tests::gradients(false).into_iter().filter(|f| f.kind != curvexa_core::fountain::Kind::Square) {
+            let e = crate::cdr_write::tests::gradient_error(&f, 0.6, |d| crate::cdr::import(&export(d).0).unwrap().0);
+            assert!(e < 0.06, "off by {e:.3}: {f:?}");
+        }
+    }
+
+    /// What CorelDRAW needs to show a file's pictures and what comes after a long curve.
+    #[test]
+    fn files_corel_can_read() {
+        let mut doc = Document::new(300.0, 300.0);
+        let png = tiny_skia::Pixmap::new(3, 2).unwrap().encode_png().unwrap();
+        for i in 0..2 {
+            let mut s = Shape::new(Geometry::Image { w: 30.0, h: 20.0, png: png.clone().into() }, Affine::translate((40.0 * i as f64, 10.0)));
+            (s.id, s.stroke) = (i + 1, None);
+            doc.pages[0].layers[0].shapes.push(s);
+        }
+        let mut long = BezPath::new();
+        long.move_to((0.0, 0.0));
+        (0..5000).for_each(|i| long.line_to((i as f64 * 0.05, (i % 7) as f64)));
+        let mut s = Shape::new(Geometry::Path(long), Affine::translate((10.0, 100.0)));
+        s.stroke = Some(Stroke { dash: vec![0.0, 2.0], cap: Cap::Round, end_arrow: Some(curvexa_core::Arrow::standard(0.5)), ..Stroke::solid(Color::BLACK, 2.0) });
+        doc.pages[0].layers[0].shapes.push(s);
+        let bytes = export(&doc).0;
+        let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let find = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
+        let (images, layers, list) = (find(b"ixef") + 8, find(b"ixlr") + 8, find(b"ixmr") + 8);
+        assert_eq!(bytes[images..images + 2], [2, 0]);
+        for k in 0..2 {
+            let at = u32_at(images + 4 + 8 * k);
+            assert_eq!(&bytes[at..at + 4], b"LIST");
+            assert_eq!(&bytes[at + 8..at + 12], b"imag");
+        }
+        assert_eq!(bytes[u32_at(layers + 6) + 2..][..2], [11, 0], "the layer's own instruction");
+        assert!((0..bytes[list + 4] as usize).any(|k| bytes[list + 6 + 6 * k] == 8 && u32_at(list + 8 + 6 * k) == images - 8));
+        // The long line's size does not fit a signed number, so it takes the long form.
+        assert!(bytes.windows(8).any(|w| w[..2] == [0xff, 0xff] && w[6..] == [67, 0]));
+        let back = crate::cdr::import(&bytes).unwrap().0;
+        let shapes = &back.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 4, "two pictures, the line and its arrowhead");
+        assert_eq!(shapes[2].stroke.as_ref().unwrap().dash, [0.0, 2.0]);
+    }
 
     #[test]
     fn dashes_survive() {

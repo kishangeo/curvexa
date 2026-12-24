@@ -961,6 +961,15 @@ impl Ctx {
         let mut shape = Shape::new(doc.ids_mut().shape(), kind);
         shape.transform = transform;
         shape.fill = fill;
+        // Curvexa's patch: placed as CorelDRAW places it over the object's box.
+        let b = {
+            use tracedraw_core::geometry::Shape as _;
+            (shape.transform * shape.local_path()).bounding_box()
+        };
+        if let Fill::Fountain(f) = &mut shape.fill {
+            let angle = f.angle;
+            crate::place_by_rule(f, angle, b, true);
+        }
         shape.stroke = stroke;
         Some(shape)
     }
@@ -1050,17 +1059,20 @@ impl Ctx {
         if stops.len() == 1 {
             stops = vec![Stop { pos: 0.0, ..only }, Stop { pos: 1.0, ..only }];
         }
-        Some(Fill::Fountain(Fountain {
+        // Curvexa's patch: circles and squares list their colours from the rim, as in CDR files.
+        let mut fountain = Fountain {
             kind,
             stops,
             angle: if angle.is_finite() { angle } else { 0.0 },
             offset: Point::new(
-                (f64::from(x) / 100.0).clamp(-1.0, 1.0),
-                (f64::from(y) / 100.0).clamp(-1.0, 1.0),
+                (f64::from(x) / 50.0).clamp(-2.0, 2.0),
+                (f64::from(y) / 50.0).clamp(-2.0, 2.0),
             ),
             edge_pad: (f64::from(pad) / 100.0).clamp(0.0, 0.49),
             ..Default::default()
-        }))
+        };
+        crate::mirror_centred_stops(&mut fountain);
+        Some(Fill::Fountain(fountain))
     }
 
     /// The outline of `rotl` entry `index`.
@@ -1921,11 +1933,11 @@ pub(crate) mod tests {
             Fill::Fountain(g) => {
                 assert_eq!(g.kind, FountainKind::Radial);
                 assert!((g.angle - 45.0).abs() < 1e-9);
-                assert!((g.offset.x - 0.2).abs() < 1e-9 && (g.offset.y + 0.3).abs() < 1e-9);
-                assert!((g.edge_pad - 0.1).abs() < 1e-9);
+                assert!((g.offset.x - 0.4).abs() < 1e-9 && (g.offset.y + 0.6).abs() < 1e-9);
+                assert!(g.handles.is_some());
                 let pos: Vec<f64> = g.stops.iter().map(|s| s.pos).collect();
                 assert_eq!(pos, vec![0.0, 0.5, 1.0]);
-                assert_eq!(g.stops[0].color, Color::rgb8(255, 0, 0));
+                assert_eq!(g.stops[2].color, Color::rgb8(255, 0, 0));
                 assert_eq!(g.stops[1].color, Color::rgb8(255, 255, 0));
             }
             other => panic!("{other:?}"),

@@ -841,7 +841,7 @@ mod tests {
         let mut s = Shape::new(Geometry::Rect { w: 90.0, h: 20.0, radius: 0.0 }, Affine::translate((10.0, 60.0)));
         let ink = e.doc.ink(ids[1]).unwrap().clone();
         let stop = |pos, t| curvexa_core::fountain::Stop { pos, color: ink.at(t) };
-        s.fill = Fill::Fountain(Box::new(curvexa_core::fountain::Fountain { kind: curvexa_core::fountain::Kind::Linear, stops: vec![stop(0.0, 1.0), stop(1.0, 0.2)], angle: 0.0, offset: [0.0, 0.0], edge_pad: 0.0, hue: Default::default() }));
+        s.fill = Fill::Fountain(Box::new(curvexa_core::fountain::Fountain { kind: curvexa_core::fountain::Kind::Linear, stops: vec![stop(0.0, 1.0), stop(1.0, 0.2)], angle: 0.0, offset: [0.0, 0.0], edge_pad: 0.0, hue: Default::default(), frame: None, full_turn: false }));
         s.stroke = None;
         e.apply(curvexa_core::Command::AddShape { page: 0, layer: 0, shape: s }).unwrap();
         let (doc, _) = import(&crate::to_pdf(&e.doc)).unwrap();

@@ -214,6 +214,12 @@ pub struct Fountain {
     /// a stop without one has 1 (see [`Fountain::point_spread`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spreads: Vec<f64>,
+    /// Curvexa's patch: a conical fill's colours go round once, not there and back.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub once_round: bool,
+    /// Curvexa's patch: the file says the fill is not stretched with its object, so a frame that
+    /// is uneven on the page stands for an even one.
+    pub unstretched: bool,
 }
 
 /// The nodes of a fountain fill placed freely (see [`Fountain::handles`]),
@@ -302,6 +308,8 @@ impl Fountain {
             dither: false,
             points: Vec::new(),
             spreads: Vec::new(),
+            once_round: false,
+            unstretched: false,
         }
     }
 
@@ -964,10 +972,12 @@ impl Fountain {
             steps: Self::SMOOTH_STEPS,
             smooth: false,
             acceleration: 0,
-            handles: None,
+            handles: self.handles,
             dither: self.dither,
             points: Vec::new(),
             spreads: Vec::new(),
+            once_round: self.once_round,
+            unstretched: self.unstretched,
         }
     }
 }
