@@ -46,7 +46,7 @@ impl Bitmap {
         }
     }
 
-    fn px(&self, x: u32, y: u32) -> [u8; 4] {
+    pub fn px(&self, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * self.w + x) * 4) as usize;
         [self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3]]
     }
@@ -548,40 +548,130 @@ pub fn rotate(b: &Bitmap, degrees: f64, crop: bool) -> Bitmap {
     Bitmap { w: ow, h: oh, rgba }
 }
 
+/// The bitmap as an icon: at most 256 pixels, and square, with nothing on the short sides.
+pub fn icon(b: &Bitmap) -> Bitmap {
+    let k = (256.0 / b.w.max(b.h) as f64).min(1.0);
+    let s = if k < 1.0 { resample(b, ((b.w as f64 * k).round() as u32).max(1), ((b.h as f64 * k).round() as u32).max(1), true) } else { b.clone() };
+    let n = s.w.max(s.h);
+    let (left, top) = (((n - s.w) / 2) as usize, ((n - s.h) / 2) as usize);
+    let mut rgba = vec![0; (n * n * 4) as usize];
+    for (y, row) in s.rgba.chunks_exact(s.w as usize * 4).enumerate() {
+        let at = ((y + top) * n as usize + left) * 4;
+        rgba[at..at + row.len()].copy_from_slice(row);
+    }
+    Bitmap { w: n, h: n, rgba }
+}
+
 /// The bitmap as a file: "png", "jpg", "bmp", "gif", "tif", "webp", "tga" or "ico"
 /// (an icon at most 256 pixels square, scaled down if need be). JPEG
-/// takes `quality` (1..100) and, having no transparency, goes onto white.
-pub fn encode(b: &Bitmap, format: &str, quality: u8) -> Result<Vec<u8>, String> {
+/// takes `quality` (1..100) and, having no transparency, goes onto white. PNG, JPEG, TIFF
+/// and BMP say how many pixels make an inch (`dpi`); PNG, JPEG and TIFF can be in greys.
+pub fn encode(b: &Bitmap, format: &str, quality: u8, dpi: f64, grey: bool) -> Result<Vec<u8>, String> {
+    use image::ExtendedColorType as T;
     use image::ImageEncoder;
     let mut out = std::io::Cursor::new(Vec::new());
-    let rgba = image::RgbaImage::from_raw(b.w, b.h, b.rgba.clone()).ok_or("bad bitmap")?;
-    let flat = || {
-        // Transparent pixels over white.
-        let mut rgb = Vec::with_capacity((b.w * b.h * 3) as usize);
-        for p in b.rgba.chunks(4) {
-            let a = p[3] as u32;
-            rgb.extend((0..3).map(|c| ((p[c] as u32 * a + 255 * (255 - a)) / 255) as u8));
+    let (w, h) = (b.w, b.h);
+    if b.rgba.len() != w as usize * h as usize * 4 {
+        return Err("bad bitmap".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let clear = b.rgba.chunks(4).any(|p| p[3] < 255);
+    let luma = |p: &[u8]| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8;
+    // Transparent pixels over white.
+    let flat = || -> Vec<u8> {
+        b.rgba.chunks(4).flat_map(|p| [0, 1, 2].map(|c| ((p[c] as u32 * p[3] as u32 + 255 * (255 - p[3] as u32)) / 255) as u8)).collect()
+    };
+    // What the file holds: no transparency channel where nothing is see-through.
+    let samples = |clear: bool| -> (Vec<u8>, T) {
+        match (grey, clear) {
+            (true, true) => (b.rgba.chunks(4).flat_map(|p| [luma(p), p[3]]).collect(), T::La8),
+            (true, false) => (flat().chunks(3).map(luma).collect(), T::L8),
+            (false, true) => (b.rgba.clone(), T::Rgba8),
+            (false, false) => (flat(), T::Rgb8),
         }
-        rgb
     };
     match format {
-        "jpg" | "jpeg" => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100)).write_image(&flat(), b.w, b.h, image::ExtendedColorType::Rgb8),
-        "bmp" => image::codecs::bmp::BmpEncoder::new(&mut out).write_image(&rgba, b.w, b.h, image::ExtendedColorType::Rgba8),
-        "gif" => {
-            let mut e = image::codecs::gif::GifEncoder::new(&mut out);
-            e.encode(&rgba, b.w, b.h, image::ExtendedColorType::Rgba8)
+        "jpg" | "jpeg" => {
+            let mut e = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+            e.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(dpi.round().clamp(1.0, 65535.0) as u16));
+            let (data, t) = samples(false);
+            e.write_image(&data, w, h, t).map_err(|e| text(&e))?;
         }
-        "tif" | "tiff" => image::codecs::tiff::TiffEncoder::new(&mut out).write_image(&rgba, b.w, b.h, image::ExtendedColorType::Rgba8),
-        "tga" => image::codecs::tga::TgaEncoder::new(&mut out).write_image(&rgba, b.w, b.h, image::ExtendedColorType::Rgba8),
+        "bmp" => {
+            let (data, t) = samples(clear);
+            // Windows bitmaps in greys are written in colour, which every program reads.
+            let (data, t) = match t {
+                T::L8 => (data.iter().flat_map(|&v| [v; 3]).collect(), T::Rgb8),
+                T::La8 => (data.chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(), T::Rgba8),
+                t => (data, t),
+            };
+            image::codecs::bmp::BmpEncoder::new(&mut out).write_image(&data, w, h, t).map_err(|e| text(&e))?;
+            // Pixels per metre, in the header.
+            let per_m = ((dpi / 0.0254).round() as u32).to_le_bytes();
+            if let Some(head) = out.get_mut().get_mut(38..46) {
+                head[..4].copy_from_slice(&per_m);
+                head[4..].copy_from_slice(&per_m);
+            }
+        }
+        "gif" => image::codecs::gif::GifEncoder::new(&mut out).encode(&b.rgba, w, h, T::Rgba8).map_err(|e| text(&e))?,
+        "tif" | "tiff" => {
+            let (data, t) = samples(clear);
+            let (data, t) = if t == T::La8 { (b.rgba.chunks(4).flat_map(|p| [luma(p), luma(p), luma(p), p[3]]).collect(), T::Rgba8) } else { (data, t) };
+            return tiff_file(w, h, &data, dpi, t.channel_count());
+        }
+        // Packed, its runs go over the ends of rows, which many programs cannot read.
+        "tga" => image::codecs::tga::TgaEncoder::new(&mut out).disable_rle().write_image(&b.rgba, w, h, T::Rgba8).map_err(|e| text(&e))?,
         "ico" => {
-            let k = (256.0 / b.w.max(b.h) as f64).min(1.0);
-            let s = if k < 1.0 { resample(b, ((b.w as f64 * k).round() as u32).max(1), ((b.h as f64 * k).round() as u32).max(1), true) } else { b.clone() };
-            image::codecs::ico::IcoEncoder::new(&mut out).write_image(&s.rgba, s.w, s.h, image::ExtendedColorType::Rgba8)
+            let s = icon(b);
+            image::codecs::ico::IcoEncoder::new(&mut out).write_image(&s.rgba, s.w, s.h, T::Rgba8).map_err(|e| text(&e))?
         }
-        "webp" => image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&rgba, b.w, b.h, image::ExtendedColorType::Rgba8),
-        _ => image::codecs::png::PngEncoder::new(&mut out).write_image(&rgba, b.w, b.h, image::ExtendedColorType::Rgba8),
+        "webp" => image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&b.rgba, w, h, T::Rgba8).map_err(|e| text(&e))?,
+        _ => {
+            let (data, t) = samples(clear);
+            let mut e = png::Encoder::new(&mut out, w, h);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_color(match t {
+                T::L8 => png::ColorType::Grayscale,
+                T::La8 => png::ColorType::GrayscaleAlpha,
+                T::Rgb8 => png::ColorType::Rgb,
+                _ => png::ColorType::Rgba,
+            });
+            e.set_pixel_dims(Some(png_dims(dpi)));
+            e.write_header().and_then(|mut wr| wr.write_image_data(&data)).map_err(|e| text(&e))?;
+        }
     }
-    .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+fn png_dims(dpi: f64) -> png::PixelDimensions {
+    let n = (dpi / 0.0254).round() as u32;
+    png::PixelDimensions { xppu: n, yppu: n, unit: png::Unit::Meter }
+}
+
+/// A TIFF (LZW, nothing lost) of 8-bit samples: 1 to a pixel is grey, 3 RGB, 4 RGB with transparency.
+fn tiff_file(w: u32, h: u32, data: &[u8], dpi: f64, samples: u8) -> Result<Vec<u8>, String> {
+    use tiff::encoder::colortype as c;
+    match samples {
+        1 => tiff_as::<c::Gray8>(w, h, data, dpi),
+        3 => tiff_as::<c::RGB8>(w, h, data, dpi),
+        _ => tiff_as::<c::RGBA8>(w, h, data, dpi),
+    }
+}
+
+/// A TIFF in ink: cyan, magenta, yellow and black of each pixel, 255 being solid.
+pub fn cmyk_tiff(w: u32, h: u32, cmyk: &[u8], dpi: f64) -> Result<Vec<u8>, String> {
+    tiff_as::<tiff::encoder::colortype::CMYK8>(w, h, cmyk, dpi)
+}
+
+fn tiff_as<C: tiff::encoder::colortype::ColorType<Inner = u8>>(w: u32, h: u32, data: &[u8], dpi: f64) -> Result<Vec<u8>, String> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let write = |out| -> tiff::TiffResult<()> {
+        let mut e = tiff::encoder::TiffEncoder::new(out)?.with_compression(tiff::encoder::Compression::Lzw);
+        let mut img = e.new_image::<C>(w, h)?;
+        img.resolution(tiff::tags::ResolutionUnit::Inch, tiff::encoder::Rational { n: (dpi * 100.0).round() as u32, d: 100 });
+        img.write_data(data)
+    };
+    write(&mut out).map_err(|e| e.to_string())?;
     Ok(out.into_inner())
 }
 
@@ -691,12 +781,13 @@ pub fn reduce(b: &Bitmap, colours: u32, dither: bool) -> (Vec<[u8; 3]>, Vec<u8>)
 }
 
 /// An 8-bit (indexed) PNG of at most `colours` colours, transparent where the bitmap is.
-pub fn encode_indexed_png(b: &Bitmap, colours: u32, dither: bool) -> Result<Vec<u8>, String> {
+pub fn encode_indexed_png(b: &Bitmap, colours: u32, dither: bool, dpi: f64) -> Result<Vec<u8>, String> {
     let (pal, idx) = reduce(b, colours, dither);
     let mut out = Vec::new();
     {
         let mut e = png::Encoder::new(&mut out, b.w, b.h);
         e.set_color(png::ColorType::Indexed);
+        e.set_pixel_dims(Some(png_dims(dpi)));
         e.set_depth(png::BitDepth::Eight);
         let mut plte: Vec<u8> = pal.iter().flatten().copied().collect();
         plte.extend([255, 255, 255]);
@@ -973,7 +1064,7 @@ mod tests {
         // 8-bit PNG: decodes back to at most the asked colours, transparency kept.
         let mut t = b.clone();
         t.rgba[3] = 0;
-        let png8 = encode_indexed_png(&t, 16, true).unwrap();
+        let png8 = encode_indexed_png(&t, 16, true, 300.0).unwrap();
         let back = Bitmap::decode(&png8).unwrap();
         assert_eq!((back.w, back.h, back.rgba[3]), (b.w, b.h, 0));
         let mut seen: Vec<[u8; 3]> = back.rgba.chunks(4).filter(|p| p[3] > 0).map(|p| [p[0], p[1], p[2]]).collect();
@@ -1002,12 +1093,23 @@ mod encode_tests {
     fn every_format_round_trips() {
         let b = Bitmap { w: 3, h: 2, rgba: [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0].repeat(2) };
         for f in ["png", "jpg", "bmp", "gif", "tif", "webp", "tga", "ico"] {
-            let bytes = encode(&b, f, 90).unwrap();
+            let bytes = encode(&b, f, 90, 300.0, false).unwrap();
             let back = Bitmap::decode(&bytes).unwrap_or_else(|e| panic!("{f}: {e}"));
-            assert_eq!((back.w, back.h), (3, 2), "{f}");
+            assert_eq!((back.w, back.h), (3, if f == "ico" { 3 } else { 2 }), "{f}");
         }
-        let jpg = Bitmap::decode(&encode(&b, "jpg", 95).unwrap()).unwrap();
+        let jpg = Bitmap::decode(&encode(&b, "jpg", 95, 72.0, false).unwrap()).unwrap();
         assert!(jpg.rgba[8] > 200 && jpg.rgba[9] > 200, "transparent became white");
+        // Greys, and the resolution said in the file.
+        let o = Bitmap { w: 2, h: 2, rgba: [200, 30, 10, 255].repeat(4) };
+        for f in ["png", "jpg", "bmp", "tif"] {
+            let p = Bitmap::decode(&encode(&o, f, 100, 300.0, true).unwrap()).unwrap().px(1, 1);
+            assert!(p[0] == p[1] && p[1] == p[2] && p[0].abs_diff(79) < 3 && p[3] == 255, "{f}: {p:?}");
+        }
+        let png = encode(&o, "png", 90, 300.0, false).unwrap();
+        let at = png.windows(4).position(|w| w == b"pHYs").unwrap();
+        assert_eq!(png[at + 4..at + 8], 11811u32.to_be_bytes(), "300 dpi in pixels per metre");
+        assert_eq!(encode(&o, "jpg", 90, 300.0, false).unwrap()[13..18], [1, 1, 44, 1, 44], "300 dots per inch");
+        assert!(cmyk_tiff(1, 1, &[0, 255, 0, 0], 300.0).unwrap().starts_with(b"II*\0"));
     }
 }
 

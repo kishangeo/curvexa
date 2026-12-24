@@ -294,11 +294,7 @@ impl Default for ViewState {
 impl App {
     pub fn run_action(&mut self, a: Action) {
         match a {
-            Action::New => {
-                if self.confirm_discard() {
-                    self.reset(curvexa_core::Document::default(), None);
-                }
-            }
+            Action::New => self.new_document(),
             Action::Open => self.open_dialog(),
             Action::Save => self.save(false),
             Action::SaveAs => self.save(true),

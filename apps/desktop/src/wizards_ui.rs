@@ -39,7 +39,7 @@ pub struct Timer {
 }
 
 /// Formats the File Converter writes.
-const CONVERT_TO: [&str; 7] = ["pdf", "svg", "png", "eps", "cdr", "cmx", "cvx"];
+const CONVERT_TO: [&str; 10] = ["pdf", "jpg", "png", "tif", "svg", "eps", "dxf", "cdr", "cmx", "cvx"];
 
 /// Converts every readable drawing in `src` into `dst` as `ext`; a one-line report.
 // Limitation: runs on the UI thread; a folder of large files freezes the window until done.
@@ -54,13 +54,8 @@ pub fn convert_folder(src: &std::path::Path, dst: &std::path::Path, ext: &str, d
         let out = dst.join(p.file_stem().unwrap_or_default()).with_extension(ext);
         let r = curvexa_io::load(&p).and_then(|(doc, _)| {
             let bytes = match ext {
-                "pdf" => curvexa_io::to_pdf(&doc),
-                "svg" => curvexa_io::to_svg(&doc, 0)?.into_bytes(),
-                "eps" => curvexa_io::ps::to_eps(&doc, 0, "Curvexa")?.into_bytes(),
-                "cdr" => curvexa_io::cdr_write::export(&doc, curvexa_io::cdr_write::DEFAULT_VERSION).0,
-                "cmx" => curvexa_io::cmx_write::export(&doc).0,
-                "png" => curvexa_render::render_page(&doc, 0, dpi)?.encode_png().map_err(|e| e.to_string())?,
-                _ => curvexa_io::save_cvx(&doc),
+                "cvx" => curvexa_io::save_cvx(&doc),
+                _ => crate::export_ui::convert(&doc, ext, dpi)?,
             };
             std::fs::write(&out, bytes).map_err(|e| e.to_string())
         });
@@ -280,10 +275,10 @@ impl App {
                     ui.selectable_value(&mut fmt, i, f.to_uppercase());
                 }
             });
-            if CONVERT_TO[fmt] == "png" {
+            if matches!(CONVERT_TO[fmt], "png" | "jpg" | "tif") {
                 ui.add(DragValue::new(&mut dpi).range(10.0..=1200.0).suffix(" dpi"));
             }
-            ui.weak(format!("Reads {}. PNG, SVG and EPS take page 1.", curvexa_io::LOADABLE.join(", ")));
+            ui.weak(format!("Reads {}. Pictures, SVG, EPS and DXF take page 1.", curvexa_io::LOADABLE.join(", ")));
             go = ui.add_enabled(from.is_some() && to.is_some(), egui::Button::new("Convert")).clicked();
         });
         if go {

@@ -2553,6 +2553,7 @@ impl<'a> Ctx<'a> {
             span.italic = f.italic();
             span.underline = f.underline().into();
             span.strikethrough = f.strikethrough().into();
+            span.position = f.position();
             weight = f.weight();
         }
         if let Some(b) = style.bold {
@@ -2568,6 +2569,9 @@ impl<'a> Ctx<'a> {
         }
         if let Some(t) = style.strikethrough {
             span.strikethrough = t.into();
+        }
+        if let Some(p) = style.position {
+            span.position = p;
         }
         if let Some(c) = style.char_shift {
             span.angle_deg = c.angle_deg;
@@ -2842,6 +2846,7 @@ impl<'a> Ctx<'a> {
                                 && last.outline == span.outline
                                 && last.angle_deg == span.angle_deg
                                 && last.offset_x_pct == span.offset_x_pct
+                                && last.position == span.position
                                 && last.baseline_shift_pt == span.baseline_shift_pt =>
                         {
                             last.text.push_str(&span.text)

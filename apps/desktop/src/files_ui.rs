@@ -1,53 +1,17 @@
-//! Files and pages: bitmap export with options, SVG and text import,
+//! Files and pages: SVG and text import,
 //! duplicate page, page background, page orientation, document properties,
-//! hyperlinks, templates, automatic backup and recovery, new windows, recent files
-//! and the Welcome screen.
+//! hyperlinks, templates, automatic backup and recovery, new windows and recent files.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::App;
 use curvexa_core::{Color, Command, Fill, Geometry, Shape};
-use curvexa_trace::bitmap::{self, Bitmap};
 use eframe::egui::{self};
-use crate::ui_style::{DragValue, Slider};
-use kurbo::{Affine, Rect};
+use crate::ui_style::DragValue;
+use kurbo::Affine;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub struct BitmapExport {
-    format: &'static str,
-    dpi: f64,
-    transparent: bool,
-    quality: u8,
-    selection: bool,
-    /// Also an HTML page showing the picture, with hotspots on linked objects.
-    html: bool,
-    /// PNG and GIF: at most this many colours (0 = full colour), dithered or not.
-    colours: u32,
-    dither: bool,
-}
-
-/// CorelDRAW 2018's bitmap export presets (Custom Data\Export): name, format, colours (0 = full), dither, JPEG quality.
-const EXPORT_PRESETS: &[(&str, &str, u32, bool, u8)] = &[
-    ("PNG 24-bit", "png", 0, false, 90),
-    ("PNG 8-bit 256 dithered", "png", 256, true, 90),
-    ("PNG 8-bit 256 no dither", "png", 256, false, 90),
-    ("PNG 8-bit 128 dithered", "png", 128, true, 90),
-    ("PNG 8-bit 128 no dither", "png", 128, false, 90),
-    ("PNG 8-bit 64 dithered", "png", 64, true, 90),
-    ("PNG 8-bit 64 no dither", "png", 64, false, 90),
-    ("GIF 256 dithered", "gif", 256, true, 90),
-    ("GIF 256 no dither", "gif", 256, false, 90),
-    ("GIF 128 dithered", "gif", 128, true, 90),
-    ("GIF 128 no dither", "gif", 128, false, 90),
-    ("GIF 64 dithered", "gif", 64, true, 90),
-    ("GIF 64 no dither", "gif", 64, false, 90),
-    ("High quality JPEG", "jpg", 0, false, 80),
-    ("Medium quality JPEG", "jpg", 0, false, 50),
-    ("Low quality JPEG", "jpg", 0, false, 20),
-];
-
 pub struct FilesState {
-    pub export: Option<BitmapExport>,
     pub info: bool,
     pub background: Option<Color>,
     /// The Hyperlink window: address and alternative text.
@@ -65,11 +29,11 @@ pub struct FilesState {
 
 impl Default for FilesState {
     fn default() -> Self {
-        FilesState { export: None, info: false, background: None, link: None, templates: None, template_name: None, last_backup: None, recover: None, checked: false, welcome: false }
+        FilesState { info: false, background: None, link: None, templates: None, template_name: None, last_backup: None, recover: None, checked: false, welcome: false }
     }
 }
 
-fn app_dir(sub: &str) -> Option<PathBuf> {
+pub fn app_dir(sub: &str) -> Option<PathBuf> {
     Some(curvexa_core::dirs::config()?.join(sub))
 }
 
@@ -146,7 +110,7 @@ impl FilesState {
 }
 
 /// How many drawings File > Open Recent remembers.
-const RECENT: usize = 10;
+const RECENT: usize = 12;
 
 /// The drawings opened or saved lately, newest first, from `list` (one path a line).
 fn parse_recent(list: &str) -> Vec<PathBuf> {
@@ -176,23 +140,13 @@ pub fn remember(p: &std::path::Path) {
     let _ = std::fs::write(f, list.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
 }
 
-/// Whether the Welcome screen shows at start-up (Tools > Options can't turn it off; its own box can).
-pub fn welcome_at_start() -> bool {
-    app_dir("no-welcome").is_none_or(|f| !f.exists())
-}
-
-fn set_welcome_at_start(on: bool) {
-    let Some(f) = app_dir("no-welcome") else { return };
-    if on {
-        let _ = std::fs::remove_file(f);
-    } else {
-        let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
-        let _ = std::fs::write(f, "");
-    }
+/// Whether settings are the user's: screenshot, random-use and test runs start from the defaults.
+pub fn own_settings() -> bool {
+    std::env::var_os("CURVEXA_SHOT").is_none() && std::env::var_os("CURVEXA_CHECK").is_none() && !cfg!(test)
 }
 
 /// A recent drawing's name for a menu: file name, then its folder.
-fn recent_label(p: &std::path::Path) -> (String, String) {
+pub fn recent_label(p: &std::path::Path) -> (String, String) {
     let name = p.file_name().map_or("?".into(), |n| n.to_string_lossy().into_owned());
     (name, p.parent().map(|d| d.display().to_string()).unwrap_or_default())
 }
@@ -201,7 +155,7 @@ fn recent_label(p: &std::path::Path) -> (String, String) {
 const BACKGROUND_FIELD: &str = "Page background";
 
 impl App {
-    fn show_templates(&mut self) {
+    pub fn show_templates(&mut self) {
         let found = app_dir("templates").and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cvx")).collect()).unwrap_or_default();
         self.files.templates = Some(found);
     }
@@ -221,59 +175,6 @@ impl App {
         });
     }
 
-    /// The Welcome screen: start a drawing, open one, or pick up a recent one.
-    fn welcome_window(&mut self, ctx: &egui::Context) {
-        if !self.files.welcome {
-            return;
-        }
-        let mut open = true;
-        let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
-        crate::ui_style::window("Welcome to Curvexa").open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
-            ui.weak(format!("Version {}", env!("CARGO_PKG_VERSION")));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("New Document").clicked() {
-                    act = Some(Box::new(|a: &mut App| a.files.welcome = false));
-                }
-                if ui.button("Open...").clicked() {
-                    act = Some(Box::new(|a: &mut App| a.open_dialog()));
-                }
-                if ui.button("New from Template...").clicked() {
-                    act = Some(Box::new(|a: &mut App| {
-                        a.files.welcome = false;
-                        a.show_templates();
-                    }));
-                }
-            });
-            ui.add_space(8.0);
-            ui.strong("Recent drawings");
-            let list = recent();
-            if list.is_empty() {
-                ui.weak("Drawings you open or save are listed here.");
-            }
-            for p in list {
-                let (name, folder) = recent_label(&p);
-                if ui.add(egui::Button::new(name).frame(false)).on_hover_text(&folder).clicked() {
-                    act = Some(Box::new(move |a: &mut App| a.open_path_bg(p)));
-                }
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.hyperlink_to("What's new", "https://curvexa.vercel.app/download#whats-new");
-                let mut on = welcome_at_start();
-                if ui.checkbox(&mut on, "Show at start-up").changed() {
-                    set_welcome_at_start(on);
-                }
-            });
-        });
-        if let Some(f) = act {
-            f(self);
-        }
-        if !open {
-            self.files.welcome = false;
-        }
-    }
-
     pub fn files_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("New Window").on_hover_text("Another Curvexa window, for another drawing").clicked() {
             if let Some(exe) = std::env::current_exe().ok().filter(|_| !curvexa_core::dirs::fenced()) {
@@ -288,13 +189,6 @@ impl App {
         }
         if ui.button("Document Properties...").clicked() {
             self.files.info = true;
-        }
-    }
-
-    /// File > Export As > Bitmap: the export with size, colours and quality.
-    pub fn export_bitmap_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Bitmap (JPEG, PNG, TIFF, BMP, GIF, WebP)...").clicked() {
-            self.files.export = Some(BitmapExport { format: "png", dpi: 300.0, transparent: false, quality: 90, selection: !self.sel.is_empty(), html: false, colours: 0, dither: true });
         }
     }
 
@@ -349,24 +243,6 @@ impl App {
         self.sel.clear();
     }
 
-    /// The pixels of the page (or the selection) at `dpi`, and the area they cover.
-    fn render_area(&self, dpi: f64, selection: bool, transparent: bool) -> Option<(Bitmap, Rect)> {
-        let doc = &self.engine.doc;
-        let pg = &doc.pages[self.page];
-        let (shapes, area): (Vec<Shape>, Rect) = if selection {
-            (self.sel.iter().filter_map(|&id| doc.find(id)).cloned().collect(), doc.bbox_of(&self.sel)?)
-        } else {
-            (pg.layers.iter().filter(|l| l.visible).flat_map(|l| l.shapes.iter().cloned()).collect(), Rect::new(0.0, 0.0, pg.width, pg.height))
-        };
-        let k = dpi / 72.0;
-        let (w, h) = ((area.width() * k).ceil() as u32, (area.height() * k).ceil() as u32);
-        if w == 0 || h == 0 || w as u64 * h as u64 > 200_000_000 {
-            return None;
-        }
-        let pm = crate::bitmaps_ui::rasterise(shapes, Affine::scale(k) * Affine::translate(-area.origin().to_vec2()), w, h, !transparent)?;
-        Some((Bitmap::decode(&pm.encode_png().ok()?).ok()?, area))
-    }
-
     fn numbering_window(&mut self, ctx: &egui::Context) {
         let Some(mut n) = self.extras.numbering.take() else { return };
         let (mut open, mut ok) = (true, false);
@@ -388,20 +264,6 @@ impl App {
         } else if open {
             self.extras.numbering = Some(n);
         }
-    }
-
-    /// File > Export For Office: the selection (or the page) as a 300 dpi PNG with a clear background.
-    pub fn export_for_office(&mut self) {
-        let Some((b, _)) = self.render_area(300.0, !self.sel.is_empty(), true) else {
-            self.status = "Nothing to export".into();
-            return;
-        };
-        let name = self.path.as_ref().and_then(|p| p.file_stem()).map_or("drawing".into(), |s| s.to_string_lossy().into_owned());
-        let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(format!("{name}.png")).save_file() else { return };
-        self.status = match std::fs::write(&p, b.png()) {
-            Ok(()) => format!("Exported {} for Office ({} x {} px, 300 dpi)", p.display(), b.w, b.h),
-            Err(e) => format!("Export failed: {e}"),
-        };
     }
 
     /// File > Send To: the drawing as a PDF in the user's Desktop or Documents folder.
@@ -426,97 +288,13 @@ impl App {
 
     pub fn files_windows(&mut self, ctx: &egui::Context) {
         self.numbering_window(ctx);
-        self.welcome_window(ctx);
+        self.welcome_windows(ctx);
         self.backup_tick(ctx);
-        self.export_window(ctx);
         self.info_window(ctx);
         self.background_window(ctx);
         self.link_window(ctx);
         self.template_windows(ctx);
         self.recover_window(ctx);
-    }
-
-    fn export_window(&mut self, ctx: &egui::Context) {
-        let Some(mut e) = self.files.export.take() else { return };
-        let (mut open, mut go) = (true, false);
-        crate::ui_style::window("Export Bitmap").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            ui.menu_button("Presets", |ui| {
-                for &(name, f, n, d, q) in EXPORT_PRESETS {
-                    if ui.button(name).clicked() {
-                        (e.format, e.colours, e.dither, e.quality) = (f, n, d, q);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                for f in ["png", "jpg", "tif", "bmp", "gif", "webp", "tga", "ico"] {
-                    ui.selectable_value(&mut e.format, f, f.to_uppercase());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Resolution");
-                ui.add(DragValue::new(&mut e.dpi).range(10.0..=2400.0).suffix(" dpi"));
-                for d in [72.0, 150.0, 300.0, 600.0] {
-                    if ui.small_button(format!("{d}")).clicked() {
-                        e.dpi = d;
-                    }
-                }
-            });
-            ui.add_enabled(e.format != "jpg", egui::Checkbox::new(&mut e.transparent, "Transparent background"));
-            if e.format == "jpg" {
-                ui.add(Slider::new(&mut e.quality, 10..=100).text("JPEG quality"));
-            }
-            if matches!(e.format, "png" | "gif") {
-                ui.horizontal(|ui| {
-                    let mut eight = e.colours > 0 || e.format == "gif";
-                    ui.add_enabled(e.format == "png", egui::Checkbox::new(&mut eight, "8-bit (paletted)"));
-                    if eight && e.colours == 0 {
-                        e.colours = 256;
-                    } else if !eight {
-                        e.colours = 0;
-                    }
-                    if e.colours > 0 {
-                        ui.add(DragValue::new(&mut e.colours).range(2..=256).suffix(" colours"));
-                        ui.checkbox(&mut e.dither, "Dither");
-                    }
-                });
-            }
-            ui.add_enabled(!self.sel.is_empty(), egui::Checkbox::new(&mut e.selection, "Selected objects only"));
-            ui.checkbox(&mut e.html, "Also an HTML page with hotspots").on_hover_text("A web page showing the picture, where linked objects are clickable (with their alternative text)");
-            go = ui.button("Export...").clicked();
-        });
-        if go {
-            match self.render_area(e.dpi, e.selection && !self.sel.is_empty(), e.transparent && e.format != "jpg") {
-                Some((b, area)) => {
-                    if let Some(p) = rfd::FileDialog::new().add_filter(e.format.to_uppercase(), &[e.format]).set_file_name(format!("export.{}", e.format)).save_file() {
-                        let bytes = match (e.format, e.colours) {
-                            ("png", n) if n > 0 => bitmap::encode_indexed_png(&b, n, e.dither),
-                            ("gif", n) if n > 0 => bitmap::encode(&bitmap::reduced(&b, n, e.dither), "gif", 90),
-                            _ => bitmap::encode(&b, e.format, e.quality),
-                        };
-                        match bytes.and_then(|bytes| std::fs::write(&p, bytes).map_err(|x| x.to_string())) {
-                            Ok(()) => {
-                                self.status = format!("Exported {} ({} × {} px)", p.display(), b.w, b.h);
-                                if e.html {
-                                    let img = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                                    let html = curvexa_io::web::image_map_html(&self.engine.doc, self.page, &img, area, e.dpi / 72.0);
-                                    let hp = p.with_extension("html");
-                                    match std::fs::write(&hp, html) {
-                                        Ok(()) => self.status.push_str(&format!(" and {}", hp.display())),
-                                        Err(x) => self.status = format!("HTML page not written: {x}"),
-                                    }
-                                }
-                            }
-                            Err(x) => self.status = format!("Export failed: {x}"),
-                        }
-                    }
-                    open = false;
-                }
-                None => self.status = "Nothing to export, or too large at that resolution".into(),
-            }
-        }
-        if open {
-            self.files.export = Some(e);
-        }
     }
 
     fn info_window(&mut self, ctx: &egui::Context) {
@@ -804,7 +582,6 @@ mod backup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MM;
     use curvexa_core::Stroke;
 
     #[test]
@@ -821,23 +598,6 @@ mod tests {
         assert_eq!(d.pages[1].layers[1].shapes.len(), 1);
         assert_ne!(d.pages[1].layers[1].shapes[0].id, d.pages[0].layers[1].shapes[0].id);
         assert_eq!(app.page, 1);
-    }
-
-    #[test]
-    fn bitmap_export_area() {
-        let mut app = App::default();
-        let mut s = Shape::new(Geometry::Rect { w: 72.0, h: 72.0, radius: 0.0 }, Affine::translate((72.0, 72.0)));
-        s.fill = Fill::Solid(Color::BLACK);
-        s.stroke = None;
-        let id = app.apply(Command::AddShape { page: 0, layer: 0, shape: s })[0];
-        app.sel = vec![id];
-        let (b, area) = app.render_area(100.0, true, true).unwrap();
-        assert_eq!((b.w, b.h), (100, 100));
-        assert_eq!(area, Rect::new(72.0, 72.0, 144.0, 144.0));
-        let (page, _) = app.render_area(72.0, false, false).unwrap();
-        assert_eq!((page.w, page.h), (596, 842), "A4 at 72 dpi");
-        assert_eq!(page.rgba[3], 255, "white background");
-        let _ = MM;
     }
 }
 

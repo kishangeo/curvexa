@@ -41,6 +41,8 @@ mod objects_ui;
 mod shapes_ui;
 mod text_ui;
 mod files_ui;
+mod export_ui;
+mod welcome_ui;
 mod library_ui;
 mod colour;
 mod fill_ui;
@@ -130,21 +132,6 @@ fn has_portal() -> bool {
     std::env::split_paths(&dirs).any(|d| d.join("dbus-1/services/org.freedesktop.portal.Desktop.service").exists())
 }
 
-/// What File > Export offers: (file type shown in the dialog, extension).
-const EXPORT_FORMATS: [(&str, &str); 11] = [
-    ("PDF document (all pages)", "pdf"),
-    ("PNG image (page, 300 dpi)", "png"),
-    ("SVG drawing (page)", "svg"),
-    ("CDR drawing", "cdr"),
-    ("CMX exchange", "cmx"),
-    ("EPS (page)", "eps"),
-    ("Adobe Illustrator (PDF-compatible)", "ai"),
-    ("AutoCAD DXF (page)", "dxf"),
-    ("HPGL / PLT for cutters (page)", "plt"),
-    ("3D objects (OBJ)", "obj"),
-    ("Flash SWF (page)", "swf"),
-];
-
 fn main() -> eframe::Result {
     // Hundreds of font files take a while to look through: start now, so the first text or
     // font list waits less for them.
@@ -185,7 +172,7 @@ fn main() -> eframe::Result {
             } else {
                 // Screenshots show it only when asked for (CURVEXA_SHOT_OPEN=welcome).
                 let shot = std::env::var_os("CURVEXA_SHOT").is_some();
-                app.files.welcome = if shot { std::env::var("CURVEXA_SHOT_OPEN").is_ok_and(|v| v == "welcome") } else { files_ui::welcome_at_start() };
+                app.files.welcome = if shot { std::env::var("CURVEXA_SHOT_OPEN").is_ok_and(|v| v == "welcome") } else { welcome_ui::at_start() };
             }
             if cfg!(target_os = "linux") && !has_zenity() && !has_portal() {
                 app.status = "This system has no file dialogs for Open and Save: install zenity".into();
@@ -331,6 +318,8 @@ pub struct App {
     pub shapes: shapes_ui::ShapesState,
     pub text_tools: text_ui::TextTools,
     pub files: files_ui::FilesState,
+    pub export: export_ui::ExportState,
+    pub welcome: welcome_ui::WelcomeState,
     pub sorter: pages_ui::Sorter,
     /// The canvas's size on screen (for the Zoom tool's box).
     pub canvas_size: egui::Vec2,
@@ -428,6 +417,8 @@ impl Default for App {
             shapes: Default::default(),
             text_tools: Default::default(),
             files: Default::default(),
+            export: Default::default(),
+            welcome: Default::default(),
             sorter: Default::default(),
             canvas_size: egui::Vec2::new(800.0, 600.0),
             prev_tool: None,
@@ -859,6 +850,7 @@ impl App {
             updates: old.updates,
             scripting: old.scripting,
             files: old.files.kept(),
+            export: old.export.kept(),
             iso_grid: old.iso_grid,
             persp: old.persp.clone(),
             colour: old.colour,
@@ -1931,72 +1923,6 @@ impl App {
         self.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |s| s.to_string_lossy().into_owned())
     }
 
-    /// File > Export (Ctrl+E): one save dialog offering every format; the chosen file type
-    /// (or the extension typed) decides the format.
-    pub fn export_any(&mut self) {
-        let mut d = rfd::FileDialog::new().set_file_name(format!("{}.pdf", self.export_name()));
-        for (name, ext) in EXPORT_FORMATS {
-            d = d.add_filter(name, &[ext]);
-        }
-        let Some(p) = d.save_file() else { return };
-        // A name without an ending is a PDF; a wrong ending is explained below.
-        let p = if p.extension().is_some() { Ok(p) } else { with_ending(p, &[], "pdf") };
-        let p = match p {
-            Ok(p) => p,
-            Err(e) => return self.status = e,
-        };
-        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        match ext.as_str() {
-            "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" | "webp" => self.status = "For JPEG, TIFF, BMP, GIF or WebP use File > Export As > Bitmap..., which asks for size and quality".into(),
-            e if EXPORT_FORMATS.iter().any(|f| f.1 == e) => self.export_to(e, p),
-            _ => self.status = format!("Curvexa cannot export .{ext} files; choose a type from the list"),
-        }
-    }
-
-    fn export(&mut self, ext: &str) {
-        let Some(p) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(format!("{}.{ext}", self.export_name())).save_file()
-        else {
-            return;
-        };
-        match with_ending(p, &[ext], ext) {
-            Ok(p) => self.export_to(ext, p),
-            Err(e) => self.status = e,
-        }
-    }
-
-    fn export_to(&mut self, ext: &str, p: PathBuf) {
-        let doc = &self.engine.doc;
-        let res = match ext {
-            // Limitation: fixed 300 dpi; add an export dialog with dpi and page range.
-            "png" => curvexa_render::render_page(doc, self.page, 300.0).and_then(|pm| pm.save_png(&p).map_err(|e| e.to_string())),
-            "svg" => curvexa_io::to_svg(doc, self.page).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())),
-            "eps" => curvexa_io::ps::to_eps(doc, self.page, "Curvexa").and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())),
-            "ai" => std::fs::write(&p, curvexa_io::to_pdf(doc)).map_err(|e| e.to_string()),
-            "dxf" => curvexa_io::dxf::to_dxf(doc, self.page, curvexa_io::dxf::DEFAULT_VERSION).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())),
-            "obj" => curvexa_core::revolve::to_obj(&doc.pages[self.page]).ok_or_else(|| "this page has no 3D objects (revolves or extrusions)".to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())),
-            "swf" => curvexa_io::web::to_swf(doc, self.page).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())),
-            "plt" => curvexa_io::hpgl::to_hpgl(doc, self.page).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())),
-            "cdr" => {
-                let (bytes, report) = curvexa_io::cdr_write::export(doc, curvexa_io::cdr_write::DEFAULT_VERSION);
-                std::fs::write(&p, bytes).map(|()| report.summary()).map_err(|e| e.to_string()).map(|note| {
-                    self.status = note;
-                })
-            }
-            "cmx" => {
-                let (bytes, report) = curvexa_io::cmx_write::export(doc);
-                std::fs::write(&p, bytes).map(|()| report.summary()).map_err(|e| e.to_string()).map(|note| {
-                    self.status = note;
-                })
-            }
-            _ => std::fs::write(&p, curvexa_io::to_pdf(doc)).map_err(|e| e.to_string()),
-        };
-        self.status = match res {
-            Ok(()) if ext == "cdr" || ext == "cmx" => format!("Exported {} ({})", p.display(), self.status),
-            Ok(()) => format!("Exported {}", p.display()),
-            Err(e) => format!("Export failed: {e}"),
-        };
-    }
-
     fn delete_selection(&mut self) {
         if !self.sel.is_empty() {
             let cmd = self.each(|id| Command::DeleteShape { id });
@@ -2046,7 +1972,8 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.fill_dialog_open() {
+        // An open list, menu or dialog has the keys: Escape shuts it and leaves the selection alone.
+        if ctx.egui_wants_keyboard_input() || self.fill_dialog_open() || self.export.open || self.welcome.asking() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let cmd = Modifiers::COMMAND;
@@ -2131,7 +2058,7 @@ impl App {
         if pressed(Modifiers::NONE, Key::Enter) {
             self.finish_pen(false);
         }
-        if pressed(Modifiers::NONE, Key::Escape) {
+        if !self.files.welcome && pressed(Modifiers::NONE, Key::Escape) {
             if self.edit.copy_from.is_some() || self.edit.three.is_some() || self.shaping.copy_effect {
                 (self.edit.copy_from, self.edit.three, self.shaping.copy_effect) = (None, None, false);
                 self.status.clear();
@@ -2206,8 +2133,8 @@ impl App {
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| tall(ui, |ui| {
-                if ui.button(&*crate::ui_style::keys("New        Ctrl+N")).clicked() && self.confirm_discard() {
-                    self.reset(Document::default(), None);
+                if ui.button(&*crate::ui_style::keys("New...     Ctrl+N")).clicked() {
+                    self.new_document();
                 }
                 if ui.button(&*crate::ui_style::keys("Open...    Ctrl+O")).clicked() {
                     self.open_dialog();
@@ -2226,17 +2153,12 @@ impl App {
                 if ui.button(&*crate::ui_style::keys("Import...  Ctrl+I")).clicked() {
                     self.import_dialog();
                 }
-                if ui.button(&*crate::ui_style::keys("Export...  Ctrl+E")).on_hover_text(if cfg!(windows) { "PDF, PNG, SVG, EPS, AI, DXF, CDR and more: pick the type in the save dialog" } else { "PDF, PNG, SVG, EPS, AI, DXF, CDR and more: the ending you type (.png, .svg) decides the type" }).clicked() {
+                if ui.button(&*crate::ui_style::keys("Export...  Ctrl+E")).on_hover_text("PDF, JPEG, PNG, TIFF, SVG, EPS, CDR and more: the selected objects, this page or all pages, with quality settings and a preview").clicked() {
                     self.export_any();
                 }
                 ui.menu_button("Export As", |ui| {
-                    for (label, ext) in [("PDF (all pages)...", "pdf"), ("PNG (page, 300 dpi)...", "png"), ("SVG (page)...", "svg"), ("CDR (version 14 and later)...", "cdr"), ("CMX (exchange)...", "cmx"), ("EPS (page)...", "eps"), ("Illustrator AI (PDF-compatible)...", "ai"), ("DXF (page, AutoCAD 2000)...", "dxf"), ("PLT / HPGL for cutters (page)...", "plt"), ("3D objects (OBJ)...", "obj"), ("Flash (SWF, page)...", "swf")] {
-                        if ui.button(label).clicked() {
-                            self.export(ext);
-                        }
-                    }
+                    self.export_as_menu(ui);
                     ui.separator();
-                    self.export_bitmap_menu(ui);
                     if ui.button("For Office (transparent PNG)...").on_hover_text("A 300 dpi PNG with a clear background (the selection, or the page), as Word and PowerPoint place it best").clicked() {
                         self.export_for_office();
                     }
@@ -2699,6 +2621,9 @@ impl App {
             ui.menu_button("Help", |ui| {
                 if ui.button(&*crate::ui_style::keys("Command Palette       Ctrl+Shift+P")).on_hover_text("Find any command, tool or window by typing part of its name").clicked() {
                     self.palette.show();
+                }
+                if ui.button("Welcome Screen").on_hover_text("New drawings, templates and the recent ones").clicked() {
+                    self.files.welcome = true;
                 }
                 if ui.button("Keyboard Shortcuts...").clicked() {
                     self.view.keys_window = true;
@@ -3830,6 +3755,10 @@ impl eframe::App for App {
                 }
                 self.close_when_back = Some(std::time::Instant::now());
                 ctx.request_repaint();
+            } else if self.exporting() && !self.updates.closing {
+                // The files would be lost half-way.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.status = "Still exporting: close Curvexa when it is done".into();
             } else if self.updates.closing || self.confirm_discard() {
                 // A normal close: no recovery needed next time.
                 files_ui::closing();
@@ -3850,7 +3779,7 @@ impl eframe::App for App {
             if let Some(id) = std::env::var("CURVEXA_SHOT_SELECT").ok().and_then(|v| v.parse().ok()) {
                 self.sel = vec![id];
             }
-            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates opens that window.
+            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates|export|new opens that window.
             if let Some(t) = std::env::var("CURVEXA_SHOT_TOOL").ok().and_then(|v| TOOLS.iter().find(|t| t.1.eq_ignore_ascii_case(&v))) {
                 self.set_tool(t.0);
             }
@@ -3858,6 +3787,8 @@ impl eframe::App for App {
                 Ok("fill") => self.open_fill_dialog(),
                 Ok("pen") => self.open_pen_dialog(),
                 Ok("updates") => self.check_for_updates(),
+                Ok("export") => self.export_any(),
+                Ok("new") => self.new_document(),
                 _ => {}
             }
         }
@@ -3943,6 +3874,7 @@ impl eframe::App for App {
         self.transformations_window(&ctx);
         self.text_windows(&ctx);
         self.files_windows(&ctx);
+        self.export_window(&ctx);
         self.library_windows(&ctx);
     }
 }

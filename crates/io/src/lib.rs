@@ -445,6 +445,67 @@ fn write_path(c: &mut Content, path: &BezPath) {
     }
 }
 
+/// The drawing with its bitmaps no finer than `max_dpi` where they are placed, for smaller files.
+// Limitation: bitmaps inside live effects (blends, envelopes, extrusions) keep their pixels.
+pub fn lighter(doc: &Document, max_dpi: f64) -> Document {
+    use curvexa_core::{Geometry, Shape};
+    use kurbo::Affine;
+    type Done = std::collections::HashMap<(*const u8, u32), std::sync::Arc<[u8]>>;
+    fn walk(s: &mut Shape, outer: Affine, max_dpi: f64, done: &mut Done) {
+        let at = outer * s.transform;
+        match &mut s.geometry {
+            Geometry::Group(v) => v.iter_mut().for_each(|k| walk(k, at, max_dpi, done)),
+            Geometry::Clip { contents, .. } => contents.iter_mut().for_each(|k| walk(k, at, max_dpi, done)),
+            Geometry::Image { w, png, .. } => {
+                let c = at.as_coeffs();
+                let want = (*w * c[0].hypot(c[1]) / 72.0 * max_dpi).round().max(1.0) as u32;
+                let Some((pw, ph)) = png_size(png).filter(|p| want < p.0) else { return };
+                if let Some(small) = done.get(&(png.as_ptr(), want)) {
+                    *png = small.clone();
+                    return;
+                }
+                let Ok(img) = image::load_from_memory(png) else { return };
+                let h = (ph as f64 * want as f64 / pw as f64).round().max(1.0) as u32;
+                let small = image::DynamicImage::ImageRgba8(image::imageops::resize(&img.to_rgba8(), want, h, image::imageops::FilterType::Triangle));
+                let small = if img.color().has_alpha() { small } else { small.to_rgb8().into() };
+                let mut out = std::io::Cursor::new(vec![]);
+                if small.write_to(&mut out, image::ImageFormat::Png).is_ok() && out.get_ref().len() < png.len() {
+                    let new: std::sync::Arc<[u8]> = out.into_inner().into();
+                    done.insert((png.as_ptr(), want), new.clone());
+                    *png = new;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut out, mut done) = (doc.clone(), Done::new());
+    for s in out.pages.iter_mut().flat_map(|p| &mut p.layers).chain(&mut out.master).flat_map(|l| &mut l.shapes) {
+        walk(s, Affine::IDENTITY, max_dpi, &mut done);
+    }
+    out
+}
+
+#[test]
+fn lighter_cuts_only_fine_bitmaps() {
+    use curvexa_core::{Geometry, Shape};
+    use kurbo::Affine;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([(x * 7 + y * 13) as u8, (x * y) as u8, y as u8])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let img = |k: f64| Shape::new(Geometry::Image { w: 72.0, h: 36.0, png: png.get_ref().clone().into() }, Affine::scale(k));
+    let mut doc = Document::default();
+    // 200 dpi as placed, and 50 dpi in a group scaled up.
+    doc.pages[0].layers[0].shapes = vec![img(1.0), Shape::new(Geometry::Group(vec![img(1.0)]), Affine::scale(4.0))];
+    let l = lighter(&doc, 100.0);
+    let size = |s: &Shape| match &s.geometry {
+        Geometry::Image { png, .. } => png_size(png).unwrap(),
+        _ => panic!(),
+    };
+    let s = &l.pages[0].layers[0].shapes;
+    assert_eq!(size(&s[0]), (100, 50));
+    let Geometry::Group(v) = &s[1].geometry else { panic!() };
+    assert_eq!(size(&v[0]), (200, 100));
+}
+
 /// The bitmap `png` as a PDF image (with its alpha), written once however often it is used.
 /// `placed` is its width on the page in points, for the resolution limit.
 fn embed_image(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std::collections::HashMap<*const u8, Ref>, png: &[u8], placed: f64, opts: &press::PressOptions, srgb_icc: Option<Ref>) -> Option<Ref> {

@@ -1954,7 +1954,9 @@ fn outl(v: Ver, id: u32, s: Option<&Stroke>) -> Vec<u8> {
             Vec::new(),
         ),
         Some(s) => {
-            let mut t = 0x02u16;
+            // Curvexa's patch: 4 for a dashed line, 2 for a solid one, as CorelDRAW 2018 saves
+            // them; with 2 it draws the dashes as a solid line.
+            let mut t = if s.dash.is_empty() { 0x02u16 } else { 0x04 };
             if s.scale_with_object {
                 t |= 0x20;
             }
@@ -2012,8 +2014,13 @@ fn outl(v: Ver, id: u32, s: Option<&Stroke>) -> Vec<u8> {
         .bytes(&SCREEN)
         .u16(dash.len() as u16);
     let dashes_at = o.len();
+    // Curvexa's patch: versions 14 and 15 hold the dashes (their count, then each) in a record of
+    // their own as well, the one CorelDRAW draws from.
+    let mut long = Buf::default();
+    long.u32(dash.len() as u32);
     for d in &dash {
         o.u16(*d);
+        long.u32(*d as u32);
     }
     // The count and ten dash slots fill 22 bytes; the two marker ids
     // follow (none), then 2 bytes we leave zero.
@@ -2030,7 +2037,7 @@ fn outl(v: Ver, id: u32, s: Option<&Stroke>) -> Vec<u8> {
     proper.resize(130, 0);
     let col = colour_props(v, color);
     if (14..=15).contains(&v.0) {
-        b.u32(5).u32(48).zeros(48);
+        b.u32(5).u32(48).bytes(&long.pad_to(48).done());
     }
     b.u32(3)
         .u32(4)
@@ -2786,10 +2793,12 @@ fn font_record(
     face: Option<&fonts::FaceRecord>,
 ) -> Vec<u8> {
     let mut b = Buf::default();
-    b.u16(id).u16(0).u32(flags);
+    b.u16(id).u16(font_charset(family)).u32(flags);
     let face = face.filter(|f| f.embedded && v.redirects());
     match face {
         Some(f) => b.bytes(&f.panose),
+        // Curvexa's patch: as a version 15 file names Symbol (a pictorial face).
+        None if font_charset(family) == 2 => b.bytes(&[5, 5, 1, 2, 1, 7, 6, 2, 5, 7]),
         _ => b.zeros(10),
     };
     if v.unicode() {
@@ -2806,6 +2815,13 @@ fn font_record(
             for u in f.postscript.encode_utf16().take(65) {
                 b.u16(u);
             }
+        } else if font_charset(family) == 2 {
+            // Curvexa's patch: without its set and script here the letters are drawn as boxes.
+            b.pad_to(86).u16(2);
+            for u in "Symbol".encode_utf16() {
+                b.u16(u);
+            }
+            b.pad_to(156).u32(1).u32(2);
         } else {
             b.pad_to(160).u32(2);
         }
@@ -3678,14 +3694,23 @@ fn object_style_json(
     let outline_part = match stroke {
         // The mitre limit in degrees, where the reader takes it (#384).
         Some(s) => format!(
-            r#"{{"width":"{}","color":"{}","miterLimit":"{}"}}"#,
+            r#"{{"width":"{}","color":"{}","miterLimit":"{}","dashDotSpec":"{}","endCaps":"{}","joinType":"{}"}}"#,
             if s.width <= Stroke::HAIRLINE + 1e-9 {
                 0
             } else {
                 units(s.width)
             },
             colour_spec(s.color),
-            Stroke::miter_angle_from_ratio(s.miter_ratio())
+            Stroke::miter_angle_from_ratio(s.miter_ratio()),
+            // Curvexa's patch: the dashes (their count, then each) and the line's ends and corners.
+            if s.dash.is_empty() {
+                "0".to_string()
+            } else {
+                let d = &s.dash[..s.dash.len().min(10)];
+                d.iter().fold(d.len().to_string(), |t, x| format!("{t},{}", x.round().max(0.0)))
+            },
+            s.cap as u8,
+            s.join as u8
         ),
         // As the files of versions 16 to 27 hold an object without an
         // outline: every member with width 0 and no `type`. TraceDraw
@@ -3722,7 +3747,36 @@ fn style_flags(sp: &TextSpan) -> u32 {
     if sp.strikethrough.is_on() {
         f |= 1 << 24;
     }
-    f
+    f | script_code(sp) << 27
+}
+
+/// Curvexa's patch: the character set of a font's letters, 2 for the symbol fonts. With 0
+/// CorelDRAW sets their letters in Arial, and the mu of a scale bar becomes an m.
+// ponytail: by name; the font file's cmap (3, 0) would find them all.
+fn font_charset(family: &str) -> u16 {
+    let f = family.to_ascii_lowercase();
+    let symbol = ["symbol", "mt extra", "marlett", "webdings", "zapf dingbats", "zapfdingbats"].contains(&f.as_str())
+        || f.starts_with("wingdings")
+        || f.starts_with("symbol ");
+    if symbol { 2 } else { 0 }
+}
+
+/// Curvexa's patch: 1 for superscript, 2 for subscript (see `text::script_position`).
+fn script_code(sp: &TextSpan) -> u32 {
+    use tracedraw_core::document::TextPosition as P;
+    match sp.position {
+        P::Normal => 0,
+        P::Superscript => 1,
+        P::Subscript => 2,
+    }
+}
+
+/// Curvexa's patch: a run's angle (millionths of a degree) and its shifts along and up
+/// (percent of the size).
+fn placement(sp: &TextSpan) -> [i32; 3] {
+    let pct = |v: f64| v.round().clamp(-10_000.0, 10_000.0) as i32;
+    let up = if sp.size_pt > 0.0 { sp.baseline_shift_pt / sp.size_pt * 100.0 } else { 0.0 };
+    [(sp.angle_deg.rem_euclid(360.0) * 1e6).round() as i32, pct(sp.offset_x_pct), pct(up)]
 }
 
 /// The weight `sp` is drawn at, in the steps of 100 the style codes
@@ -3761,8 +3815,9 @@ fn run_style_json(v: Ver, sp: &TextSpan, fill: Option<&Fill>, tech: &fonts::Face
         Some(c) => format!("{},", fill_json(&colour_spec(c))),
         None => String::new(),
     };
+    let [angle, along, up] = placement(sp);
     format!(
-        r#"{{"character":{{{}"angle":"0","outline":{},"RTL":{},"latin":{},"h_shift":"0","v_shift":"0","farEast":{}}}}}"#,
+        r#"{{"character":{{{}"angle":"{angle}","outline":{},"RTL":{},"latin":{},"h_shift":"{along}","v_shift":"{up}","farEast":{}}}}}"#,
         fill,
         character_outline_json(v, sp.outline.as_ref()),
         font_json(v, Some(sp), 178, tech),
@@ -3879,8 +3934,13 @@ fn font_json(v: Ver, sp: Option<&TextSpan>, charset: u32, tech: &fonts::FaceTech
         None => ("Arial".to_string(), 254000 * 24 / 72, 64, 0, 0, 0),
     };
     let axes = if v.0 >= 22 { r#","font_axes":"""# } else { "" };
+    let script = sp.map_or(0, script_code);
+    let charset = match (charset, sp) {
+        (0, Some(sp)) => u32::from(font_charset(&sp.font_family)),
+        (c, _) => c,
+    };
     format!(
-        r#"{{"overline":"0","effect":"0","version":"{version}","italic":"{italic}","weight":"{weight}","underline":"{underline}","charset":"{charset}","technology":"{technology}","size":"{size}","font":"{family}","script":"0","strikeout":"{strike}"{axes}}}"#
+        r#"{{"overline":"0","effect":"0","version":"{version}","italic":"{italic}","weight":"{weight}","underline":"{underline}","charset":"{charset}","technology":"{technology}","size":"{size}","font":"{family}","script":"{script}","strikeout":"{strike}"{axes}}}"#
     )
 }
 
@@ -3987,11 +4047,12 @@ fn full_text_style(
         .and_then(fill_colour)
         .map(colour_spec)
         .unwrap_or_else(|| BLACK_SPEC.to_string());
+    let [angle, along, up] = sp.map_or([0; 3], placement);
     format!(
         concat!(
             r#"{{"character":{{{fill},"#,
-            r#""angle":"0","outline":{outline},"#,
-            r#""RTL":{rtl},"latin":{latin},"h_shift":"0","v_shift":"0","farEast":{far}}},"frame":{{}},"#,
+            r#""angle":"{angle}","outline":{outline},"#,
+            r#""RTL":{rtl},"latin":{latin},"h_shift":"{along}","v_shift":"{up}","farEast":{far}}},"frame":{{}},"#,
             r#""paragraph":{{{frame_members}"interCharSpacing":"0","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"0","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"1000000","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"1000000","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
         ),
         tabs = tabs,
@@ -4003,6 +4064,9 @@ fn full_text_style(
         justify = justify_code(align),
         leading = (leading * 1_000_000.0).round() as i64,
         frame_members = frame_members,
+        angle = angle,
+        along = along,
+        up = up,
     )
 }
 
@@ -7019,30 +7083,43 @@ impl<'a> Writer<'a> {
             // italic code (0x80) and one of 8 with the bold code (0x1000)
             // and the red fill (#1139). Overrides of the font are written
             // in no version: no file of 7 to 15 shows them.
-            let by_look = n < 14;
+            // Curvexa's patch: so are 14 and 15 when a run has a font, a place or a script of its
+            // own; with a record per run CorelDRAW 2018 hung drawing such a text.
+            let by_look = n < 14
+                || runs.iter().any(|sp| {
+                    placement(sp) != [0; 3] || script_code(sp) != 0 || sp.font_family != runs[0].font_family
+                });
             let last_run = runs.len().saturating_sub(1);
             // (size, fill, style flags, letters) of each record, and each
             // run's record.
+            // Curvexa's patch: from 13 also the run's font and its placement.
+            let own_of = |w: &mut Self, sp: &TextSpan| {
+                if n >= 13 { (w.font_id(&sp.font_family), placement(sp)) } else { (base.font, [0; 3]) }
+            };
+            let mut owns: Vec<(u16, [i32; 3])> = Vec::new();
             let mut records: Vec<(i32, u32, u32, usize)> = Vec::new();
             let mut record_of_run: Vec<usize> = Vec::with_capacity(runs.len());
             if by_look {
                 records.push((base.size, base.fill, base.flags, 1));
+                owns.push((base.font, [0; 3]));
             }
             for (ri, sp) in runs.iter().enumerate() {
                 let look = format_of(self, sp);
-                let same = |r: &(i32, u32, u32, usize)| {
-                    (r.0, r.1, r.2) == (look.size, look.fill, look.flags)
+                let own = own_of(self, sp);
+                let same = |(r, o): (&(i32, u32, u32, usize), &(u16, [i32; 3]))| {
+                    (r.0, r.1, r.2) == (look.size, look.fill, look.flags) && *o == own
                 };
                 // The last run counts the paragraph's end too, as files
                 // count it.
                 let end = usize::from(!by_look && ri == last_run);
-                let index = match records.iter().position(same).filter(|_| by_look) {
+                let index = match records.iter().zip(&owns).position(same).filter(|_| by_look) {
                     Some(i) => i,
                     // A letter names its record in 7 bits: the runs past
                     // the 128th record take the first one's look.
                     None if records.len() > MAX_RUN_STYLES => 0,
                     None => {
                         records.push((look.size, look.fill, look.flags, 0));
+                        owns.push(own);
                         records.len() - 1
                     }
                 };
@@ -7052,8 +7129,15 @@ impl<'a> Writer<'a> {
                 record_of_run.push(index);
             }
             t.u32(records.len() as u32);
-            for (size, fill_id, style, letters) in &records {
+            for ((size, fill_id, style, letters), (font, place)) in records.iter().zip(&owns) {
                 let mut flags = 0u8;
+                // As a version 15 file holds a letter of another font: the font alone.
+                if *font != base.font {
+                    flags |= 0x01;
+                }
+                if *place != [0; 3] {
+                    flags |= 0x38;
+                }
                 if *style != base.flags {
                     flags |= 0x02;
                 }
@@ -7067,17 +7151,24 @@ impl<'a> Writer<'a> {
                 if n >= 8 {
                     t.u8(0);
                 }
+                if flags & 0x01 != 0 {
+                    let family = self.fonts.iter().find(|(id, _)| id == font).map_or("", |(_, f)| f.as_str());
+                    t.u16(*font).u16(font_charset(family));
+                }
                 if flags & 0x02 != 0 {
                     t.u32(*style);
                     // The face it names has its font record, as the file
                     // above lists Arial's italic and bold faces.
-                    let face = (base.font, *style & 0x3_ffff);
+                    let face = (*font, *style & 0x3_ffff);
                     if !self.run_faces.contains(&face) {
                         self.run_faces.push(face);
                     }
                 }
                 if flags & 0x04 != 0 {
                     t.i32(*size);
+                }
+                if flags & 0x38 != 0 {
+                    t.i32(place[0]).i32(place[1]).i32(place[2]);
                 }
                 if flags & 0x40 != 0 {
                     t.u32(*fill_id);

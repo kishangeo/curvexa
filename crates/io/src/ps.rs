@@ -244,10 +244,15 @@ fn ascii85(out: &mut String, data: &[u8]) {
 /// One page as Encapsulated PostScript (to place in other programs): the
 /// PostScript of that page with an EPSF header and no page-device request.
 pub fn to_eps(doc: &Document, page: usize, title: &str) -> Result<String, String> {
+    to_eps_at(doc, page, title, FLAT_DPI)
+}
+
+/// As [`to_eps`], see-through parts becoming pictures of `dpi`.
+pub fn to_eps_at(doc: &Document, page: usize, title: &str, dpi: f64) -> Result<String, String> {
     let composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;
     let pg = &composed;
     let one = Document { pages: vec![pg.clone()], ..doc.clone() };
-    let ps = to_ps(&one, title);
+    let ps = to_ps_at(&one, title, dpi);
     let ps = ps.replacen("%!PS-Adobe-3.0
 ", "%!PS-Adobe-3.0 EPSF-3.0
 ", 1);
@@ -263,6 +268,11 @@ pub fn to_eps(doc: &Document, page: usize, title: &str) -> Result<String, String
 // Limitation: those pictures are CMYK where every colour in them is ink, else RGB; spot inks in
 // them, and in fountains, print as process.
 pub fn to_ps(doc: &Document, title: &str) -> String {
+    to_ps_at(doc, title, FLAT_DPI)
+}
+
+/// As [`to_ps`], see-through parts becoming pictures of `dpi`.
+pub fn to_ps_at(doc: &Document, title: &str, flat_dpi: f64) -> String {
     let mut out = String::new();
     let (mw, mh) = doc.pages.iter().fold((0.0f64, 0.0f64), |(w, h), p| (w.max(p.width), h.max(p.height)));
     writeln!(out, "%!PS-Adobe-3.0\n%%Creator: Curvexa\n%%Title: {}\n%%Pages: {}\n%%BoundingBox: 0 0 {} {}\n%%HiResBoundingBox: 0 0 {mw:.4} {mh:.4}\n%%LanguageLevel: 3\n%%EndComments", title, doc.pages.len(), mw.ceil(), mh.ceil()).unwrap();
@@ -280,7 +290,7 @@ pub fn to_ps(doc: &Document, title: &str) -> String {
                 Flat::Whole(s) => (s, Color::cmyk(0.0, 0.0, 0.0, 0.0)),
                 Flat::Mixed(s, under) => (s, under),
                 Flat::Picture(area, clip) => {
-                    let dpi = FLAT_DPI.min(72.0 * (FLAT_PIXELS / area.area()).sqrt());
+                    let dpi = flat_dpi.min(72.0 * (FLAT_PIXELS / area.area()).sqrt());
                     let near: Vec<usize> = (0..=i).filter(|&k| curvexa_render::marked(&drawn[k]).overlaps(area)).collect();
                     let (ink, rgb) = near.iter().fold((false, false), |a, &k| (a.0 || used[k].0, a.1 || used[k].1));
                     let layers: Option<Vec<tiny_skia::Pixmap>> = if ink && !rgb {

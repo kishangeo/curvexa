@@ -179,6 +179,17 @@ pub(crate) fn is_non_latin_charset(charset: u8) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StyleFlags(pub u32);
 
+/// Curvexa's patch: the `script` code of a style (1 superscript, 2 subscript), as a version 20
+/// and a version 14 file saved with one letter of each hold it.
+fn script_position(code: u32) -> tracedraw_core::document::TextPosition {
+    use tracedraw_core::document::TextPosition as P;
+    match code {
+        1 => P::Superscript,
+        2 => P::Subscript,
+        _ => P::Normal,
+    }
+}
+
 impl StyleFlags {
     const BOLD_BITS: u32 = 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000 | 0x2_0000;
     const ITALIC_BITS: u32 = 0x2 | 0x8 | 0x20 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x8000 | 0x2_0000;
@@ -200,6 +211,10 @@ impl StyleFlags {
     }
     pub fn strikethrough(self) -> bool {
         (self.0 >> 24) & 0x7 != 0
+    }
+    /// Curvexa's patch: bits 27 and 28 raise (1) or lower (2) the letters.
+    pub fn position(self) -> tracedraw_core::document::TextPosition {
+        script_position((self.0 >> 27) & 0x3)
     }
 }
 
@@ -294,6 +309,8 @@ pub(crate) struct RunStyle {
     /// degrees counter-clockwise, horizontal shift and vertical shift in
     /// percent of the font size, up positive).
     pub char_shift: Option<CharShift>,
+    /// Version 16+ style strings: the font's `script` member (Curvexa's patch).
+    pub position: Option<tracedraw_core::document::TextPosition>,
     /// The font the style gives East Asian letters (the second script
     /// slot of a style table font entry, the `farEast` section of a
     /// version 16+ style string), when it is not the Latin one.
@@ -490,6 +507,7 @@ impl RunStyle {
             underline: self.underline.or(base.underline),
             strikethrough: self.strikethrough.or(base.strikethrough),
             char_shift: self.char_shift.or(base.char_shift),
+            position: self.position.or(base.position),
             // A style naming its own font sets it for every script; one
             // that only changes the size or the face keeps the base's
             // East Asian font at that size and face.
@@ -2213,6 +2231,28 @@ fn apply_style_key(s: &mut RunStyle, key: &str, value: &Json) {
         return;
     }
     if k.contains("overline") {
+        return;
+    }
+    // Curvexa's patch: raised and lowered letters, and letters moved (percent of the size) and
+    // turned (millionths of a degree). The `angle` of fills and outlines is read elsewhere.
+    if k == "script" {
+        if let Some(n) = value.num() {
+            s.position = Some(script_position(n as u32));
+        }
+        return;
+    }
+    if matches!(k.as_str(), "angle" | "h_shift" | "v_shift") {
+        if let Some(n) = value.num().filter(|n| n.is_finite()) {
+            let c = s.char_shift.get_or_insert_with(CharShift::default);
+            match k.as_str() {
+                "angle" => {
+                    let a = (n / 1_000_000.0).rem_euclid(360.0);
+                    c.angle_deg = if a > 180.0 { a - 360.0 } else { a };
+                }
+                "h_shift" => c.x_pct = n.clamp(-10_000.0, 10_000.0),
+                _ => c.y_pct = n.clamp(-10_000.0, 10_000.0),
+            }
+        }
         return;
     }
     if k.contains("weight") {

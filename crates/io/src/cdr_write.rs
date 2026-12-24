@@ -262,6 +262,18 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         cx.report.note("pattern, texture and mesh fills written as their pieces");
         return pieces(s, to_td, cx);
     };
+    // CorelDRAW has these letter settings for whole paragraphs only, or not at all: the look counts.
+    if let Geometry::Text { spans, .. } = &s.geometry
+        && spans.iter().any(|sp| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline)
+    {
+        cx.report.note("texts with letter spacing, stretched or overlined letters written as curves");
+        let mut parts = Shape::new(Geometry::Group(s.leaves().into_iter().map(|mut l| {
+            l.geometry = Geometry::Path(l.geometry.to_local_path());
+            l
+        }).collect()), Affine::IDENTITY);
+        (parts.opacity, parts.shadow, parts.blend) = (1.0, s.shadow.clone(), s.blend);
+        return convert(&parts, to_td, cx);
+    }
     // Every object gets a Y-up local space (geometry flipped, transform times
     // FLIP_Y), so no transform mirrors: CorelDRAW applies it to fills too.
     let kind = match &s.geometry {
@@ -387,6 +399,7 @@ fn pieces(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use curvexa_core::text::TextSpan;
 
     /// Blend modes survive, with and without transparency.
     #[test]
@@ -403,6 +416,62 @@ mod tests {
             let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
             let got: Vec<(Blend, f64)> = back.pages[0].layers[0].shapes.iter().map(|s| (s.blend, (s.opacity * 100.0).round() / 100.0)).collect();
             assert_eq!(got, [(Blend::Multiply, 0.8), (Blend::Screen, 0.8), (Blend::Difference, 1.0), (Blend::Normal, 0.5)], "v{version}");
+        }
+    }
+
+    /// What a letter in the middle of a text can differ in.
+    fn odd_letters() -> Vec<(&'static str, curvexa_core::text::TextSpan)> {
+        let m = || curvexa_core::text::TextSpan { text: "m".into(), ..Default::default() };
+        vec![
+            ("font", TextSpan { font: Some("Times New Roman".into()), ..m() }),
+            ("micro", TextSpan { font: Some("Symbol".into()), ..m() }),
+            ("size", TextSpan { size: Some(20.0), ..m() }),
+            ("bold", TextSpan { bold: true, ..m() }),
+            ("super", TextSpan { script: Script::Super, ..m() }),
+            ("sub", TextSpan { script: Script::Sub, ..m() }),
+            ("shift", TextSpan { shift: 4.0, ..m() }),
+            ("tracking", TextSpan { tracking: 0.3, ..m() }),
+            ("colour", TextSpan { color: Some(Color::cmyk(0.0, 1.0, 1.0, 0.0)), ..m() }),
+            ("angle", TextSpan { angle: 30.0, ..m() }),
+            ("width", TextSpan { hscale: 0.5, ..m() }),
+            ("offset", TextSpan { offset_x: 0.2, ..m() }),
+            ("underline", TextSpan { underline: true, ..m() }),
+            ("strike", TextSpan { strike: true, ..m() }),
+            ("overline", TextSpan { overline: true, ..m() }),
+        ]
+    }
+
+    /// Superscripts, a letter in another font (the mu of a scale bar) and the rest survive in
+    /// every version; what a file cannot hold goes out as curves, never as plain letters.
+    #[test]
+    fn letter_settings_round_trip() {
+        for version in versions() {
+            let mut lost = vec![];
+            for (name, odd) in odd_letters() {
+                let plain = |t: &str| TextSpan { text: t.into(), ..Default::default() };
+                for (place, spans) in [("in", vec![plain("100 "), odd.clone(), plain("m")]), ("all", vec![odd.clone()])] {
+                    let mut doc = Document::new(400.0, 300.0);
+                    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+                    let mut s = Shape::new(Geometry::Text { text, font: "Arial".into(), size: 12.0, spans, align: Align::Left, wrap: None, para: Default::default() }, Affine::translate((50.0, 50.0)));
+                    s.id = 1;
+                    doc.pages[0].layers[0].shapes.push(s);
+                    let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+                    let Geometry::Text { spans: got, font, .. } = &back.pages[0].layers[0].shapes[0].geometry else {
+                        assert!(["tracking", "width", "overline"].contains(&name), "v{version}: {name} as curves");
+                        continue;
+                    };
+                    let g = if place == "in" { got.get(1).cloned() } else { got.first().cloned().or(Some(TextSpan { font: Some(font.clone()), ..Default::default() })) };
+                    let same = g.as_ref().is_some_and(|g| {
+                        let near = |a: f64, b: f64| (a - b).abs() < 0.07;
+                        (odd.font.is_none() || g.font == odd.font || g.font.is_none() && Some(font) == odd.font.as_ref()) && (g.bold, g.script, g.underline, g.strike, g.overline) == (odd.bold, odd.script, odd.underline, odd.strike, odd.overline)
+                            && near(g.shift, odd.shift) && near(g.tracking, odd.tracking) && near(g.angle, odd.angle) && near(g.hscale, odd.hscale) && near(g.offset_x, odd.offset_x)
+                    });
+                    if !same {
+                        lost.push(format!("{name}-{place}"));
+                    }
+                }
+            }
+            assert!(lost.is_empty(), "v{version}: {lost:?}");
         }
     }
 

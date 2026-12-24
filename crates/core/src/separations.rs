@@ -144,6 +144,13 @@ pub fn process_plate(s: &Shape, i: usize) -> Shape {
     shape_plate(s, &|c| amount(c.process(), [Plate::Cyan, Plate::Magenta, Plate::Yellow, Plate::Black][i], None))
 }
 
+/// `page` as it prints on process plate `i`, spot inks as their process mixes, in greys.
+pub fn process_page(page: &Page, i: usize) -> Page {
+    let mut out = page.clone();
+    out.layers.iter_mut().flat_map(|l| &mut l.shapes).for_each(|s| *s = process_plate(s, i));
+    out
+}
+
 /// `page` as it prints on `plate`, in greys.
 // Limitation: blend modes and transparency are worked out per plate (as a RIP does for
 // knock-out groups), and bitmaps inside effects other than groups keep their colours.

@@ -57,6 +57,59 @@ pub fn marked(shape: &Shape) -> kurbo::Rect {
     }
 }
 
+/// The page area `shapes` cover as seen: outlines, arrowheads and shadows included, what PowerClips
+/// hide left out.
+pub fn seen(page: &Page) -> Option<kurbo::Rect> {
+    let drawn = page.drawn();
+    // Cut to the PowerClip frames a piece is drawn inside.
+    let cut = |r: kurbo::Rect, s: &Shape| s.clip.iter().fold(r, |r, c| r.intersect(kurbo::Shape::bounding_box(&c.0)));
+    let union = |a: kurbo::Rect, b: kurbo::Rect| a.union(b);
+    let exact = drawn
+        .iter()
+        .filter(|(_, s)| s.shadow.is_none())
+        .map(|(_, s)| {
+            let half = s.stroke.as_ref().map_or(0.0, |k| k.width / 2.0);
+            cut(s.bbox().inflate(half, half), s)
+        })
+        .reduce(union)?;
+    // Mitred corners, arrowheads and shadows reach further: looked for in a small picture.
+    let loose = drawn.iter().map(|(_, s)| cut(marked(s), s)).reduce(union)?.union(exact);
+    let k = 1000.0 / loose.width().max(loose.height()).max(1e-6);
+    let Some(mut pm) = Pixmap::new((loose.width() * k).ceil() as u32 + 2, (loose.height() * k).ceil() as u32 + 2) else { return Some(exact) };
+    draw_pieces(&mut pm, drawn.iter().map(|p| &p.1), Affine::scale(k) * Affine::translate(-loose.origin().to_vec2()));
+    let w = pm.width() as usize;
+    let mut ink: Option<[usize; 4]> = None;
+    for (i, _) in pm.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 2) {
+        let (x, y) = (i % w, i / w);
+        let b = ink.get_or_insert([x, y, x, y]);
+        *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    let Some(b) = ink else { return Some(exact) };
+    let r = kurbo::Rect::new(loose.x0 + b[0] as f64 / k, loose.y0 + b[1] as f64 / k, loose.x0 + (b[2] + 1) as f64 / k, loose.y0 + (b[3] + 1) as f64 / k);
+    // A pixel more than the exact edge is only its smoothing.
+    let near = 1.5 / k;
+    let side = |e: f64, seen: f64, out: f64| if (seen - e) * out > near { seen } else { e };
+    Some(kurbo::Rect::new(side(exact.x0, r.x0, -1.0), side(exact.y0, r.y0, -1.0), side(exact.x1, r.x1, 1.0), side(exact.y1, r.y1, 1.0)))
+}
+
+/// The drawing with only the objects `ids` of `page` in it, on one page cut to them; None if there are none.
+pub fn only(doc: &Document, page: usize, ids: &[curvexa_core::ShapeId]) -> Option<Document> {
+    let mut pg = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page))?;
+    for l in &mut pg.layers {
+        l.shapes.retain(|s| ids.contains(&s.id));
+    }
+    pg.layers.retain(|l| !l.shapes.is_empty());
+    let area = seen(&pg)?;
+    let to = Affine::translate(-area.origin().to_vec2());
+    for s in pg.layers.iter_mut().flat_map(|l| &mut l.shapes) {
+        s.transform = to * s.transform;
+    }
+    pg.guides.clear();
+    // A line drawn without width still needs a page.
+    (pg.width, pg.height) = (area.width().max(0.1), area.height().max(0.1));
+    Some(Document { pages: vec![pg], master: vec![], ..doc.clone() })
+}
+
 /// What [`Page::drawn`] gives, drawn.
 fn draw_pieces<'a>(pm: &mut Pixmap, pieces: impl Iterator<Item = &'a Shape>, view: Affine) {
     let c = view.as_coeffs().map(|v| v as f32);
@@ -797,5 +850,38 @@ mod clip_tests {
         let pm = crate::render_page(&doc, 0, 72.0).unwrap();
         let px = |x: u32| pm.pixel(x, 10).unwrap().red();
         assert!(px(2) < 30 && px(97) > 225 && px(50) > 90 && px(50) < 170, "{} {} {}", px(2), px(50), px(97));
+    }
+}
+
+#[cfg(test)]
+mod only_tests {
+    use super::*;
+    use curvexa_core::{Color, Layer, Shadow, Stroke};
+
+    #[test]
+    fn selection_alone_on_a_page_cut_to_it() {
+        let sq = |id: u32, x: f64| {
+            let mut s = Shape::new(Geometry::Rect { w: 72.0, h: 36.0, radius: 0.0 }, Affine::translate((x, 100.0)));
+            s.fill = Fill::Solid(Color::BLACK);
+            s.stroke = None;
+            s.id = id as _;
+            s
+        };
+        let mut doc = Document::default();
+        doc.pages[0].layers[0].shapes = vec![sq(1, 100.0), sq(2, 300.0)];
+        doc.master = vec![Layer { shapes: vec![sq(3, -500.0)], ..Layer::new("Desktop") }];
+        let one = only(&doc, 0, &[2]).unwrap();
+        let p = &one.pages[0];
+        assert_eq!((p.width, p.height, one.pages.len(), one.shapes().count()), (72.0, 36.0, 1, 1));
+        assert_eq!(p.layers[0].shapes[0].bbox().origin(), kurbo::Point::ZERO);
+        // Off the page, on a master layer.
+        assert_eq!(only(&doc, 0, &[3]).unwrap().pages[0].width, 72.0);
+        assert!(only(&doc, 0, &[]).is_none() && only(&doc, 5, &[1]).is_none());
+        // Outlines and shadows count.
+        doc.pages[0].layers[0].shapes[0].stroke = Some(Stroke::solid(Color::BLACK, 4.0));
+        assert!((only(&doc, 0, &[1]).unwrap().pages[0].width - 76.0).abs() < 0.01);
+        doc.pages[0].layers[0].shapes[1].shadow = Some(Shadow { dx: 10.0, dy: 0.0, blur: 0.0, color: Color::BLACK, opacity: 0.5, blend: curvexa_core::Blend::Normal });
+        let w = only(&doc, 0, &[2]).unwrap().pages[0].width;
+        assert!((82.0..82.5).contains(&w), "{w}");
     }
 }
