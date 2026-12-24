@@ -1170,6 +1170,15 @@ impl App {
                         }
                     });
                     ui.end_row();
+                    ui.label("Dash start:");
+                    ui.horizontal(|ui| {
+                        let mut at = st.dash_offset();
+                        let whole: f64 = st.dash_lengths().iter().sum();
+                        if ui.add_enabled(whole > 0.0, DragValue::new(&mut at).range(0.0..=whole).speed(0.1).suffix(" pt").max_decimals(3)).on_hover_text("How far into the dash pattern the line begins").changed() {
+                            st.dash_start = at / if st.width > 0.0 { st.width } else { 1.0 };
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Corners:");
                     ui.horizontal(|ui| {
                         for (j, n) in [(Join::Miter, "Mitered"), (Join::Round, "Round"), (Join::Bevel, "Beveled")] {

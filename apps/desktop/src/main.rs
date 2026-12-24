@@ -564,7 +564,7 @@ impl OutlineEdit {
                 st.width = *w;
             }
             OutlineEdit::Color(c) => st.color = *c,
-            OutlineEdit::Dash(d) => st.dash = d.clone(),
+            OutlineEdit::Dash(d) => (st.dash, st.dash_start) = (d.clone(), 0.0),
             OutlineEdit::Cap(c) => st.cap = *c,
             OutlineEdit::Join(j) => st.join = *j,
             OutlineEdit::Arrow { start, on } => {

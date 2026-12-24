@@ -62,7 +62,7 @@ fn blend(b: BlendMode) -> Blend {
 }
 
 /// The colour as the file gives it: CMYK and greys as inks, the rest as RGB.
-// Limitation: spot colours in gradients and pictures come in as the RGB they look like.
+// Limitation: spot colours in pictures and colour meshes come in as the RGB they look like.
 fn colour(c: &hayro_interpret::color::Color) -> (Color, f64) {
     let tidy = |v: f32| (v as f64 * 1e5).round() / 1e5;
     let [r, g, b, a] = c.to_rgba().components().map(tidy);
@@ -76,13 +76,12 @@ fn colour(c: &hayro_interpret::color::Color) -> (Color, f64) {
 }
 
 /// How the only ink of a colour looks at `tint`, when it is one that darkens paper (a spot colour's).
-fn ink_look(c: &hayro_interpret::color::Color, tint: f32) -> Option<[f32; 3]> {
-    let s = c.color_space();
+fn ink_look(s: &hayro_interpret::color::ColorSpace, tint: f32) -> Option<[f32; 3]> {
     let at = |t: f32| {
         let [r, g, b, _] = s.to_rgba(&[t], 1.0).components();
         [r, g, b]
     };
-    (s.num_components() == 1 && c.components().len() == 1 && at(0.0).iter().all(|v| *v > 0.98)).then(|| at(tint))
+    (s.num_components() == 1 && at(0.0).iter().all(|v| *v > 0.98)).then(|| at(tint))
 }
 
 /// The spot inks of the file being read. The reader hands over what a spot colour looks like but
@@ -96,8 +95,9 @@ struct Spots {
 }
 
 impl Spots {
-    fn colour(&mut self, c: &hayro_interpret::color::Color) -> Option<Color> {
-        let look = [ink_look(c, 1.0)?, ink_look(c, 0.5)?];
+    /// The ink of `space` at each of `tints`.
+    fn inks(&mut self, space: &hayro_interpret::color::ColorSpace, tints: &[f64]) -> Option<Vec<Color>> {
+        let look = [ink_look(space, 1.0)?, ink_look(space, 0.5)?];
         let known = self.known.get_or_insert_with(|| file_inks(&self.file).unwrap_or_default());
         let mut same = known.iter().filter(|k| k.2.iter().flatten().zip(look.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.006));
         let (name, cmyk, _) = same.next()?;
@@ -105,10 +105,9 @@ impl Spots {
         if same.any(|k| k.0 != *name) {
             return None;
         }
-        let tint = c.components()[0].clamp(0.0, 1.0) as f64;
         if let Some(i) = ["Cyan", "Magenta", "Yellow", "Black"].iter().position(|p| p == name) {
-            let v: [f64; 4] = std::array::from_fn(|k| if k == i { tint } else { 0.0 });
-            return Some(Color::cmyk(v[0], v[1], v[2], v[3]));
+            let on = |k: usize, t: f64| if k == i { t } else { 0.0 };
+            return Some(tints.iter().map(|&t| Color::cmyk(on(0, t), on(1, t), on(2, t), on(3, t))).collect());
         }
         if name == "All" || name == "None" {
             return None;
@@ -117,7 +116,53 @@ impl Spots {
             self.used.push(curvexa_core::Ink { id: self.used.len() as u32 + 1, name: name.clone(), cmyk: *cmyk });
             self.used.len() - 1
         });
-        Some(self.used[i].at(tint))
+        Some(tints.iter().map(|&t| self.used[i].at(t)).collect())
+    }
+
+    fn colour(&mut self, c: &hayro_interpret::color::Color) -> Option<Color> {
+        let t = c.components().first()?.clamp(0.0, 1.0) as f64;
+        self.inks(c.color_space(), &[t])?.pop()
+    }
+
+    /// Fountain fills made of what one ink looks like, back on that ink.
+    fn shade(&mut self, space: &hayro_interpret::color::ColorSpace, shapes: &mut [Shape]) {
+        if ink_look(space, 1.0).is_none() {
+            return;
+        }
+        let looks: Vec<[f32; 3]> = (0..=1000).filter_map(|i| ink_look(space, i as f32 / 1000.0)).collect();
+        let tint = |c: Color| {
+            let Color::Rgb { r, g, b } = c else { return None };
+            let off = |l: &[f32; 3]| (l[0] as f64 - r).abs().max((l[1] as f64 - g).abs()).max((l[2] as f64 - b).abs());
+            let (i, d) = looks.iter().map(off).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))?;
+            (d < 0.02).then_some(i as f64 / 1000.0)
+        };
+        for s in shapes {
+            match &mut s.fill {
+                Fill::Solid(c) => {
+                    if let Some(v) = tint(*c).and_then(|t| self.inks(space, &[t])) {
+                        *c = v[0];
+                    }
+                }
+                Fill::Fountain(f) => {
+                    let t: Option<Vec<f64>> = f.stops.iter().map(|s| tint(s.color)).collect();
+                    if let Some((v, t)) = t.and_then(|t| Some((self.inks(space, &t)?, t))) {
+                        f.stops.iter_mut().zip(v).for_each(|(s, c)| s.color = c);
+                        // What bends on screen is often straight in ink: only the stops that count stay.
+                        let p: Vec<(f64, f64)> = f.stops.iter().map(|s| s.pos).zip(t).collect();
+                        let mut keep = vec![0];
+                        while let Some(&a) = keep.last().filter(|a| **a + 1 < p.len()) {
+                            let straight = |b: usize| (a..=b).all(|i| (p[a].1 + (p[b].1 - p[a].1) * (p[i].0 - p[a].0) / (p[b].0 - p[a].0).max(1e-9) - p[i].1).abs() < 0.008);
+                            keep.push((a + 1..p.len()).take_while(|b| *b == a + 1 || straight(*b)).last().unwrap_or(a + 1));
+                        }
+                        f.stops = keep.into_iter().map(|i| f.stops[i].clone()).collect();
+                        if let ([a, b], curvexa_core::fountain::Kind::Linear) = (f.stops.as_slice(), f.kind) {
+                            s.fill = Fill::Linear { start: a.color, end: b.color, angle: f.angle };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -173,7 +218,7 @@ fn file_inks(file: &[u8]) -> Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>> {
             // The page is drawn with its top at 0: full strength lies in the lower row.
             if let (Paint::Color(c), Some(l)) = (&props.paint, self.0.get_mut(at.x.max(0.0) as usize)) {
                 let row = (at.y < self.1 / 2.0) as usize;
-                l[row] = ink_look(c, if row == 0 { 1.0 } else { 0.5 });
+                l[row] = ink_look(c.color_space(), if row == 0 { 1.0 } else { 0.5 });
             }
         }
         fn push_clip_path(&mut self, _: &ClipPath) {}
@@ -454,7 +499,7 @@ impl Art {
             Pattern::Shading(p) => {
                 let e = p.encode();
                 let grad = match &e.shading_type {
-                    EncodedShadingType::RadialAxial(g) => g.as_svg_gradient(&e, 0.004),
+                    EncodedShadingType::RadialAxial(g) => g.as_svg_gradient(&e, 0.008),
                     _ => None,
                 };
                 let grad = grad.and_then(|g| {
@@ -469,11 +514,13 @@ impl Art {
                     Some(g) => {
                         let seen = self.open.iter().fold(b, |r, i| if let Inside::Clip(c, _) = &i.0 { r.intersect(c.bounding_box()) } else { r });
                         // Shadings come cut off at the page's edge; they go on beyond it.
-                        let (p, far) = (self.page.inflate(-0.1, -0.1), 1e6);
+                        let (page, far) = (self.page.inflate(-0.1, -0.1), 1e6);
                         let past = |cut: bool| if cut { far } else { 0.0 };
-                        let seen = Rect::new(seen.x0 - past(seen.x0 <= p.x0), seen.y0 - past(seen.y0 <= p.y0), seen.x1 + past(seen.x1 >= p.x1), seen.y1 + past(seen.y1 >= p.y1));
+                        let seen = Rect::new(seen.x0 - past(seen.x0 <= page.x0), seen.y0 - past(seen.y0 <= page.y0), seen.x1 + past(seen.x1 >= page.x1), seen.y1 + past(seen.y1 >= page.y1));
                         self.grad = Some((seen, g.clone()));
-                        g.paint(&path, even_odd)
+                        let mut v = g.paint(&path, even_odd);
+                        self.spots.borrow_mut().shade(&p.shading.color_space, &mut v);
+                        v
                     }
                     // A mesh, or colours along no simple line: a picture of it.
                     None if b.width() > 0.0 && b.height() > 0.0 => {
@@ -791,14 +838,48 @@ mod tests {
             (s.fill, s.stroke) = (Fill::Solid(e.doc.ink(ids[ink]).unwrap().at(t)), None);
             e.apply(curvexa_core::Command::AddShape { page: 0, layer: 0, shape: s }).unwrap();
         }
+        let mut s = Shape::new(Geometry::Rect { w: 90.0, h: 20.0, radius: 0.0 }, Affine::translate((10.0, 60.0)));
+        let ink = e.doc.ink(ids[1]).unwrap().clone();
+        let stop = |pos, t| curvexa_core::fountain::Stop { pos, color: ink.at(t) };
+        s.fill = Fill::Fountain(Box::new(curvexa_core::fountain::Fountain { kind: curvexa_core::fountain::Kind::Linear, stops: vec![stop(0.0, 1.0), stop(1.0, 0.2)], angle: 0.0, offset: [0.0, 0.0], edge_pad: 0.0, hue: Default::default() }));
+        s.stroke = None;
+        e.apply(curvexa_core::Command::AddShape { page: 0, layer: 0, shape: s }).unwrap();
         let (doc, _) = import(&crate::to_pdf(&e.doc)).unwrap();
         assert_eq!(doc.inks.len(), 2);
+        let last = doc.pages[0].layers[0].shapes.last().unwrap();
+        let Fill::Linear { start, end, .. } = last.fill else { panic!("{last:?}") };
+        let ends: Vec<f64> = [start, end].into_iter().map(|c| match c {
+            Color::Spot { ink: i, tint, .. } if doc.ink(i).unwrap().name == ink.name => tint,
+            c => panic!("{c:?}"),
+        }).collect();
+        assert!((ends[0] - 1.0).abs() < 0.01 && (ends[1] - 0.2).abs() < 0.01, "{ends:?}");
         for (s, (ink, t)) in doc.pages[0].layers[0].shapes.iter().zip(tints) {
             let Fill::Solid(Color::Spot { ink: i, tint, .. }) = s.fill else { panic!("{:?}", s.fill) };
             let (got, want) = (doc.ink(i).unwrap(), e.doc.ink(ids[ink]).unwrap());
             assert!(got.name == want.name && (tint - t).abs() < 0.001, "{got:?} {tint}");
             assert!((0..4).all(|k| (got.cmyk[k] - want.cmyk[k]).abs() < 0.001), "{got:?}");
         }
+    }
+
+    /// A gradient that ends where its object does keeps both end colours, in two stops.
+    #[test]
+    fn gradients_ending_at_the_edge_keep_their_colours() {
+        let mut pdf = lopdf::Document::with_version("1.5");
+        use lopdf::{Object, Stream, dictionary};
+        let f = dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "C0" => vec![1.into(), 0.into(), 0.into()], "C1" => vec![0.into(), 0.into(), 1.into()], "N" => 1 };
+        let sh = dictionary! { "ShadingType" => 2, "ColorSpace" => "DeviceRGB", "Coords" => vec![20.into(), 0.into(), 80.into(), 0.into()], "Function" => f };
+        let tree = pdf.new_object_id();
+        let c = pdf.add_object(Stream::new(Default::default(), b"20 20 60 40 re W n /S sh".to_vec()));
+        let page = pdf.add_object(dictionary! { "Type" => "Page", "Parent" => tree, "Contents" => c, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()], "Resources" => dictionary! { "Shading" => dictionary! { "S" => sh } } });
+        pdf.objects.insert(tree, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        let cat = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        pdf.trailer.set("Root", cat);
+        let mut b = vec![];
+        pdf.save_to(&mut b).unwrap();
+        let (doc, _) = import(&b).unwrap();
+        let s = &doc.pages[0].layers[0].shapes[0];
+        let Fill::Linear { start: Color::Rgb { r, .. }, end: Color::Rgb { b, .. }, .. } = s.fill else { panic!("{s:?}") };
+        assert!(r > 0.98 && b > 0.98 && s.opacity == 1.0 && s.fade.is_none() && s.mask.is_none(), "{s:?}");
     }
 
     #[test]

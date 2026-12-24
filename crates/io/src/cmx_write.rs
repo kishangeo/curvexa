@@ -12,7 +12,7 @@
 //! Everything is written as curves: shapes, text (as outlines) and effect
 //! objects (their drawn pieces). Fills other than uniform are written as
 //! their average colour; bitmaps are left out. Checked by reading files
-//! back; not yet opened in CorelDRAW itself (its automation was unavailable).
+//! back, and lines and dashes in CorelDRAW 2018.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use curvexa_core::{Cap, Color, Document, Fill, Geometry, Join, Shape};
@@ -153,8 +153,9 @@ struct Tables {
     pens: Vec<u32>,
     /// Line types: (flags, caps | join << 4).
     line_types: Vec<(u8, u8)>,
+    dashes: Vec<Vec<u16>>,
     /// Outlines: line type, colour, pen.
-    outlines: Vec<(u16, u16, u16)>,
+    outlines: Vec<(u16, u16, u16, u16)>,
 }
 
 impl Tables {
@@ -183,11 +184,15 @@ impl Tables {
             Join::Round => 1,
             Join::Bevel => 2,
         };
-        // Solid; dashes are written solid (limitation: dash patterns not written yet).
-        let lt = Self::index(&mut self.line_types, (2, caps | (join << 4)));
+        // Dash lengths are whole pen widths here. Limitation: where the dashes start can't be told.
+        let dash: Vec<u16> = if s.dash_lengths().is_empty() { vec![] } else { s.dash.iter().map(|d| d.round().clamp(1.0, 1000.0) as u16).collect() };
+        // Solid or dashed.
+        let lt = Self::index(&mut self.line_types, (if dash.is_empty() { 2 } else { 4 }, caps | (join << 4)));
+        // The first pattern is always the empty one.
+        let dash = if dash.is_empty() { 1 } else { Self::index(&mut self.dashes, dash) + 1 };
         let col = self.color(s.color);
         let pen = Self::index(&mut self.pens, ((s.width / MM) * UNITS).round().max(1.0) as u32);
-        Self::index(&mut self.outlines, (lt, col, pen))
+        Self::index(&mut self.outlines, (lt, col, pen, dash))
     }
 
     /// The tables as (master index id, chunk), in CorelDRAW's order; the
@@ -195,7 +200,7 @@ impl Tables {
     fn chunks(&self) -> Vec<(u16, Vec<u8>)> {
         let mut out = vec![];
         if !self.outlines.is_empty() {
-            let rotl: Vec<Vec<u8>> = self.outlines.iter().map(|&(lt, c, pen)| flist(&[fld(1, &u16s(&[lt, 1, c, 1, pen, 1]))])).collect();
+            let rotl: Vec<Vec<u8>> = self.outlines.iter().map(|&(lt, c, pen, dash)| flist(&[fld(1, &u16s(&[lt, 1, c, 1, pen, dash]))])).collect();
             let rott: Vec<Vec<u8>> = self.line_types.iter().map(|&(f, cj)| flist(&[fld(1, &[f, cj])])).collect();
             let rpen: Vec<Vec<u8>> = self
                 .pens
@@ -208,12 +213,13 @@ impl Tables {
                     flist(&[fld(1, &p)])
                 })
                 .collect();
+            let rdot: Vec<Vec<u8>> = std::iter::once(&vec![]).chain(&self.dashes).map(|d| flist(&[fld(1, &u16s(&[&[d.len() as u16], d.as_slice()].concat()))])).collect();
             let mut pairs = 1u16.to_le_bytes().to_vec();
             pairs.extend(u16s(&[0, 0]));
             out.push((0x0f, table(b"rotl", &rotl)));
             out.push((0x10, table(b"rott", &rott)));
             out.push((0x13, table(b"rpen", &rpen)));
-            out.push((0x14, table(b"rdot", &[flist(&[fld(1, &u16s(&[0]))])])));
+            out.push((0x14, table(b"rdot", &rdot)));
             out.push((0x11, chunk(b"rota", &pairs)));
         }
         let rclr: Vec<Vec<u8>> = self.colors.iter().map(|&c| color_entry(c)).collect();
@@ -708,6 +714,20 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
 mod tests {
     use super::*;
     use curvexa_core::{Command, Engine, Stroke};
+
+    #[test]
+    fn dashes_survive() {
+        let mut e = Engine::new(Document::new(300.0, 300.0));
+        let dashes = [vec![], vec![4.0, 2.0], vec![8.0, 2.0, 1.0, 2.0]];
+        for (i, d) in dashes.iter().enumerate() {
+            let mut r = Shape::new(Geometry::Rect { w: 100.0, h: 50.0, radius: 0.0 }, Affine::translate((50.0, 20.0 + 80.0 * i as f64)));
+            r.stroke = Some(curvexa_core::Stroke { dash: d.clone(), ..curvexa_core::Stroke::solid(Color::BLACK, 2.0) });
+            e.apply(Command::AddShape { page: 0, layer: 0, shape: r }).unwrap();
+        }
+        let (doc, _) = crate::cdr::import(&export(&e.doc).0).unwrap();
+        let got: Vec<Vec<f64>> = doc.pages[0].layers.iter().flat_map(|l| &l.shapes).flat_map(|s| s.leaves()).filter_map(|s| s.stroke).map(|s| s.dash).collect();
+        assert_eq!(got, dashes);
+    }
 
     #[test]
     fn round_trips_through_the_cmx_reader() {

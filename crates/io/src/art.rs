@@ -112,9 +112,11 @@ impl Grad {
         if self.spread != Spread::Pad && (t0 < -1e-6 || t0 + k > 1.0 + 1e-6) {
             return None;
         }
-        let mut stops = vec![(0.0, self.at(t0))];
-        stops.extend(self.stops.iter().map(|&(p, c)| ((p - t0) / k.max(1e-12), c)).filter(|s| s.0 > 1e-6 && s.0 < 1.0 - 1e-6));
-        stops.push((1.0, self.at(t0 + k)));
+        // Just inside the ends: a gradient that stops at the object's edge is nothing beyond it.
+        const IN: f64 = 1e-3;
+        let mut stops = vec![(0.0, self.at(t0 + IN * k))];
+        stops.extend(self.stops.iter().map(|&(p, c)| ((p - t0) / k.max(1e-12), c)).filter(|s| s.0 > IN && s.0 < 1.0 - IN));
+        stops.push((1.0, self.at(t0 + (1.0 - IN) * k)));
         let fountain = Fountain { kind, stops: stops.iter().map(|&(pos, c)| Stop { pos, color: rgb(c) }).collect(), angle, offset, edge_pad: 0.0, hue: Default::default() };
         Some((fountain, stops.iter().map(|&(p, c)| (p, c[3])).collect()))
     }
