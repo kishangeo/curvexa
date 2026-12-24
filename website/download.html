@@ -34,7 +34,7 @@
       <span class="eyebrow">Download</span>
       <h2>Get Curvexa</h2>
       <p class="lead">Free for everyone, on Windows, macOS and Linux. These links always point to the latest release; earlier versions are on the <a href="https://github.com/kishangeo/curvexa/releases">releases page</a>.</p>
-      <p><strong>Latest version: 0.1.7</strong>, released 22 December 2026 · <a href="#whats-new">What's new</a></p>
+      <p><strong>Latest version: 0.1.8</strong>, released 24 December 2026 · <a href="#whats-new">What's new</a></p>
     </div>
 
     <div class="dl">
@@ -79,11 +79,35 @@
 
 <section class="soft steps" id="whats-new">
   <div class="wrap">
-    <span class="eyebrow">Version 0.1.7</span>
+    <span class="eyebrow">Version 0.1.8</span>
     <h2>What's new</h2>
-    <p class="lead">Version 0.1.7 keeps fades and patterns in PDF transparency and flows centred, right-aligned and column text round objects. Version 0.1.6 updates itself from inside the app and flows paragraph text on both sides of a picture. Version 0.1.5 added a Welcome screen, Open Recent and better text on paths. Version 0.1.4 added pictures in table cells and canvas-wrap edges for bitmaps. Version 0.1.3 added the update check; 0.1.2 made it easier to use and added new tools for guides, curves, text and bitmaps.</p>
+    <p class="lead">Version 0.1.8 opens PDF and SVG files much closer to how they look, asks before unsaved work is lost, and fixes many crashes and freezes. Version 0.1.7 keeps fades and patterns in PDF transparency and flows centred, right-aligned and column text round objects. Version 0.1.6 updates itself from inside the app and flows paragraph text on both sides of a picture. Version 0.1.5 added a Welcome screen, Open Recent and better text on paths. Version 0.1.4 added pictures in table cells and canvas-wrap edges for bitmaps. Version 0.1.3 added the update check; 0.1.2 made it easier to use and added new tools for guides, curves, text and bitmaps.</p>
 
-    <h3>New in 0.1.7</h3>
+    <h3>New in 0.1.8: Opening and exporting</h3>
+    <ul class="ticks">
+      <li>PDF and SVG files open much closer to how they look, with their clips, gradients, patterns, masks, blend modes and see-through groups. Compressed .svgz files open too.</li>
+      <li>Spot colours in PDF files stay on their own inks, in plain colours and in gradients.</li>
+      <li>SVG shadows stay live; blurs and other filter effects come in as pictures.</li>
+      <li>Faded pictures and objects keep their fade in SVG, PDF and .cdr exports, and .cmx files keep dashed lines.</li>
+      <li>Damaged files are refused with a message instead of crashing Curvexa.</li>
+    </ul>
+
+    <h3>New in 0.1.8: Drawing and saving</h3>
+    <ul class="ticks">
+      <li>Closing, New and Open ask whether to save your changes, and a backup is offered right after a crash.</li>
+      <li>Freehand lines are smoother, with far fewer nodes.</li>
+      <li>Shadows, transparency fades, block shadows and contours are much faster.</li>
+      <li>Outline Pen has a Dash start setting, and groups can be made transparent as one object.</li>
+      <li>Many crashes and freezes fixed. Ctrl+Shift+P opens the command palette and Ctrl+Shift+S is Save As.</li>
+    </ul>
+
+    <h3>New in 0.1.8: macOS and Linux</h3>
+    <ul class="ticks">
+      <li>macOS: drawings opened from Finder open in Curvexa, Quit asks about unsaved work, and spelling uses the system's checker.</li>
+      <li>Linux: spell check through hunspell or aspell. Both systems have Capture Screen.</li>
+    </ul>
+
+    <h3>0.1.7</h3>
     <ul class="ticks">
       <li>PDF export keeps fading, pattern and texture transparency. Before, a fade came out as one even opacity and patterns as solid.</li>
       <li>Centred, right-aligned and column text flows round objects too, and underlines stop at the object.</li>
