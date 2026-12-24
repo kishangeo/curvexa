@@ -202,7 +202,7 @@ impl App {
         if ui.button("Export PostScript...").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("PostScript", &["ps"]).set_file_name(format!("{}.ps", self.title_stem())).save_file() {
                 let ps = curvexa_io::ps::to_ps(&self.engine.doc, &self.title_stem());
-                self.status = std::fs::write(&p, ps).map_or_else(|e| format!("Export failed: {e}"), |_| format!("Exported {} (no transparency in PostScript)", p.display()));
+                self.status = std::fs::write(&p, ps).map_or_else(|e| format!("Export failed: {e}"), |_| format!("Exported {}", p.display()));
             }
         }
         if ui.button("Collect for Output...").on_hover_text("Drawing, press PDF, profile, fonts and bitmaps in one folder").clicked() {

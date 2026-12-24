@@ -449,6 +449,15 @@ fn draw_shape(pm: &mut Pixmap, shape: &curvexa_core::Shape, ts: Transform, mask:
     }
 }
 
+/// The part `area` (page points) of what [`Page::drawn`] gives, on white.
+pub fn render_part<'a>(pieces: impl Iterator<Item = &'a Shape>, area: kurbo::Rect, dpi: f64) -> Option<Pixmap> {
+    let px = dpi / 72.0;
+    let mut pm = Pixmap::new((area.width() * px).ceil() as u32, (area.height() * px).ceil() as u32)?;
+    pm.fill(tiny_skia::Color::WHITE);
+    draw_pieces(&mut pm, pieces, Affine::scale(px) * Affine::translate(-area.origin().to_vec2()));
+    Some(pm)
+}
+
 /// Renders one page at `dpi` on a white background.
 pub fn render_page(doc: &Document, page: usize, dpi: f64) -> Result<Pixmap, String> {
     let composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;

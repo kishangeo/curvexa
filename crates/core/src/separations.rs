@@ -90,7 +90,7 @@ fn grey(v: f64) -> Color {
 }
 
 /// A bitmap's plate: each pixel's ink amount as grey, alpha kept.
-fn image_plate(png: &[u8], plate: Plate, cms: Option<&Cms>) -> Option<Arc<[u8]>> {
+fn image_plate(png: &[u8], amount: &dyn Fn(Color) -> f64) -> Option<Arc<[u8]>> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(png));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
@@ -107,7 +107,7 @@ fn image_plate(png: &[u8], plate: Plate, cms: Option<&Cms>) -> Option<Arc<[u8]>>
             _ => ([px[0], px[1], px[2]], px[3]),
         };
         let c = Color::Rgb { r: rgb[0] as f64 / 255.0, g: rgb[1] as f64 / 255.0, b: rgb[2] as f64 / 255.0 };
-        let g = ((1.0 - amount(c, plate, cms)) * 255.0).round() as u8;
+        let g = ((1.0 - amount(c)) * 255.0).round() as u8;
         out.extend([g, g, g, a]);
     }
     let mut bytes = vec![];
@@ -117,26 +117,31 @@ fn image_plate(png: &[u8], plate: Plate, cms: Option<&Cms>) -> Option<Arc<[u8]>>
     Some(bytes.into())
 }
 
-/// `shape` as it prints on `plate`.
-fn shape_plate(s: &Shape, plate: Plate, cms: Option<&Cms>) -> Shape {
-    let mut p = map_shape_colors(s, |c| Some(grey(amount(c, plate, cms))));
+/// `shape` as it prints on the plate that takes `amount` of a colour.
+fn shape_plate(s: &Shape, amount: &dyn Fn(Color) -> f64) -> Shape {
+    let mut p = map_shape_colors(s, |c| Some(grey(amount(c))));
+    // A transparency pattern is no ink: how light it is says how much shows.
+    (p.mask, p.mask_pieces) = (s.mask.clone(), s.mask_pieces.clone());
     // Overprinting fills and outlines leave a plate they put no ink on (no knock-out).
-    if s.overprint_fill && matches!(&s.fill, Fill::Solid(c) if amount(*c, plate, cms) < 1e-6) {
+    if s.overprint_fill && matches!(&s.fill, Fill::Solid(c) if amount(*c) < 1e-6) {
         p.fill = Fill::None;
     }
-    if s.overprint_line && s.stroke.as_ref().is_some_and(|st| amount(st.color, plate, cms) < 1e-6) {
+    if s.overprint_line && s.stroke.as_ref().is_some_and(|st| amount(st.color) < 1e-6) {
         p.stroke = None;
     }
-    p.geometry = geometry_plate(&p.geometry, plate, cms);
+    // From the shape itself: what is inside a group is not to be converted twice.
+    match &s.geometry {
+        Geometry::Image { w, h, png } => p.geometry = Geometry::Image { w: *w, h: *h, png: image_plate(png, amount).unwrap_or_else(|| png.clone()) },
+        Geometry::Group(kids) => p.geometry = Geometry::Group(kids.iter().map(|k| shape_plate(k, amount)).collect()),
+        _ => {}
+    }
     p
 }
 
-fn geometry_plate(g: &Geometry, plate: Plate, cms: Option<&Cms>) -> Geometry {
-    match g {
-        Geometry::Image { w, h, png } => Geometry::Image { w: *w, h: *h, png: image_plate(png, plate, cms).unwrap_or_else(|| png.clone()) },
-        Geometry::Group(kids) => Geometry::Group(kids.iter().map(|k| shape_plate(k, plate, cms)).collect()),
-        other => other.clone(),
-    }
+/// A drawn piece as it prints on process plate `i` (cyan, magenta, yellow, black), spot inks
+/// as their process mixes.
+pub fn process_plate(s: &Shape, i: usize) -> Shape {
+    shape_plate(s, &|c| amount(c.process(), [Plate::Cyan, Plate::Magenta, Plate::Yellow, Plate::Black][i], None))
 }
 
 /// `page` as it prints on `plate`, in greys.
@@ -146,7 +151,7 @@ pub fn plate_page(page: &Page, plate: Plate, cms: Option<&Cms>) -> Page {
     let mut out = page.clone();
     for l in &mut out.layers {
         for s in &mut l.shapes {
-            *s = shape_plate(s, plate, cms);
+            *s = shape_plate(s, &|c| amount(c, plate, cms));
         }
     }
     out
@@ -185,6 +190,12 @@ mod tests {
         for s in [cyan, black, gold] {
             e.apply(Command::AddShape { page: 0, layer: 0, shape: s }).unwrap();
         }
+        // In a group they print the same.
+        let mut grouped = e.doc.pages[0].clone();
+        let kids = std::mem::take(&mut grouped.layers[0].shapes);
+        grouped.layers[0].shapes = vec![Shape::new(Geometry::Group(kids), Affine::IDENTITY)];
+        let Geometry::Group(kids) = &plate_page(&grouped, Plate::Cyan, None).layers[0].shapes[0].geometry else { panic!() };
+        assert_eq!(kids[0].fill, Fill::Solid(grey(1.0)));
         let ps = plates(&e.doc);
         assert_eq!(ps, [Plate::Cyan, Plate::Magenta, Plate::Yellow, Plate::Black, Plate::Spot(ink)]);
         let fills = |p: &Page| p.layers[0].shapes.iter().map(|s| s.fill.clone()).collect::<Vec<_>>();
