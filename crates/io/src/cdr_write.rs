@@ -55,8 +55,9 @@ pub fn versions() -> std::ops::RangeInclusive<u16> {
 struct Ctx<'a> {
     ids: &'a mut td::id::IdSource,
     report: &'a mut Report,
-    /// Before version 17 circles, squares and cones of fountain fills cannot be stretched.
-    even_fills: bool,
+    /// The version written: before 17 circles, squares and cones of fountain fills cannot be
+    /// stretched, and before 16 letters cannot have an outline.
+    version: u16,
 }
 
 impl Ctx<'_> {
@@ -75,7 +76,7 @@ fn play_metafile(bytes: &[u8], ids: &mut td::id::IdSource) -> Option<(Vec<td::Sh
     let page = doc.pages.first()?;
     let to_td = Affine::new([1.0 / MM, 0.0, 0.0, -1.0 / MM, 0.0, page.height / MM]);
     let mut report = Report::default();
-    let mut cx = Ctx { ids, report: &mut report, even_fills: false };
+    let mut cx = Ctx { ids, report: &mut report, version: u16::MAX };
     let shapes: Vec<td::Shape> = page.layers.iter().flat_map(|l| &l.shapes).flat_map(|s| convert(s, to_td, &mut cx)).collect();
     // emf::import pads the page by 4 pt past the drawing; the picture's frame is without it.
     (!shapes.is_empty()).then(|| (shapes, td::Size::new((page.width - 4.0).max(1.0) / MM, (page.height - 4.0).max(1.0) / MM)))
@@ -93,6 +94,10 @@ pub fn to_tracedraw(doc: &Document, version: u16, report: &mut Report) -> td::Do
     let template = out.pages[0].clone();
     out.pages.clear();
     for page in &doc.pages {
+        let mut page = page.clone();
+        for _ in 0..crate::lenses_to_groups(&mut page) {
+            report.note("lenses written as what they show");
+        }
         // Page points, Y down -> millimetres, Y up from the bottom-left.
         let to_td = Affine::new([1.0 / MM, 0.0, 0.0, -1.0 / MM, 0.0, page.height / MM]);
         let mut p = template.clone();
@@ -103,7 +108,7 @@ pub fn to_tracedraw(doc: &Document, version: u16, report: &mut Report) -> td::Do
             .map(|l| {
                 let mut layer = td::document::Layer::new(ids.layer(), l.name.clone());
                 (layer.visible, layer.locked) = (l.visible, l.locked);
-                let mut cx = Ctx { ids: &mut ids, report: &mut *report, even_fills: version < 17 };
+                let mut cx = Ctx { ids: &mut ids, report: &mut *report, version };
                 layer.shapes = l.shapes.iter().flat_map(|s| convert(s, to_td, &mut cx)).collect();
                 layer
             })
@@ -169,7 +174,7 @@ pub(crate) fn fill(f: &Fill, b: kurbo::Rect) -> Option<td::Fill> {
     })
 }
 
-fn merge_mode(b: curvexa_core::Blend) -> td::live::MergeMode {
+pub(crate) fn merge_mode(b: curvexa_core::Blend) -> td::live::MergeMode {
     use curvexa_core::Blend as B;
     use td::live::MergeMode as M;
     match b {
@@ -200,9 +205,6 @@ fn merge_mode(b: curvexa_core::Blend) -> td::live::MergeMode {
 fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
     // The writer turns opacity into CorelDRAW's uniform transparency (not
     // kept in versions 13 to 15); a blend mode rides on a fully opaque mask.
-    if s.together && (s.opacity < 1.0 || !s.blend.is_normal() || s.fade.is_some() || s.mask.is_some()) {
-        cx.report.note("groups with transparency as one object written with it on each piece");
-    }
     t.opacity = s.opacity;
     let bbox = s.bbox();
     let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };
@@ -247,6 +249,10 @@ fn style(s: &Shape, t: &mut td::Shape, cx: &mut Ctx) {
             ..Default::default()
         }
     });
+    // CorelDRAW goes by the letters' own outline, which is none unless it is given.
+    if let td::ShapeKind::Text { spans, .. } = &mut t.kind {
+        spans.iter_mut().for_each(|sp| sp.outline = t.stroke.clone());
+    }
     // Offsets are page points, Y down -> millimetres, Y up.
     t.shadow = s.shadow.as_ref().map(|sh| td::Shadow {
         offset: td::Vec2::new(sh.dx / MM, -sh.dy / MM),
@@ -266,10 +272,30 @@ fn png_size(png: &[u8]) -> (u32, u32) {
 /// `to_td` maps this shape's parent space (Curvexa) to its parent space in
 /// TraceDraw. Returns one shape, or several when it goes out as pieces.
 fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
+    // CorelDRAW takes a group's or PowerClip's transparency from the objects in it.
+    if matches!(s.geometry, Geometry::Group(_) | Geometry::Clip { .. }) && (s.opacity < 1.0 || !s.blend.is_normal() || s.fade.is_some() || s.mask.is_some()) {
+        if s.together {
+            cx.report.note("groups with transparency as one object written with it on each piece");
+        }
+        let mut look = Shape { geometry: Geometry::Group(vec![]), transform: Affine::IDENTITY, clip: vec![], ..s.clone() };
+        let mut plain = s.clone();
+        (plain.opacity, plain.blend, plain.fade, plain.mask) = (1.0, Default::default(), None, None);
+        let mask = look.mask.take();
+        let hand = |k: &mut Shape| {
+            *k = look.adopt(k);
+            k.mask = k.mask.take().or_else(|| mask.clone());
+        };
+        match &mut plain.geometry {
+            Geometry::Group(kids) => kids.iter_mut().for_each(hand),
+            Geometry::Clip { frame, contents } => std::iter::once(frame.as_mut()).chain(contents).for_each(hand),
+            _ => {}
+        }
+        return convert(&plain, to_td, cx);
+    }
     if s.lens.is_some() {
         cx.report.note("lenses written as plain objects");
     }
-    if let (Fill::Fountain(f), true) = (&s.fill, cx.even_fills) {
+    if let (Fill::Fountain(f), true) = (&s.fill, cx.version < 17) {
         use curvexa_core::fountain::Kind;
         if f.kind != Kind::Linear && (!f.even(s.bbox()) || (f.kind == Kind::Conical && f.full_turn)) {
             cx.report.note("stretched fountain fills and cones once round written as bitmaps (versions from X7 keep them)");
@@ -288,12 +314,20 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         let simple = curvexa_core::text::Para { line_spacing: para.line_spacing, frame_height: para.frame_height, no_start: para.no_start.clone(), no_end: para.no_end.clone(), ..Default::default() };
         *para != simple || (wrap.is_some() && *align == Align::Justify)
     });
-    if odd_letters {
+    let odd_look = matches!(s.geometry, Geometry::Text { .. })
+        && (!matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| cx.version < 16 || !st.dash.is_empty()));
+    if odd_look {
+        cx.report.note("texts with other than a plain fill, with a fade, dashes or (before version 16) an outline written as curves");
+    } else if odd_letters {
         cx.report.note("texts with letter spacing, stretched or overlined letters written as curves");
     } else if odd_lines {
         cx.report.note("texts on a path, justified, or with indents, columns, tabs or spacing written as curves");
     }
-    if odd_letters || odd_lines {
+    if odd_letters || odd_lines || odd_look {
+        if matches!(&s.geometry, Geometry::Text { spans, .. } if spans.iter().all(|sp| sp.color.is_none())) {
+            let curves = Shape { geometry: Geometry::Path(s.geometry.to_local_path()), path_cache: Default::default(), ..s.clone() };
+            return convert(&curves, to_td, cx);
+        }
         let mut parts = Shape::new(Geometry::Group(s.leaves().into_iter().map(|mut l| {
             l.geometry = Geometry::Path(l.geometry.to_local_path());
             l
@@ -577,7 +611,7 @@ pub(crate) mod tests {
                     let mut doc = Document::new(400.0, 300.0);
                     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
                     let mut s = Shape::new(Geometry::Text { text, font: "Arial".into(), size: 12.0, spans, align: Align::Left, wrap: None, para: Default::default() }, Affine::translate((50.0, 50.0)));
-                    s.id = 1;
+                    (s.id, s.fill, s.stroke) = (1, Fill::Solid(Color::BLACK), None);
                     doc.pages[0].layers[0].shapes.push(s);
                     let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
                     let Geometry::Text { spans: got, font, .. } = &back.pages[0].layers[0].shapes[0].geometry else {
@@ -630,6 +664,60 @@ pub(crate) mod tests {
             assert_eq!(g.leaves().len(), 6, "v{version}");
             // Fill colours survive, CMYK as CMYK.
             assert!(g.leaves().iter().any(|l| l.fill == Fill::Solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), "v{version}");
+        }
+    }
+
+    /// A group's and a PowerClip's transparency, mixing and fade reach what is in them.
+    #[test]
+    fn group_looks_reach_the_objects() {
+        let rect = |id, x| {
+            let mut s = Shape::new(Geometry::Rect { w: 50.0, h: 50.0, radius: 0.0 }, Affine::translate((x, 50.0)));
+            (s.id, s.fill) = (id, Fill::Solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }));
+            s
+        };
+        for clip in [false, true] {
+            let kids = vec![rect(2, 50.0), rect(3, 80.0)];
+            let g = if clip { Geometry::Clip { frame: Box::new(rect(4, 60.0)), contents: kids } } else { Geometry::Group(kids) };
+            let mut s = Shape::new(g, Affine::IDENTITY);
+            (s.id, s.blend) = (1, curvexa_core::Blend::Multiply);
+            s.fade = Some(curvexa_core::Fade { radial: false, angle: 0.0, start: 1.0, end: 0.0 });
+            let mut doc = Document::new(400.0, 300.0);
+            doc.pages[0].layers[0].shapes.push(s);
+            for version in versions() {
+                let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+                let (Geometry::Group(got) | Geometry::Clip { contents: got, .. }) = &back.pages[0].layers[0].shapes[0].geometry else { panic!("v{version}: not kept together") };
+                assert!(got.len() == 2 && got.iter().all(|k| (k.fade.is_some() || k.mask.is_some()) && matches!(k.blend, curvexa_core::Blend::Multiply)), "v{version}, clip {clip}");
+            }
+        }
+    }
+
+    /// Outlined letters stay text where the file can hold it; letters with a gradient, no fill,
+    /// dashes or a fade go out as curves, and a fade keeps its mixing.
+    #[test]
+    fn text_looks_and_fades_survive() {
+        let text = |fill: Fill| {
+            let mut s = Shape::new(Geometry::Text { text: "A".into(), font: "Arial".into(), size: 40.0, spans: vec![], align: Align::Left, wrap: None, para: Default::default() }, Affine::translate((50.0, 50.0)));
+            (s.id, s.fill, s.stroke) = (1, fill, Some(curvexa_core::Stroke::solid(Color::BLACK, 1.0)));
+            s
+        };
+        let ink = || Fill::Solid(Color::Rgb { r: 0.2, g: 0.4, b: 0.8 });
+        let mut dashed = text(ink());
+        dashed.stroke.as_mut().unwrap().dash = vec![3.0, 2.0];
+        let mut faded = text(ink());
+        (faded.fade, faded.blend) = (Some(curvexa_core::Fade { radial: false, angle: 0.0, start: 1.0, end: 0.0 }), curvexa_core::Blend::Multiply);
+        for version in versions() {
+            for (s, stays) in [(text(ink()), version >= 16), (text(Fill::None), false), (dashed.clone(), false), (faded.clone(), false)] {
+                let mut doc = Document::new(400.0, 300.0);
+                doc.pages[0].layers[0].shapes.push(s.clone());
+                let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+                let got = &back.pages[0].layers[0].shapes[0];
+                assert_eq!(matches!(got.geometry, Geometry::Text { .. }), stays, "v{version}");
+                assert!(got.stroke.is_some(), "v{version}: outline lost");
+                if s.fade.is_some() && version >= 13 {
+                    assert!(got.fade.is_some() || got.mask.is_some(), "v{version}: fade lost");
+                    assert!(matches!(got.blend, curvexa_core::Blend::Multiply), "v{version}: mixing lost");
+                }
+            }
         }
     }
 }

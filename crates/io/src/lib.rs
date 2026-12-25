@@ -185,6 +185,50 @@ pub(crate) fn export_pieces(page: &curvexa_core::Page) -> Vec<(usize, curvexa_co
     page.drawn_flat().into_iter().filter_map(|(i, l)| Some((i, no_shadows(l)?))).collect()
 }
 
+/// For formats without lenses: each object with a lens in it becomes a group of what is drawn
+/// there, the view through the lens clipped to it. Returns how many there were.
+pub(crate) fn lenses_to_groups(page: &mut curvexa_core::Page) -> usize {
+    use curvexa_core::{Fill, Geometry, Shape};
+    // Clips as objects, the last one outermost: a lens cuts its whole view.
+    fn nest(pieces: &[Shape]) -> Vec<Shape> {
+        let (mut out, mut i) = (vec![], 0);
+        while let Some(p) = pieces.get(i) {
+            let Some(clip) = p.clip.last().cloned() else {
+                out.push(p.clone());
+                i += 1;
+                continue;
+            };
+            let mut inside: Vec<Shape> = pieces[i..].iter().take_while(|k| k.clip.last() == Some(&clip)).cloned().collect();
+            i += inside.len();
+            inside.iter_mut().for_each(|k| drop(k.clip.pop()));
+            let mut frame = Shape::new(Geometry::Path(clip.0), kurbo::Affine::IDENTITY);
+            (frame.fill, frame.stroke, frame.even_odd) = (Fill::None, None, clip.1);
+            let mut s = Shape::new(Geometry::Clip { frame: Box::new(frame), contents: nest(&inside) }, kurbo::Affine::IDENTITY);
+            s.stroke = None;
+            out.push(s);
+        }
+        out
+    }
+    let mut n = 0;
+    let whole = page.clone();
+    for (li, layer) in whole.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+        for (si, shape) in layer.shapes.iter().enumerate().filter(|(_, s)| !s.hidden && s.has_lens()) {
+            // What the page draws up to this object, and with it: the rest is what it adds.
+            let mut upto = whole.clone();
+            upto.layers.truncate(li + 1);
+            upto.layers[li].shapes.truncate(si + 1);
+            let all = upto.drawn_flat();
+            upto.layers[li].shapes.pop();
+            let added: Vec<Shape> = all.into_iter().skip(upto.drawn_flat().len()).filter_map(|(_, p)| no_shadows(Shape { lens: None, ..p })).collect();
+            let mut group = Shape::new(Geometry::Group(nest(&added)), kurbo::Affine::IDENTITY);
+            (group.id, group.stroke) = (shape.id, None);
+            page.layers[li].shapes[si] = group;
+            n += 1;
+        }
+    }
+    n
+}
+
 /// What formats of outlines alone hold of a page, as (layer index, piece, its path): no pictures
 /// and shadows. Fills drawn as pictures become plain, so their shapes stay; arrowheads are paths too.
 pub(crate) fn outline_pieces(page: &curvexa_core::Page) -> Vec<(usize, curvexa_core::Shape, BezPath)> {

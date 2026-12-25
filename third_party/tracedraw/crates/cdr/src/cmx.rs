@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use tracedraw_core::{
     document::{Layer, Page, ParagraphStyle, Shape, ShapeKind, TextAlign, TextSpan},
     geometry::{Affine, BezPath, Point, Rect, Size},
+    live::Effect,
     style::{Arrowhead, Fountain, FountainKind, Stop},
     Color, Document, Fill, LineCap, LineJoin, Stroke,
 };
@@ -50,6 +51,12 @@ const DRAW_IMAGE: i32 = 69;
 const ADD_CLIP: i32 = 88;
 const REMOVE_CLIP: i32 = 89;
 const JUMP: i32 = 111;
+/// Begin and end of a procedure (the contents of a clip), and an instruction round its group.
+const BEGIN_PROCEDURE: i32 = 17;
+const END_PROCEDURE: i32 = 18;
+const PROCEDURE_PART: i32 = 106;
+/// How deep clips in clips are read.
+const CLIPS_DEEP: usize = 32;
 const COLOR_CONTEXT: i32 = 127;
 
 /// Whether `bytes` is a CMX file (RIFF form `CMX1`).
@@ -105,6 +112,8 @@ pub fn open_bytes(bytes: &[u8], title: &str) -> Result<(Document, ParseReport)> 
         fonts: Vec::new(),
         report: ParseReport::default(),
         noted: BTreeSet::new(),
+        container: false,
+        lens: (1.0, None),
     };
     for c in &chunks {
         match &c.tag {
@@ -318,6 +327,8 @@ fn entry_color(f: &[(u8, &[u8])]) -> Option<Color> {
         3 => Some(Color::cmyk8(byte(0)?, byte(1)?, byte(2)?, byte(3)?)),
         // Red, green, blue.
         5 => Some(Color::rgb8(byte(0)?, byte(1)?, byte(2)?)),
+        // Grey.
+        9 => byte(0).map(|v| Color::rgb8(v, v, v)),
         _ => None,
     }
 }
@@ -542,6 +553,8 @@ struct Placement {
     rect: Rect,
     transform: Affine,
     index: u16,
+    /// Its opacity, and effects (its transparency).
+    style: (f64, Vec<Effect>),
 }
 
 struct Ctx {
@@ -558,6 +571,10 @@ struct Ctx {
     report: ParseReport,
     /// Notes already reported once.
     noted: BTreeSet<String>,
+    /// The last attributes read made their curve a clip's frame.
+    container: bool,
+    /// The transparency of the last attributes read: opacity, and a merge mode or mask.
+    lens: (f64, Option<Effect>),
 }
 
 /// What a page builds: its layers, and the open layer with its groups.
@@ -568,6 +585,8 @@ struct PageBuild {
     open: Option<(String, Vec<Vec<Shape>>)>,
     clip_depth: usize,
     pending_image: Option<Placement>,
+    /// The last curve is the frame of a clip, whose contents follow (Curvexa's patch).
+    pending_clip: bool,
     /// The page's images, each one copy that every placement shares.
     images: Vec<Option<(u32, u32, tracedraw_core::SharedBytes)>>,
     text: TextState,
@@ -638,9 +657,35 @@ impl Ctx {
             open: None,
             clip_depth: 0,
             pending_image: None,
+            pending_clip: false,
             images: Vec::new(),
             text: TextState::default(),
         };
+        self.run(d, chunk.start, &mut page, doc, 0);
+        if page.text.undrawn > 0 {
+            self.report.skipped_objects += page.text.undrawn;
+            self.note("text without drawn characters is not read".into());
+        }
+        // Close what the page left open.
+        self.end_layer(&mut page, doc);
+        if page.layers.is_empty() {
+            page.layers
+                .push(Layer::new(doc.ids_mut().layer(), "Layer 1"));
+        }
+        let page_id = doc.ids_mut().page();
+        let name = format!("Page {}", doc.pages.len() + 1);
+        doc.pages.push(Page {
+            id: page_id,
+            name,
+            size: page.size,
+            layers: page.layers,
+            guides: Vec::new(),
+            background: None,
+        });
+    }
+
+    /// The instructions in `d`, which starts at `start` in the file.
+    fn run(&mut self, d: &[u8], start: usize, page: &mut PageBuild, doc: &mut Document, depth: usize) {
         let mut pos = 0usize;
         let mut steps = 0usize;
         while pos.saturating_add(4) <= d.len() && steps < 5_000_000 {
@@ -675,10 +720,13 @@ impl Ctx {
                     .0
                     .first()
                     .and_then(|(_, v)| Cur::at(v, 0).u32())
-                    .and_then(|t| (t as usize).checked_sub(chunk.start));
+                    .and_then(|t| (t as usize).checked_sub(start));
                 if let Some(t) = target.filter(|t| *t >= end && *t <= d.len()) {
-                    if let Some(embedded) = d.get(end..t) {
-                        self.read_embedded(embedded, &mut page, doc);
+                    let embedded = d.get(end..t).unwrap_or(&[]);
+                    if embedded.starts_with(b"proc") {
+                        self.read_clip(embedded, start + end, page, doc, depth);
+                    } else {
+                        self.read_embedded(embedded, page, doc);
                     }
                     pos = t;
                     continue;
@@ -686,29 +734,40 @@ impl Ctx {
                 pos = end;
                 continue;
             }
-            self.instruction(code, body, &mut page, doc);
+            self.instruction(code, body, page, doc);
             pos = end;
         }
-        if page.text.undrawn > 0 {
-            self.report.skipped_objects += page.text.undrawn;
-            self.note("text without drawn characters is not read".into());
+    }
+
+    /// Curvexa's patch: a procedure, the contents of the clip whose frame is the last curve.
+    fn read_clip(&mut self, d: &[u8], start: usize, page: &mut PageBuild, doc: &mut Document, depth: usize) {
+        if !std::mem::take(&mut page.pending_clip) || depth >= CLIPS_DEEP {
+            self.note("contents without a clip are not read".into());
+            return;
         }
-        // Close what the page left open.
-        self.end_layer(&mut page, doc);
-        if page.layers.is_empty() {
-            page.layers
-                .push(Layer::new(doc.ids_mut().layer(), "Layer 1"));
+        let Some(frame) = open_lists(page).last_mut().and_then(Vec::pop) else {
+            return;
+        };
+        // A layer of its own while the contents are read, so nothing in them closes the page's groups.
+        let outer = page.open.take();
+        page.open = Some((String::new(), vec![Vec::new()]));
+        let layers = page.layers.len();
+        let size = Cur::at(d, 4).u32().map_or(0, |n| n as usize);
+        let body = d.get(8..size.saturating_add(8).min(d.len())).unwrap_or(&[]);
+        self.run(body, start + 8, page, doc, depth + 1);
+        self.end_layer(page, doc);
+        let mut contents: Vec<Shape> = page.layers.drain(layers..).flat_map(|l| l.shapes).collect();
+        page.open = outer;
+        // The contents are always one group.
+        if let [Shape { kind: ShapeKind::Group { children }, .. }] = contents.as_mut_slice() {
+            contents = std::mem::take(children);
         }
-        let page_id = doc.ids_mut().page();
-        let name = format!("Page {}", doc.pages.len() + 1);
-        doc.pages.push(Page {
-            id: page_id,
-            name,
-            size: page.size,
-            layers: page.layers,
-            guides: Vec::new(),
-            background: None,
-        });
+        let mut clip = Shape::new(doc.ids_mut().shape(), ShapeKind::ClipFrame { frame: Box::new(frame.clone()), contents });
+        (clip.fill, clip.stroke, clip.opacity) = (Fill::None, None, frame.opacity);
+        if let ShapeKind::ClipFrame { frame, .. } = &mut clip.kind {
+            frame.opacity = 1.0;
+        }
+        push_shape(page, clip);
     }
 
     fn instruction(&mut self, code: i32, body: &[u8], page: &mut PageBuild, doc: &mut Document) {
@@ -730,7 +789,7 @@ impl Ctx {
                     }
                 }
             }
-            END_PAGE | COLOR_CONTEXT => {}
+            END_PAGE | COLOR_CONTEXT | BEGIN_PROCEDURE | END_PROCEDURE | PROCEDURE_PART => {}
             BEGIN_LAYER => {
                 self.end_layer(page, doc);
                 let f = fields(body, 0).0;
@@ -754,6 +813,7 @@ impl Ctx {
                     if page.clip_depth > 0 {
                         self.note("clipping regions are not applied".into());
                     }
+                    page.pending_clip = std::mem::take(&mut self.container);
                     push_shape(page, shape);
                 } else {
                     self.report.skipped_objects += 1;
@@ -971,12 +1031,15 @@ impl Ctx {
             crate::place_by_rule(f, angle, b, true);
         }
         shape.stroke = stroke;
+        self.lens_on(&mut shape, b);
         Some(shape)
     }
 
     /// Rendering attributes: a mask (1 fill, 2 outline, 4 lens, 8 canvas,
     /// 16 container), then one field list for each part the mask names.
+    /// Lenses and containers are kept in `self.lens` and `self.container`.
     fn attributes(&mut self, a: &[u8]) -> (Fill, Option<Stroke>) {
+        (self.lens, self.container) = ((1.0, None), false);
         let Some(&mask) = a.first() else {
             return (Fill::None, None);
         };
@@ -991,15 +1054,51 @@ impl Ctx {
             }
         }
         if mask & 2 != 0 {
-            let (f, _) = fields(a, pos);
+            let (f, next) = fields(a, pos);
+            pos = next;
             if let Some(i) = field(&f, 1).and_then(|v| Cur::at(v, 0).u16()) {
                 stroke = self.stroke(i);
             }
         }
         if mask & 4 != 0 {
-            self.note("lenses are not read yet".into());
+            let (f, next) = fields(a, pos);
+            pos = next;
+            match self.transparency(&f) {
+                Some(l) => self.lens = l,
+                None => self.note("lenses are not read yet".into()),
+            }
         }
+        if mask & 8 != 0 {
+            pos = fields(a, pos).1;
+        }
+        // Field 1: the number of the procedure with the contents, which follows.
+        self.container = mask & 16 != 0 && field(&fields(a, pos).0, 1).is_some();
         (fill, stroke)
+    }
+
+    /// Curvexa's patch: a lens of type 1, transparency. Field 5: a list with the fill whose
+    /// greys are the opacity, two bytes (the second 1 for a fountain), for a fountain its
+    /// kind and ends, the transparency in percent (f64) and 100; field 6: the merge mode.
+    fn transparency(&mut self, f: &[(u8, &[u8])]) -> Option<(f64, Option<Effect>)> {
+        if Cur::at(field(f, 1)?, 0).u16()? != 1 {
+            return None;
+        }
+        let merge = field(f, 6).and_then(|v| Cur::at(v, 0).u32()).unwrap_or(0);
+        let merge = crate::parse::style_merge_mode(i64::from(merge))?;
+        let how = field(f, 5)?;
+        let (list, next) = fields(how, 0);
+        let mut c = Cur::at(how, next);
+        c.u8()?;
+        if c.u8()? == 0 {
+            let opacity = 1.0 - (c.f64()? / 100.0).clamp(0.0, 1.0);
+            let plain = merge == tracedraw_core::live::MergeMode::Normal;
+            let mask = Fill::Solid(Color::WHITE);
+            return Some((opacity, (!plain).then_some(Effect::Transparency { mask, merge, target: 2 })));
+        }
+        match self.fill(field(&list, 1)?) {
+            Fill::None => None,
+            mask => Some((1.0, Some(Effect::Transparency { mask, merge, target: 2 }))),
+        }
     }
 
     /// A fill: its type (u16), then a field list. Type 1, uniform: field 1
@@ -1143,6 +1242,19 @@ impl Ctx {
         })
     }
 
+    /// The transparency last read, on the shape it was read for, whose box is `b`.
+    fn lens_on(&mut self, shape: &mut Shape, b: Rect) {
+        let (opacity, effect) = std::mem::replace(&mut self.lens, (1.0, None));
+        shape.opacity = opacity;
+        shape.effects.extend(effect.map(|mut e| {
+            if let Effect::Transparency { mask: Fill::Fountain(f), .. } = &mut e {
+                let angle = f.angle;
+                crate::place_by_rule(f, angle, b, true);
+            }
+            e
+        }));
+    }
+
     /// An image placement, field 2: the image's extent and its crop (left,
     /// top, right, bottom as i32 each), a matrix (u16 type; type 2 is
     /// followed by six doubles a, b, c, d, e, f with x' = a x + c y + e),
@@ -1171,6 +1283,8 @@ impl Ctx {
 
     fn placement(&mut self, body: &[u8], page: Size) -> Option<Placement> {
         let f = fields(body, 0).0;
+        // Field 1: attributes, for the transparency.
+        self.attributes(field(&f, 1).unwrap_or(&[]));
         let mut c = Cur::at(field(&f, 2)?, 0);
         let (l, t, r, b) = (c.i32()?, c.i32()?, c.i32()?, c.i32()?);
         c.pos += 16;
@@ -1200,10 +1314,14 @@ impl Ctx {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return None;
         }
+        let transform = Affine::translate((page.width / 2.0, page.height / 2.0)) * matrix;
+        let mut style = Shape::new(tracedraw_core::ShapeId(0), ShapeKind::Group { children: vec![] });
+        self.lens_on(&mut style, transform.transform_rect_bbox(rect));
         Some(Placement {
             rect,
-            transform: Affine::translate((page.width / 2.0, page.height / 2.0)) * matrix,
+            transform,
             index,
+            style: (style.opacity, style.effects),
         })
     }
 
@@ -1317,6 +1435,7 @@ fn image_shape(
         },
     );
     s.transform = p.transform;
+    (s.opacity, s.effects) = p.style;
     s.fill = Fill::None;
     s.stroke = None;
     s

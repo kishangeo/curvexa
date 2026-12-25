@@ -704,10 +704,8 @@ impl Shape {
         Shape { id: 0, geometry, transform, fill: Fill::None, stroke: Some(Stroke::solid(Color::BLACK, 0.5)), opacity: 1.0, even_odd: false, blend: Blend::Normal, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], hidden: false, locked: false, fade: None, path_cache: PathCache::default(), mask: None, mask_pieces: None, together: false }
     }
 
-    /// The drawable shapes inside this one (itself unless it is a group), with
-    /// transforms and opacity composed down to page space.
     /// A child of this group or PowerClip, moved into this shape's parent space.
-    fn adopt(&self, child: &Shape) -> Shape {
+    pub fn adopt(&self, child: &Shape) -> Shape {
         let mut c = child.clone();
         c.transform = self.transform * c.transform;
         c.opacity *= self.opacity;
@@ -749,7 +747,7 @@ impl Shape {
     }
 
     /// Something of this group or PowerClip is a lens, which looks through to what is beneath.
-    fn has_lens(&self) -> bool {
+    pub fn has_lens(&self) -> bool {
         self.lens.is_some()
             || match &self.geometry {
                 Geometry::Group(v) => v.iter().any(Shape::has_lens),

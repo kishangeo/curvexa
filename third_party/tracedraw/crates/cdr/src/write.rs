@@ -1089,8 +1089,8 @@ fn disp(v: Ver, png: &[u8]) -> Option<Vec<u8>> {
     let mut b = Vec::new();
     b.extend_from_slice(&8u32.to_le_bytes());
     b.extend_from_slice(&40u32.to_le_bytes());
-    b.extend_from_slice(&(side as i32).to_le_bytes());
-    b.extend_from_slice(&(side as i32).to_le_bytes());
+    b.extend_from_slice(&(side ).to_le_bytes());
+    b.extend_from_slice(&(side ).to_le_bytes());
     b.extend_from_slice(&1u16.to_le_bytes());
     b.extend_from_slice(&bpp.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
@@ -1147,8 +1147,8 @@ fn png_to_bmp(png: &[u8]) -> Option<Vec<u8>> {
     b.extend_from_slice(&[0; 4]);
     b.extend_from_slice(&54u32.to_le_bytes());
     b.extend_from_slice(&40u32.to_le_bytes());
-    b.extend_from_slice(&(w as i32).to_le_bytes());
-    b.extend_from_slice(&(h as i32).to_le_bytes());
+    b.extend_from_slice(&(w ).to_le_bytes());
+    b.extend_from_slice(&(h ).to_le_bytes());
     b.extend_from_slice(&1u16.to_le_bytes());
     b.extend_from_slice(&24u16.to_le_bytes());
     b.extend_from_slice(&[0; 4]);
@@ -3381,39 +3381,45 @@ fn mask_mean_opacity(e: &tracedraw_core::live::Effect) -> Option<f64> {
 /// transparency effect, 0 (normal) when it has none. The reverse of the
 /// reader's table.
 fn merge_code(s: &Shape) -> u32 {
-    use tracedraw_core::live::{Effect, MergeMode as M};
+    use tracedraw_core::live::Effect;
     let m = s.effects.iter().find_map(|e| match e {
-        Effect::Transparency { merge, mask: Fill::Solid(_), .. } => Some(*merge),
+        Effect::Transparency { merge, .. } => Some(*merge),
         _ => None,
     });
+    m.map_or(0, merge_number)
+}
+
+/// Curvexa's patch: CorelDRAW's number for a merge mode, 0 for normal and unknown ones.
+pub fn merge_number(m: tracedraw_core::live::MergeMode) -> u32 {
+    use tracedraw_core::live::MergeMode as M;
     match m {
-        Some(M::And) => 1,
-        Some(M::Or) => 2,
-        Some(M::Xor) => 3,
-        Some(M::Invert) => 6,
-        Some(M::Add) => 7,
-        Some(M::Subtract) => 8,
-        Some(M::Multiply) => 9,
-        Some(M::Divide) => 10,
-        Some(M::IfLighter) => 11,
-        Some(M::IfDarker) => 12,
-        Some(M::Texturize) => 13,
-        Some(M::Color) => 14,
-        Some(M::Hue) => 15,
-        Some(M::Saturation) => 16,
-        Some(M::Lightness) => 17,
-        Some(M::Red) => 18,
-        Some(M::Green) => 19,
-        Some(M::Blue) => 20,
-        Some(M::Difference) => 24,
-        Some(M::Behind) => 27,
-        Some(M::Screen) => 28,
-        Some(M::Overlay) => 29,
-        Some(M::SoftLight) => 30,
-        Some(M::HardLight) => 31,
-        Some(M::ColorDodge) => 33,
-        Some(M::ColorBurn) => 34,
-        Some(M::Exclusion) => 36,
+        M::And => 1,
+        M::Or => 2,
+        M::Xor => 3,
+        M::Invert => 6,
+        M::Add => 7,
+        M::Subtract => 8,
+        M::Multiply => 9,
+        M::Divide => 10,
+        M::IfLighter => 11,
+        M::IfDarker => 12,
+        M::Texturize => 13,
+        M::Color => 14,
+        M::Hue => 15,
+        M::Saturation => 16,
+        M::Lightness => 17,
+        M::Red => 18,
+        M::Green => 19,
+        M::Blue => 20,
+        M::Difference => 24,
+        M::Behind => 27,
+        M::Screen => 28,
+        M::Overlay => 29,
+        M::SoftLight => 30,
+        M::HardLight => 31,
+        M::ColorDodge => 33,
+        M::ColorBurn => 34,
+        M::Exclusion => 36,
         _ => 0,
     }
 }
@@ -3441,6 +3447,31 @@ fn uniform_transparency_record(number: u32, opacity: f64, merge: u32, mask_fill:
     out.extend_from_slice(&0x514u32.to_le_bytes());
     out.extend_from_slice(&117u32.to_le_bytes());
     out.extend_from_slice(&body);
+    out
+}
+
+/// Curvexa's patch: a fountain transparency's record, as [`uniform_transparency_record`], with 1
+/// at 29, the object's id at 33, its kind at 37 (1 linear, 2 radial, 3 conical, 4 square), its
+/// ends in the object's own coordinates at 41, from 0 to 100 percent, and its fill, whose
+/// greys are the opacity.
+fn fade_record(number: u32, object: u32, f: &tracedraw_core::Fountain, b: Rect, merge: u32, fill: u32) -> Vec<u8> {
+    use tracedraw_core::{Fountain, FountainKind};
+    let mut out = uniform_transparency_record(number, 1.0, merge, fill);
+    let mut put = |at: usize, v: &[u8]| out[8 + at..8 + at + v.len()].copy_from_slice(v);
+    put(29, &1u32.to_le_bytes());
+    put(33, &object.to_le_bytes());
+    put(37, &u16::from(fountain_type(f.kind)).to_le_bytes());
+    let (sin, cos) = f.angle.to_radians().sin_cos();
+    let ends = match f.handles {
+        Some(h) => [h.start, h.end],
+        None if f.kind == FountainKind::Linear => [Point::new(-cos, -sin), Point::new(cos, sin)],
+        None => [f.offset, Point::new(f.offset.x + 1.0, f.offset.y)],
+    };
+    for (i, p) in ends.into_iter().enumerate() {
+        let p = Fountain::rel_to_page(b, p);
+        put(41 + 8 * i, &units(p.x).to_le_bytes());
+        put(45 + 8 * i, &units(p.y).to_le_bytes());
+    }
     out
 }
 
@@ -3651,7 +3682,7 @@ fn obbx_bytes(r: Rect, outline: f64) -> Vec<u8> {
 /// with its kind, angle, centre offsets (percent) and scale, and the part
 /// it applies to (the layout read in `text::object_transparency_mask`).
 /// `None` when the mask's ends are not plain colours.
-fn graded_transparency_json(g: (&tracedraw_core::Fountain, u8)) -> Option<String> {
+fn graded_transparency_json(g: (&tracedraw_core::Fountain, u8), merge: u32) -> Option<String> {
     use tracedraw_core::FountainKind;
     let (f, target) = g;
     let mut f = f.clone();
@@ -3693,7 +3724,7 @@ fn graded_transparency_json(g: (&tracedraw_core::Fountain, u8)) -> Option<String
     let spread = u8::from(f.kind == FountainKind::Conical && !f.once_round);
     let nil = "00000000-0000-0000-0000-000000000000";
     Some(format!(
-        r#"{{"mode":"0","fill":{{"type":"2","fountainType":"{kind}","angle":"{}","xCenterOffset":"{}","yCenterOffset":"{}","xScale":"{sx}","yScale":"{sy}","primaryColor":"GRAY255,USER,{},100,{nil}","secondaryColor":"GRAY255,USER,{},100,{nil}","primaryAlpha":"255","secondaryAlpha":"255","spreadMethod":"{spread}","numSteps":"0","mergeMode":"0"}},"appliesTo":"{}","startTransparency":"0","endTransparency":"1"}}"#,
+        r#"{{"mode":"{merge}","fill":{{"type":"2","fountainType":"{kind}","angle":"{}","xCenterOffset":"{}","yCenterOffset":"{}","xScale":"{sx}","yScale":"{sy}","primaryColor":"GRAY255,USER,{},100,{nil}","secondaryColor":"GRAY255,USER,{},100,{nil}","primaryAlpha":"255","secondaryAlpha":"255","spreadMethod":"{spread}","numSteps":"0","mergeMode":"0"}},"appliesTo":"{}","startTransparency":"0","endTransparency":"1"}}"#,
         angle,
         offset.x * 50.0,
         offset.y * 50.0,
@@ -3768,7 +3799,7 @@ fn object_style_json(
         // of such curves, was clicked (#1226).
         None => NO_OUTLINE_JSON.to_string(),
     };
-    let transparency = if let Some(g) = graded.and_then(graded_transparency_json) {
+    let transparency = if let Some(g) = graded.and_then(|g| graded_transparency_json(g, merge)) {
         g
     } else if opacity < 0.999 || merge != 0 {
         let t = ((1.0 - opacity.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0;
@@ -5966,29 +5997,39 @@ impl<'a> Writer<'a> {
         let v = self.v;
         // Files measure a fountain fill's angle from the object's x axis
         // (#1257); ours is on the page.
-        let fill_id = match fill {
-            Fill::Fountain(f) => {
-                let mut f = f.clone();
-                crate::turn_fountain(&mut f, transform, -1.0);
-                // Curvexa's patch: the nodes in the object's own box, or what shows the same
-                // by the older versions' rule.
-                if let Some(h) = f.handles {
-                    use tracedraw_core::{geometry::Shape as _, Fountain};
-                    let local = s.local_path();
-                    let (lb, pb) = (local.bounding_box(), (s.transform * local.clone()).bounding_box());
-                    let back = s.transform.inverse();
-                    let own = |p: Point| Fountain::page_to_rel(lb, back * Fountain::rel_to_page(pb, p));
-                    if s.transform.determinant().abs() > 1e-12 {
-                        f.handles = Some(tracedraw_core::style::FountainHandles { start: own(h.start), end: own(h.end), skew: own(h.skew) });
-                    }
-                    if v.0 < 17 {
-                        f = crate::by_rule(&f, lb, false);
+        let placed = |f: &tracedraw_core::Fountain, fade: bool| {
+            let mut f = f.clone();
+            crate::turn_fountain(&mut f, transform, -1.0);
+            // Curvexa's patch: the nodes in the object's own box, or what shows the same
+            // by the older versions' rule.
+            if let Some(h) = f.handles {
+                use tracedraw_core::{geometry::Shape as _, Fountain};
+                let local = s.local_path();
+                let (lb, pb) = (local.bounding_box(), (s.transform * local.clone()).bounding_box());
+                let back = s.transform.inverse();
+                let own = |p: Point| Fountain::page_to_rel(lb, back * Fountain::rel_to_page(pb, p));
+                if s.transform.determinant().abs() > 1e-12 {
+                    f.handles = Some(tracedraw_core::style::FountainHandles { start: own(h.start), end: own(h.end), skew: own(h.skew) });
+                }
+                if v.0 < 17 {
+                    let own = f;
+                    f = crate::by_rule(&own, lb, false);
+                    if fade {
+                        // Its ends stand in its record, whatever the version.
+                        (f.stops, f.edge_pad, f.handles) = (own.stops, 0.0, own.handles);
                     }
                 }
-                self.fill_id(&Fill::Fountain(f))
             }
+            f
+        };
+        let fill_id = match fill {
+            Fill::Fountain(f) => self.fill_id(&Fill::Fountain(placed(f, false))),
             _ => self.fill_id(fill),
         };
+        // Curvexa's patch: a fade is a fountain of greys, a fill of its own that the
+        // transparency's record names, in every version from 13.
+        let fade = self.graded.get(&s.id).filter(|_| v.tagged()).map(|(f, _)| placed(f, true));
+        let fade = fade.map(|f| (self.fill_id(&Fill::Fountain(f.clone())), f));
         let outline_id = self.outline_id(s.stroke.as_ref());
         let id = self.next_object;
         self.next_object += 1;
@@ -6074,7 +6115,12 @@ impl<'a> Writer<'a> {
         // 2018 writes for one (the same 117 bytes in versions 13 to 20),
         // without which that program draws the object opaque even when the
         // style string names a transparency.
-        if s.opacity < 0.999 && !v.tagged() {
+        if let Some((fill, f)) = &fade {
+            let n = self.next_transparency;
+            self.next_transparency += 1;
+            use tracedraw_core::geometry::Shape as _;
+            args.push((ARG_OPACITY, fade_record(n, id, f, s.local_path().bounding_box(), merge, *fill)));
+        } else if s.opacity < 0.999 && !v.tagged() {
             args.push((ARG_OPACITY, opacity_arg(v, s.opacity)));
         } else if s.opacity < 0.999 || merge != 0 {
             let n = self.next_transparency;
@@ -6106,7 +6152,7 @@ impl<'a> Writer<'a> {
         // Curvexa: an object with a transparency is flagged 8 in the third
         // byte, as CorelDRAW 2018 saves one; without the flag that program
         // reads the transparency but draws the object opaque.
-        if (s.opacity < 0.999 || merge != 0) && v.tagged() {
+        if (s.opacity < 0.999 || merge != 0 || fade.is_some()) && v.tagged() {
             flags[2] |= TRANSPARENT_FLAG;
         }
         if text.is_some() {
@@ -6145,7 +6191,7 @@ impl<'a> Writer<'a> {
                 // CorelDRAW 2018 writes it; without it that program loads
                 // the transparency with a zero transform and draws the
                 // object opaque.
-                chunk(b"ftil", if (s.opacity < 0.999 || merge != 0) && v.tagged() { [ftil(), ftil()].concat() } else { ftil() }),
+                chunk(b"ftil", if (s.opacity < 0.999 || merge != 0 || fade.is_some()) && v.tagged() { [ftil(), ftil()].concat() } else { ftil() }),
                 list(b"trfl", trfl),
             ],
         ));
@@ -6432,8 +6478,15 @@ impl<'a> Writer<'a> {
                 _ => None,
             });
             match graded {
-                Some(g) if self.v.style_strings() => {
-                    self.graded.insert(main.id, g);
+                Some((mut f, target)) if self.v.tagged() => {
+                    // Curvexa's patch: a uniform transparency on top is worked into the greys.
+                    let part = main.opacity.clamp(0.0, 1.0);
+                    main.opacity = 1.0;
+                    for stop in &mut f.stops {
+                        let g = (stop.color.luminance() as f64 * part * 255.0).round().clamp(0.0, 255.0) as u8;
+                        stop.color = Color::rgb8(g, g, g);
+                    }
+                    self.graded.insert(main.id, (f, target));
                 }
                 _ => {
                     if let Some(o) = s.effects.iter().find_map(mask_mean_opacity) {
