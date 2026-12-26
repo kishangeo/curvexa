@@ -805,7 +805,87 @@ pub fn listed(spans: &[TextSpan], para: &Para) -> usize {
 
 // Limitation: caret lookup is O(chars x glyphs) per run and ligatures put inner carets after the ligature; fine for artistic text.
 fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
-    shape_stretched(spans, font, size, line_height, align, para, None)
+    let Some((split, from)) = with_borrowed(spans, font) else { return shape_stretched(spans, font, size, line_height, align, para, None) };
+    let (parts, carets, mut glyphs) = shape_stretched(&split, font, size, line_height, align, para, None);
+    let mut paths = vec![BezPath::new(); spans.len()];
+    for (p, &i) in parts.iter().zip(&from) {
+        paths[i].extend(p.iter());
+    }
+    glyphs.iter_mut().for_each(|g| g.span = from[g.span]);
+    (paths, carets, glyphs)
+}
+
+/// The spans with the characters their fonts lack in fonts that have them, and for each the span
+/// it came from; `None` where nothing is missing.
+fn with_borrowed(spans: &[TextSpan], font: &str) -> Option<(Vec<TextSpan>, Vec<usize>)> {
+    if spans.iter().all(|s| s.text.is_ascii()) {
+        return None;
+    }
+    let (mut out, mut from) = (vec![], vec![]);
+    for (i, s) in spans.iter().enumerate() {
+        let mut parts: Vec<(Option<String>, String)> = vec![];
+        for c in s.text.chars() {
+            // Accents and joiners go with the letter before them.
+            let follows = matches!(c as u32, 0x300..=0x36F | 0x200C | 0x200D | 0xFE00..=0xFE0F);
+            let own = match parts.last() {
+                Some(p) if follows => p.0.clone(),
+                _ => borrowed(s.font.as_deref().unwrap_or(font), s.bold, s.italic, c),
+            };
+            // The spaces between borrowed words go with them: fewer, longer runs.
+            if let [.., before, spaces] = &mut parts[..] {
+                if own.is_some() && before.0 == own && spaces.1.trim_matches(' ').is_empty() {
+                    before.1.push_str(&spaces.1);
+                    parts.pop();
+                }
+            }
+            match parts.last_mut() {
+                Some(p) if p.0 == own => p.1.push(c),
+                _ => parts.push((own, c.into())),
+            }
+        }
+        if parts.is_empty() {
+            parts.push((None, String::new()));
+        }
+        for (own, text) in parts {
+            out.push(TextSpan { font: own.or_else(|| s.font.clone()), text, ..s.clone() });
+            from.push(i);
+        }
+    }
+    (out.len() > spans.len() || out.iter().zip(spans).any(|(a, b)| a.font != b.font)).then_some((out, from))
+}
+
+/// The family to take `c` from if `family` has no such character and another has.
+fn borrowed(family: &str, bold: bool, italic: bool, c: char) -> Option<String> {
+    // Ones not drawn, and those that mean something else in every font.
+    if c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c as u32, 0xAD | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xE000..=0xF8FF | 0xFEFF) {
+        return None;
+    }
+    type Known = std::collections::HashMap<(String, bool, bool, char), Option<String>>;
+    static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> = std::sync::LazyLock::new(Default::default);
+    let key = (family.to_string(), bold, italic, c);
+    if let Some(f) = KNOWN.lock().unwrap().get(&key) {
+        return f.clone();
+    }
+    let has = |id: fontdb::ID| {
+        let drawn = |data: &[u8], index| {
+            let f = rustybuzz::ttf_parser::Face::parse(data, index).ok()?;
+            f.outline_glyph(symbol_char(c, &f).1?, &mut Builder(BezPath::new()))
+        };
+        fonts().with_face_data(id, |data, index| drawn(data, index).is_some()).unwrap_or(false)
+    };
+    let set = |name: &str| face(name, bold, italic).is_some_and(|f| has(f.0));
+    // Like the text's own first, then those with many signs, then any.
+    const FIRST: [&str; 12] = ["Arial", "Times New Roman", "Segoe UI", "Cambria Math", "Segoe UI Symbol", "Nirmala UI", "Microsoft YaHei", "Arial Unicode MS", "Apple Symbols", "DejaVu Sans", "Noto Sans", "Noto Sans Symbols2"];
+    let installed = |name: &str| fonts().faces().any(|f| f.families.iter().any(|(n, _)| n == name));
+    let found = if set(family) {
+        None
+    } else {
+        FIRST.iter().find(|n| installed(n) && set(n)).map(|n| n.to_string()).or_else(|| {
+            fonts().faces().filter(|f| f.style == fontdb::Style::Normal && has(f.id)).filter_map(|f| f.families.first()).map(|(n, _)| n.clone()).find(|n| set(n))
+        })
+    };
+    KNOWN.lock().unwrap().insert(key, found.clone());
+    found
 }
 
 /// `stretch`: extra room after every space of each line, which justified text works out for itself in a first pass.
@@ -1794,5 +1874,23 @@ mod fallback_tests {
         }
         let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name("No Such Font Anywhere"), fontdb::Family::SansSerif], ..Default::default() });
         assert!(id.is_some(), "the sans-serif fallback must be an installed font");
+    }
+
+    /// A character the font lacks is drawn from another font, not as an empty box.
+    #[test]
+    fn missing_characters_are_borrowed() {
+        use super::*;
+        let texts = [TextSpan { text: "at ".into(), ..Default::default() }, TextSpan { text: "a \u{223C}\u{2192}\u{915} b".into(), underline: true, ..Default::default() }];
+        let glyphs = glyphs_para(&texts, "Arial", 20.0, 24.0, Align::Left, &Default::default());
+        if borrowed("Arial", false, false, '\u{915}').is_none() {
+            return; // no such font here
+        }
+        assert!(glyphs.iter().all(|g| g.glyph != 0 && g.span < 2), "{glyphs:?}");
+        let n = texts.iter().map(|s| s.text.chars().count()).sum::<usize>();
+        assert_eq!(carets_para(&texts, "Arial", 20.0, 24.0, Align::Left, &Default::default()).len(), n + 1);
+        assert_eq!(layout_para(&texts, "Arial", 20.0, 24.0, Align::Left, &Default::default()).len(), 2);
+        assert!(with_borrowed(&[TextSpan { text: "caf\u{e9} \u{2013} e\u{301}".into(), ..Default::default() }], "Arial").is_none(), "nothing is missing");
+        // Words of another script stay in one run with their spaces.
+        assert_eq!(with_borrowed(&[TextSpan { text: "a \u{915}\u{916} \u{917} \u{915} b".into(), ..Default::default() }], "Arial").unwrap().0.len(), 3);
     }
 }

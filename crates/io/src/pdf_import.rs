@@ -267,13 +267,12 @@ fn list_marker(s: &str) -> bool {
     }
 }
 
-/// Letters of one line still being added to.
+/// Letters of one line in one look.
 struct Line1 {
     /// Glyph space of the first letter (1000 units to the size, y up) to the page.
     place: Affine,
     face: Face,
     fill: Color,
-    opacity: f64,
     words: String,
     /// Where the last letter ends and the last ink is, in the first one's glyph space.
     end: f64,
@@ -281,6 +280,19 @@ struct Line1 {
     /// How far letters inside words stand apart beyond their own widths, and how many pairs.
     apart: f64,
     pairs: usize,
+}
+
+impl Line1 {
+    /// Glyph space `m` seen from this run's: its scale and where it starts, if it is not turned or slanted.
+    fn sees(&self, m: Affine) -> Option<(f64, Point)> {
+        let [a, b, c, d, x, y] = (self.place.inverse() * m).as_coeffs();
+        (a > 0.0 && b.abs() < 0.01 * a && c.abs() < 0.01 * a && (d - a).abs() < 0.01 * a).then_some((a, Point::new(x, y)))
+    }
+}
+
+/// The run whose size and height the others in the line are measured by: the one with most letters.
+fn main_run(line: &[Line1]) -> &Line1 {
+    line.iter().rev().max_by_key(|l| l.words.chars().filter(|c| !c.is_whitespace()).count()).unwrap()
 }
 
 #[derive(Clone, PartialEq)]
@@ -372,7 +384,9 @@ impl Faces {
 struct Art {
     out: Vec<Shape>,
     open: Vec<(Inside, Vec<Shape>)>,
-    line: Option<Line1>,
+    /// The line of text under way, and its opacity.
+    line: Vec<Line1>,
+    see: f64,
     faces: Faces,
     report: Report,
     /// How many things were drawn, and the last gradient with where it shows: a mask that
@@ -404,15 +418,102 @@ impl Art {
 
     /// The line of text under way becomes an object.
     fn flush(&mut self) {
-        let Some(l) = self.line.take() else { return };
+        let mut line = std::mem::take(&mut self.line);
+        while line.last().is_some_and(|l| l.words.trim().is_empty()) {
+            line.pop();
+        }
+        let whole = if line.len() > 1 { Self::mixed(&line) } else { None };
+        let made = whole.map_or_else(|| line.iter().filter_map(Self::single).collect(), |s| vec![s]);
+        for mut s in made {
+            s.opacity = self.see;
+            self.put(vec![s], None, Blend::Normal);
+        }
+    }
+
+    /// A line in several looks as one text, if its letters can be set where the page has them.
+    fn mixed(line: &[Line1]) -> Option<Shape> {
+        let main = main_run(line);
+        let [_, _, c, d, ..] = main.place.as_coeffs();
+        let size = (1000.0 * c.hypot(d) * 1e4).round() / 1e4;
+        (size > 0.0).then_some(())?;
+        let k = size / 1000.0;
+        // Each run's scale and place in the text, y up.
+        let seen: Vec<(f64, Point)> = line.iter().map(|l| main.sees(l.place)).collect::<Option<_>>()?;
+        let left = seen[0].1.x;
+        let mut spans: Vec<text::TextSpan> = line
+            .iter()
+            .zip(&seen)
+            .map(|(l, &(scale, at))| {
+                let near = |v: f64, to: f64| (v - to).abs() < 0.02;
+                let up = at.y / 1000.0;
+                let script = match near(scale, text::SCRIPT_SCALE) {
+                    true if near(up, text::SUPER_RAISE) => text::Script::Super,
+                    true if near(up, -text::SUB_DROP) => text::Script::Sub,
+                    _ => text::Script::Normal,
+                };
+                let own = script == text::Script::Normal;
+                let apart = if l.pairs > 0 { l.apart / l.pairs as f64 } else { 0.0 };
+                text::TextSpan {
+                    text: l.words.clone(),
+                    font: (l.face.family != main.face.family).then(|| l.face.family.clone()),
+                    size: (own && (scale - 1.0).abs() > 0.01).then_some((size * scale * 1e4).round() / 1e4),
+                    bold: l.face.bold,
+                    italic: l.face.italic,
+                    script,
+                    shift: if own && up.abs() > 0.005 { up * size } else { 0.0 },
+                    tracking: if apart.abs() < 4.0 { 0.0 } else { apart / 1000.0 },
+                    color: (l.fill != main.fill).then_some(l.fill),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        if let Some(l) = spans.last_mut() {
+            l.text.truncate(l.text.trim_end().len());
+        }
+        let geometry = |spans: &[text::TextSpan], word_spacing: f64| Geometry::Text { text: text::plain(spans), font: main.face.family.clone(), size, spans: spans.to_vec(), align: text::Align::Left, wrap: None, para: text::Para { word_spacing, ..Default::default() } };
+        // How much wider each run is on the page than set in its font.
+        let carets = text::carets_para(&spans, &main.face.family, size, size, text::Align::Left, &Default::default());
+        let last = line.len() - 1;
+        let ink = (seen[last].1.x + line[last].ink * seen[last].0 - left) * k - geometry(&spans, 0.0).to_local_path().bounding_box().x1;
+        let (mut chars, mut off) = (0, vec![0.0]);
+        for i in 1..=last {
+            chars += spans[i - 1].text.chars().count();
+            off.push((seen[i].1.x - left) * k - carets.get(chars)?.0);
+        }
+        off.push(ink);
+        let short: Vec<f64> = off.windows(2).map(|w| w[1] - w[0]).collect();
+        // Justified lines: the words are set apart, the same throughout; what is left goes between the run's letters.
+        let spaces: Vec<f64> = spans.iter().map(|s| s.text.matches(' ').count() as f64).collect();
+        let all: f64 = spaces.iter().sum();
+        let mut words = if all > 0.0 { short.iter().zip(&spaces).filter(|s| *s.1 > 0.0).map(|s| s.0).sum::<f64>() / all } else { 0.0 };
+        if (words * all).abs() < 0.004 * size {
+            words = 0.0;
+        }
+        let mut left_over = 0.0;
+        for (i, s) in spans.iter_mut().enumerate() {
+            left_over += short[i] - words * spaces[i];
+            if left_over.abs() > 0.01 * size {
+                let more = left_over / (s.text.chars().count().max(1) as f64 * size * seen[i].0);
+                if more.abs() > 0.15 {
+                    return None;
+                }
+                (s.tracking, left_over) = (s.tracking + more, 0.0);
+            }
+        }
+        let mut s = Shape::new(geometry(&spans, words), main.place * Affine::translate((left, 0.0)) * Affine::scale_non_uniform(1.0 / k, -1.0 / k));
+        (s.fill, s.stroke) = (Fill::Solid(main.fill), None);
+        Some(s)
+    }
+
+    fn single(l: &Line1) -> Option<Shape> {
         if l.words.trim().is_empty() {
-            return;
+            return None;
         }
         // The size is how high the letters are; what is left is a turn, a slant or a stretch.
         let [_, _, c, d, ..] = l.place.as_coeffs();
         let size = (1000.0 * c.hypot(d) * 1e4).round() / 1e4;
         if size <= 0.0 {
-            return;
+            return None;
         }
         let words = l.words.trim_end().to_string();
         let letter = if l.pairs > 0 { l.apart / l.pairs as f64 } else { 0.0 };
@@ -429,8 +530,8 @@ impl Art {
             geometry = if spaces > 0 { made(letter, short / spaces as f64) } else { made(letter + short / (letters - 1) as f64, 0.0) };
         }
         let mut s = Shape::new(geometry, l.place * Affine::scale_non_uniform(1000.0 / size, -1000.0 / size));
-        (s.fill, s.stroke, s.opacity) = (Fill::Solid(l.fill), None, l.opacity);
-        self.put(vec![s], None, Blend::Normal);
+        (s.fill, s.stroke) = (Fill::Solid(l.fill), None);
+        Some(s)
     }
 
     /// A soft mask, drawn on its own.
@@ -638,24 +739,51 @@ impl Art {
             return true;
         }
         let (fill, opacity) = self.colour(c);
-        // Whether they go on where the last ones stopped, on the same line.
-        let joins = self.line.as_ref().is_some_and(|l| {
-            let [a, b, c, d, x, y] = (l.place.inverse() * place).as_coeffs();
-            (a - 1.0).abs() < 0.01 && b.abs() < 0.01 && c.abs() < 0.01 && (d - 1.0).abs() < 0.01 && y.abs() < 20.0 && (x - l.end) > -150.0 && (x - l.end) < 700.0 && l.face == face && l.fill == fill && l.opacity == opacity
-        });
+        // Whether they go on where the last ones stopped, in the same look or in another.
+        let blank = glyphs.iter().all(|g| g.1.trim().is_empty());
+        let mut same = false;
+        let joins = self.see == opacity
+            && self.line.last().is_some_and(|l| {
+                let Some((scale, at)) = l.sees(place) else { return false };
+                let gap = at.x - l.end;
+                // A space has no look but its size.
+                if (scale - 1.0).abs() < 0.01 && at.y.abs() < 20.0 && gap > -150.0 && gap < 700.0 && (blank || l.face == face && l.fill == fill) {
+                    same = true;
+                    return true;
+                }
+                // On the line's height, or small letters above or below it.
+                let main = main_run(&self.line);
+                let Some((scale, up)) = main.sees(place).map(|m| (m.0, m.1.y)) else { return false };
+                let em = l.place.determinant().abs().sqrt() / main.place.determinant().abs().sqrt();
+                let gap = gap * em / scale.max(1.0);
+                gap > -150.0 && gap < 500.0 && scale > 0.3 && scale < 3.0 && (up.abs() < 20.0 || scale < 0.85 && up.abs() < 600.0 || scale > 1.0 / 0.85 && up.abs() < 600.0 * scale)
+            });
         if !joins {
             self.flush();
         }
-        let fresh = |place| Line1 { place, face: face.clone(), fill: fill.clone(), opacity, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0 };
+        self.see = opacity;
+        let fresh = |place| Line1 { place, face: face.clone(), fill, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0 };
+        if joins && !same {
+            let l = self.line.last_mut().unwrap();
+            let gap = (l.place.inverse() * place * Point::ZERO).x - l.end;
+            if list_marker(l.words.trim_end()) && gap > if l.words.ends_with(' ') { 60.0 } else { 340.0 } {
+                self.flush();
+            } else if gap > 180.0 && !l.words.ends_with(' ') && !glyphs[0].1.starts_with(' ') {
+                l.words.push(' ');
+            }
+            self.line.push(fresh(place));
+        }
         for (g, (o, word)) in run.glyphs().iter().zip(&glyphs) {
             let place = props.transform * g.transform();
             // A list's number or bullet stands apart from its text by more than a space: that stays a text of its own.
-            if self.line.as_ref().is_some_and(|l| !word.trim().is_empty() && list_marker(l.words.trim_end()) && (l.place.inverse() * place * Point::ZERO).x - l.end > if l.words.ends_with(' ') { 60.0 } else { 340.0 }) {
+            if self.line.last().is_some_and(|l| !word.trim().is_empty() && list_marker(l.words.trim_end()) && (l.place.inverse() * place * Point::ZERO).x - l.end > if l.words.ends_with(' ') { 60.0 } else { 340.0 }) {
                 self.flush();
             }
-            let l = self.line.get_or_insert_with(|| fresh(place));
-            let back = l.place.inverse();
-            let x = (back * place * Point::ZERO).x;
+            if self.line.is_empty() {
+                self.line.push(fresh(place));
+            }
+            let l = self.line.last_mut().unwrap();
+            let [scale, .., x, _] = (l.place.inverse() * place).as_coeffs();
             if !l.words.is_empty() && !l.words.ends_with(' ') && word != " " {
                 // Words are often set apart by moving on, with no space between them.
                 if x - l.end > 180.0 {
@@ -665,9 +793,9 @@ impl Art {
                     l.pairs += 1;
                 }
             }
-            l.end = x + o.advance_width().unwrap_or(500.0) as f64;
+            l.end = x + o.advance_width().unwrap_or(500.0) as f64 * scale;
             if !word.trim().is_empty() {
-                l.ink = x + o.outline().bounding_box().x1;
+                l.ink = x + o.outline().bounding_box().x1 * scale;
             }
             l.words.push_str(word);
         }
@@ -951,5 +1079,31 @@ mod tests {
             assert_eq!(text, "one two three");
             assert!((para.word_spacing - 9.0).abs() < 0.3, "{}", para.word_spacing);
         }
+    }
+
+    /// A formula, or a line with a coloured or bold word, opens as one text, where it was.
+    #[test]
+    fn lines_in_several_looks_stay_whole() {
+        use text::{Script, TextSpan};
+        let run = |t: &str| TextSpan { text: t.into(), ..Default::default() };
+        let red = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+        let spans = vec![TextSpan { script: Script::Super, ..run("1") }, run("Dust: SiO"), TextSpan { script: Script::Sub, ..run("2") }, run(" and "), TextSpan { bold: true, color: Some(red), ..run("much iron") }, run(" at 10"), TextSpan { size: Some(14.0), shift: 5.0, ..run("-3") }, run(" bar")];
+        let words = text::plain(&spans);
+        let mut s = Shape::new(Geometry::Text { text: words.clone(), font: "Arial".into(), size: 20.0, spans: spans.clone(), align: text::Align::Left, wrap: None, para: text::Para { word_spacing: 3.0, ..Default::default() } }, Affine::translate((20.0, 60.0)) * Affine::rotate(0.2));
+        (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+        let mut doc = Document::new(500.0, 200.0);
+        doc.pages[0].layers[0].shapes.push(s.clone());
+        let (back, _) = import(&crate::to_pdf_with(&doc, &crate::press::PressOptions { text_as_fonts: true, ..Default::default() })).unwrap();
+        let got: Vec<Shape> = back.shapes().flat_map(|s| s.leaves()).collect();
+        if !back.shapes().any(|s| matches!(s.geometry, Geometry::Text { .. })) {
+            return; // no such font here
+        }
+        let [t] = &back.shapes().collect::<Vec<_>>()[..] else { panic!("{} pieces", got.len()) };
+        let Geometry::Text { text: w, spans: had, para, .. } = &t.geometry else { panic!() };
+        assert_eq!(*w, words);
+        assert!((para.word_spacing - 3.0).abs() < 0.1, "{para:?}");
+        assert_eq!(had.iter().map(|s| (s.script, s.bold, s.color.is_some())).collect::<Vec<_>>(), spans.iter().map(|s| (s.script, s.bold, s.color.is_some())).collect::<Vec<_>>());
+        let (a, b) = (s.bbox(), t.bbox());
+        assert!((a.x0 - b.x0).abs() + (a.y0 - b.y0).abs() + (a.x1 - b.x1).abs() + (a.y1 - b.y1).abs() < 1.0, "{a:?} {b:?}");
     }
 }
