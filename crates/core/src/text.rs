@@ -158,9 +158,9 @@ fn is_normal(s: &Script) -> bool {
 
 /// Size and baseline raise of synthetic superscripts and subscripts, as
 /// fractions of the full size (the values CorelDRAW-compatible editors use).
-const SCRIPT_SCALE: f64 = 0.58;
-const SUPER_RAISE: f64 = 0.33;
-const SUB_DROP: f64 = 0.15;
+pub const SCRIPT_SCALE: f64 = 0.58;
+pub const SUPER_RAISE: f64 = 0.33;
+pub const SUB_DROP: f64 = 0.15;
 /// Slant for italics a family has no italic face for (about 12°).
 const SYNTHETIC_SLANT: f64 = 0.21;
 

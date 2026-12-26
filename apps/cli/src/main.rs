@@ -6,7 +6,7 @@ use std::{fs, process::ExitCode};
 
 const USAGE: &str = "usage:
   curvexa-cli sample <out.cvx>                         write a demo document
-  curvexa-cli render <in> <out.png|svg|pdf|eps|ps|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page]
+  curvexa-cli render <in> <out.png|svg|pdf|eps|ps|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page] [--text]   (--text: SVG text stays text)
   curvexa-cli convert <folder> <out-folder> <png|svg|pdf|...> [dpi]   every drawing in a folder (page 1 for one-page formats)
                                                          export (PDF, PS, AI and CDR all pages; the rest one page). Inputs: .cvx, .cdr, .cmx, .dxf, .emf, .wmf, .psd, .vsdx, .cgm, .pdf, .ai
   curvexa-cli info <in.cvx|cdr>                          list pages, layers and shapes
@@ -36,6 +36,10 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["sample", out] => fs::write(out, curvexa_io::save_cvx(&sample())).map_err(|e| e.to_string()),
+        ["render", input, out, ref rest @ .., "--text"] if rest.len() <= 2 && out.ends_with(".svg") => {
+            let page: usize = rest.get(1).map_or(Ok(1), |s| s.parse()).map_err(|_| "page must be a number")?;
+            fs::write(out, curvexa_io::to_svg_with(&load(input)?, page.max(1) - 1, true)?).map_err(|e| e.to_string())
+        }
         ["render", input, out, ref rest @ ..] if rest.len() <= 2 => {
             let dpi: f64 = rest.first().map_or(Ok(96.0), |s| s.parse()).map_err(|_| "dpi must be a number")?;
             let page: usize = rest.get(1).map_or(Ok(1), |s| s.parse()).map_err(|_| "page must be a number")?;

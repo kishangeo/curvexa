@@ -115,6 +115,8 @@ pub struct Options {
     max_dpi: f64,
     jpeg: u8,
     text_as_fonts: bool,
+    /// SVG: text stays text.
+    svg_text: bool,
     /// EPS and PostScript: see-through parts as pictures this fine.
     flat_dpi: f64,
     dxf: usize,
@@ -126,7 +128,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { format: "pdf".into(), range: Range::All, dpi: 300.0, colours: Colours::Full, transparent: false, quality: 90, palette: 0, dither: true, html: false, max_dpi: 0.0, jpeg: 0, text_as_fonts: false, flat_dpi: 300.0, dxf: 1, cdr: curvexa_io::cdr_write::DEFAULT_VERSION, overcut_mm: 0.0, knife_mm: 0.0, weed_mm: 0.0 }
+        Options { format: "pdf".into(), range: Range::All, dpi: 300.0, colours: Colours::Full, transparent: false, quality: 90, palette: 0, dither: true, html: false, max_dpi: 0.0, jpeg: 0, text_as_fonts: false, svg_text: false, flat_dpi: 300.0, dxf: 1, cdr: curvexa_io::cdr_write::DEFAULT_VERSION, overcut_mm: 0.0, knife_mm: 0.0, weed_mm: 0.0 }
     }
 }
 
@@ -229,7 +231,7 @@ fn make(doc: &Document, page: usize, o: &Options, title: &str) -> Result<(Vec<u8
     };
     let plain = |b: Vec<u8>| Ok((b, String::new()));
     match o.format.as_str() {
-        "svg" => plain(curvexa_io::to_svg(doc, page)?.into_bytes()),
+        "svg" => plain(curvexa_io::to_svg_with(doc, page, o.svg_text)?.into_bytes()),
         "eps" => plain(ps::to_eps_at(doc, page, title, o.flat_dpi)?.into_bytes()),
         "ps" => plain(ps::to_ps_at(doc, title, o.flat_dpi).into_bytes()),
         "dxf" => plain(dxf::to_dxf(doc, page, dxf::VERSIONS.get(o.dxf).map_or(dxf::DEFAULT_VERSION, |v| v.1))?),
@@ -732,7 +734,16 @@ fn options_ui(ui: &mut egui::Ui, o: &mut Options, size: Option<(f64, f64)>, prin
                 *print = true;
             }
         }
-        "svg" | "cmx" => bitmaps(ui, &mut o.max_dpi),
+        "svg" | "cmx" => {
+            bitmaps(ui, &mut o.max_dpi);
+            if o.format == "svg" {
+                ui.horizontal(|ui| {
+                    ui.label("Text");
+                    ui.radio_value(&mut o.svg_text, false, "As curves").on_hover_text("Looks the same everywhere");
+                    ui.radio_value(&mut o.svg_text, true, "As text").on_hover_text("The words can be changed, searched and copied in other programs. It needs the same fonts there. Text on a path, with an outline or with letters set by hand still goes in as curves");
+                });
+            }
+        }
         "eps" | "ps" => {
             bitmaps(ui, &mut o.max_dpi);
             ui.horizontal(|ui| {

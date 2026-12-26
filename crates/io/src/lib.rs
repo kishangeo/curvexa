@@ -12,6 +12,7 @@ pub mod cgm;
 pub mod web;
 pub(crate) mod art;
 pub mod svg_import;
+mod svg_text;
 pub mod text_import;
 pub mod pdf_import;
 pub mod pdf_secure;
@@ -303,7 +304,22 @@ fn mask_area(b: kurbo::Rect) -> String {
 }
 
 /// One drawn piece as SVG. `n` numbers the definitions; `id_attr` is its id attribute, if any.
-fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr: &str) {
+/// `live`: text stays text, in the colours its letters have (taken off the drawing, see [`text_colours`]).
+fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr: &str, live: Option<&TextColours>) {
+    if let (Some(all), curvexa_core::Geometry::Text { text, .. }) = (live, &shape.geometry) {
+        if let Some(own) = all.get(&(shape.id, text.clone())) {
+            let mut whole = shape.clone();
+            if let curvexa_core::Geometry::Text { spans, .. } = &mut whole.geometry {
+                spans.clone_from(own);
+            }
+            if svg_text::element(&whole, "").is_some() {
+                svg_piece(s, &whole, n, id_attr, Some(&TextColours::new()));
+            } else {
+                whole.leaves().iter().enumerate().for_each(|(i, p)| svg_piece(s, p, n, if i == 0 { id_attr } else { "" }, None));
+            }
+            return;
+        }
+    }
     let seen = curvexa_render::marked(shape).inflate(1.0, 1.0);
     // PowerClip contents: one nested clip group per frame they sit inside.
     let mut close = String::new();
@@ -321,7 +337,7 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
     // Pattern or texture transparency: a mask of the pieces' colours (their lightness).
     if let Some(mp) = &shape.mask_pieces {
         let mut body = String::new();
-        mp.iter().for_each(|p| svg_piece(&mut body, p, n, ""));
+        mp.iter().for_each(|p| svg_piece(&mut body, p, n, "", None));
         *n += 1;
         writeln!(s, "<defs><mask id=\"pm{n}\" {}>{body}</mask></defs><g mask=\"url(#pm{n})\">", mask_area(seen)).unwrap();
         close.insert_str(0, "</g>");
@@ -344,7 +360,7 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
     if let curvexa_core::Geometry::Group(kids) = &shape.geometry {
         // A group that mixes as one object.
         writeln!(s, "<g{id_attr}{extra}>").unwrap();
-        kids.iter().for_each(|k| svg_piece(s, k, n, ""));
+        kids.iter().for_each(|k| svg_piece(s, k, n, "", live));
         writeln!(s, "</g>{close}").unwrap();
         return;
     }
@@ -358,6 +374,10 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
         )
         .unwrap();
         s.push_str(&close);
+        return;
+    }
+    if let Some(t) = live.and_then(|_| svg_text::element(shape, id_attr)) {
+        writeln!(s, "<g{extra}>{t}</g>{close}").unwrap();
         return;
     }
     let path = shape.to_path();
@@ -422,9 +442,40 @@ fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr
     s.push_str(&close);
 }
 
+/// The spans of texts whose letters have colours of their own, by the text's id and words.
+type TextColours = std::collections::HashMap<(curvexa_core::ShapeId, String), Vec<curvexa_core::text::TextSpan>>;
+
+/// Takes the colours of single letters off the texts in `shapes`, which would come out in pieces with them.
+fn text_colours(shapes: &mut [curvexa_core::Shape], out: &mut TextColours) {
+    use curvexa_core::Geometry;
+    for s in shapes {
+        let id = s.id;
+        match &mut s.geometry {
+            Geometry::Group(v) => text_colours(v, out),
+            Geometry::Clip { contents, .. } => text_colours(contents, out),
+            Geometry::Text { text, spans, .. } if spans.iter().any(|s| s.color.is_some()) => {
+                out.insert((id, text.clone()), spans.clone());
+                spans.iter_mut().for_each(|s| s.color = None);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// SVG for one page. Colours are written as sRGB (SVG has no CMYK).
 pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
-    let composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;
+    to_svg_with(doc, page, false)
+}
+
+/// As [`to_svg`]; `live_text`: text a viewer sets the same way stays text, which shows in the same
+/// letters where its fonts are.
+pub fn to_svg_with(doc: &Document, page: usize, live_text: bool) -> Result<String, String> {
+    let mut composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;
+    let mut colours = TextColours::new();
+    if live_text {
+        composed.layers.iter_mut().for_each(|l| text_colours(&mut l.shapes, &mut colours));
+    }
+    let live = live_text.then_some(&colours);
     let pg = &composed;
     let (w, h) = (pg.width, pg.height);
     let mut s = format!(
@@ -439,7 +490,7 @@ pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
         writeln!(s, "<g id=\"{name}\">").unwrap();
         for shape in pieces.iter().filter(|p| p.0 == li).map(|p| &p.1) {
             let id = if named.insert(shape.id) { format!(" id=\"s{}\"", shape.id) } else { String::new() };
-            svg_piece(&mut s, shape, &mut n, &id);
+            svg_piece(&mut s, shape, &mut n, &id, live);
         }
         s.push_str("</g>\n");
     }
