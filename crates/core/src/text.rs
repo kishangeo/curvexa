@@ -114,6 +114,9 @@ pub struct TextSpan {
     /// A paragraph that starts with these characters has no bullet or number (see [`Para::list`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_list: bool,
+    /// Alignment of a paragraph that starts with these characters, where it is not the text's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
 }
 
 pub(crate) fn is_zero(v: &f64) -> bool {
@@ -683,27 +686,47 @@ fn marker_glyphs(text: &str, family: &str, bold: bool, italic: bool, size: f64) 
     set(family, true).or_else(|| set("Arial", false)).unwrap_or_default()
 }
 
-/// For each line, whether its paragraph is kept out of the list.
-fn bare_lines(spans: &[TextSpan]) -> Vec<bool> {
+/// For each line, what `of` says of the characters its paragraph starts with.
+fn by_line<T: Copy + Default>(spans: &[TextSpan], of: impl Fn(&TextSpan) -> T) -> Vec<T> {
     let (mut out, mut fresh) = (vec![], true);
-    for (ch, no) in spans.iter().flat_map(|s| s.text.chars().map(|c| (c, s.no_list))) {
+    for (ch, v) in spans.iter().flat_map(|s| { let v = of(s); s.text.chars().map(move |c| (c, v)) }) {
         if fresh {
-            out.push(no);
+            out.push(v);
         }
         fresh = ch == '\n';
         if matches!(ch, HYPHEN_BREAK | SOFT_BREAK) {
-            out.push(out.last().copied().unwrap_or(false));
+            out.push(out.last().copied().unwrap_or_default());
         }
     }
     if fresh {
-        out.push(false);
+        out.push(T::default());
     }
     out
 }
 
+/// Characters `range` grown to whole paragraphs, with their line breaks.
+pub fn paragraphs(spans: &[TextSpan], range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let chars: Vec<char> = plain(spans).chars().collect();
+    let (start, end) = (range.start.min(chars.len()), range.end.min(chars.len()));
+    // A selection that takes in a line break stops there.
+    let last = if end > start && chars[end - 1] == '\n' { end - 1 } else { end };
+    let a = chars[..start].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    a..chars[last..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| last + i + 1)
+}
+
+/// The alignment of the paragraphs of characters `range` set to `to`, in a text aligned as `text`.
+pub fn align_paragraphs(spans: &[TextSpan], range: std::ops::Range<usize>, to: Align, text: Align) -> Vec<TextSpan> {
+    restyle(spans, paragraphs(spans, range), |s| s.align = (to != text).then_some(to))
+}
+
+/// The alignment of the paragraph character `at` is in, if it has its own.
+pub fn align_at(spans: &[TextSpan], at: usize) -> Option<Align> {
+    slice(spans, paragraphs(spans, at..at)).first().and_then(|s| s.align)
+}
+
 /// How many paragraphs of `spans` get a bullet or number.
 pub fn listed(spans: &[TextSpan], para: &Para) -> usize {
-    let bare = bare_lines(spans);
+    let bare = by_line(spans, |s| s.no_list);
     plain(spans).split('\n').enumerate().filter(|&(i, p)| !p.is_empty() && !bare[i] && (i > 0 || !para.continued)).count()
 }
 
@@ -715,7 +738,8 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
 /// `stretch`: extra room after every space of each line, which justified text works out for itself in a first pass.
 fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[f64]>) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
     let para = &para.clone().with_starts(spans);
-    let align = if align == Align::Justify && (para.frame_width <= 0.0 || para.on_path.is_some()) { Align::Left } else { align };
+    let fits = |align: Align| if align == Align::Justify && (para.frame_width <= 0.0 || para.on_path.is_some()) { Align::Left } else { align };
+    let align = fits(align);
     // On a path, centred or right-aligned text is moved along the path by the room left over
     // (measured off the path first: ponytail, shapes twice, fine for path-length text).
     if let Some(f) = para.on_path.as_ref().filter(|_| align != Align::Left) {
@@ -739,7 +763,8 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     let places = para.places(lines, line_height, size);
     let rooms: Vec<Room> = places.iter().map(|&p| para.room_at(p, size).unwrap_or_default()).collect();
     // Where a line starts: past a drop cap beside it, the left indent, and the first-line indent in a new paragraph.
-    let bare = bare_lines(spans);
+    let bare = by_line(spans, |s| s.no_list);
+    let aligns: Vec<Align> = by_line(spans, |s| s.align).into_iter().map(|a| fits(a.unwrap_or(align))).collect();
     let line_x = |line: usize, indent: Option<f64>, new_para: bool| {
         rooms[line].0.0 + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.left(bare[line]) + if new_para { para.indent_first } else { 0.0 }
     };
@@ -912,14 +937,14 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
         }
     }
     carets.push((x, line));
-    if align == Align::Justify && stretch.is_none() {
+    if aligns.contains(&Align::Justify) && stretch.is_none() {
         let text = plain(spans);
         let mut extra: Vec<f64> = vec![];
         for (l, words) in text.split_inclusive(['\n', HYPHEN_BREAK, SOFT_BREAK]).enumerate() {
             let gaps = words.chars().filter(|&c| c == ' ').count();
             let room = rooms[l].0.1 - para.indent_right - widths[l];
             // Not a paragraph's last line, nor one that jumps an object.
-            let full = words.ends_with([HYPHEN_BREAK, SOFT_BREAK]) && gaps > 0 && !jumped.contains_key(&l);
+            let full = aligns[l] == Align::Justify && words.ends_with([HYPHEN_BREAK, SOFT_BREAK]) && gaps > 0 && !jumped.contains_key(&l);
             extra.push(if full { room.max(0.0) / gaps as f64 } else { 0.0 });
         }
         extra.resize(lines, 0.0);
@@ -927,7 +952,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
         return shape_stretched(spans_in, font, size, line_height, align, para, Some(&extra));
     }
     let dx = |(line, past): (usize, bool)| {
-        let align = if on_path.is_some() { Align::Left } else { align };
+        let (text, align) = if on_path.is_some() { (Align::Left, Align::Left) } else { (align, aligns[line]) };
         // The room the text is aligned in, from the column's left edge, and where the text ends.
         let (w, (mut room, gap), mut end) = (para.frame_width, rooms[line], widths[line]);
         if w > 0.0 {
@@ -944,7 +969,8 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                 }
             }
         }
-        match align {
+        // The text's own origin counts, wherever this line's alignment would have it.
+        align.origin(w) - text.origin(w) + match align {
             Align::Left | Align::Justify => 0.0,
             Align::Center => (room.1 - end - w) / 2.0,
             Align::Right => room.1 - end - w,
@@ -1294,6 +1320,27 @@ mod tests {
     }
 
     #[test]
+    fn paragraphs_align_on_their_own() {
+        let words = "Head\none two three four five six seven eight nine ten";
+        let para = Para { frame_width: 120.0, ..Default::default() };
+        // The same look whichever alignment is the text's.
+        for text in [Align::Left, Align::Center, Align::Right, Align::Justify] {
+            let runs = align_paragraphs(&align_paragraphs(&[run(words)], 2..2, Align::Center, text), 5..words.len(), Align::Justify, text);
+            assert_eq!((align_at(&runs, 0).unwrap_or(text), align_at(&runs, 20).unwrap_or(text)), (Align::Center, Align::Justify));
+            let c = carets_para(&wrap_para(&runs, "Arial", 10.0, 120.0, &para), "Arial", 10.0, 12.0, text, &para);
+            let ends = |l: usize| c.iter().filter(|q| q.1 == l).map(|q| q.0 + text.origin(120.0)).fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
+            let ((a, b), (c, d)) = (ends(0), ends(1));
+            assert!(a > 10.0 && (a + b - 120.0).abs() < 1e-6, "centred: {a} {b}");
+            assert!(c.abs() < 1e-6 && (d - 120.0).abs() < 1e-6, "full: {c} {d}");
+        }
+        // An alignment of its own breaks the lines where the text's would.
+        let own = align_paragraphs(&[run(words)], 5..words.len(), Align::Right, Align::Left);
+        assert_eq!(plain(&wrap_para(&own, "Arial", 10.0, 120.0, &para)), plain(&wrap_para(&[run(words)], "Arial", 10.0, 120.0, &para)));
+        assert_eq!(paragraphs(&[run("ab\ncd\nef")], 3..6), 3..6);
+        assert_eq!(paragraphs(&[run("ab\ncd\nef")], 7..7), 6..8);
+    }
+
+    #[test]
     fn lists_hang_and_paragraphs_part() {
         let para = Para { frame_width: 100.0, space_after: 6.0, list: Some(List { numbers: 1, start: 9, indent: 20.0, ..Default::default() }), ..Default::default() };
         let w = wrap_para(&[run("one two three four five six seven\n\nlast")], "Arial", 10.0, 100.0, &para);
@@ -1418,11 +1465,13 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64)
     // Whether the current line has already jumped its gap.
     let mut jumped = false;
     let para = &Para { frame_width: 0.0, wrap_around: vec![], ..frame.clone() };
-    let carets = carets_para(spans, font, size, para.line_height(size), Align::Left, para);
+    // Measured from the line's start, whatever the paragraphs' own alignment.
+    let left: Vec<TextSpan> = spans.iter().map(|s| TextSpan { align: None, ..s.clone() }).collect();
+    let carets = carets_para(&left, font, size, para.line_height(size), Align::Left, para);
     let chars: Vec<char> = plain(spans).chars().collect();
     // How far the lines beside a drop cap are pushed in (where line 0's text starts).
     let indent = if para.drop_cap >= 2 { carets.get(1).map_or(0.0, |c| c.0) } else { 0.0 };
-    let (bare, mut paragraph) = (bare_lines(spans), 0);
+    let (bare, mut paragraph) = (by_line(spans, |s| s.no_list), 0);
     let mut breaks: Vec<(usize, &str)> = vec![];
     let (mut line_start, mut last_break, mut visual) = (0.0, None::<(usize, &str)>, 0usize);
     for (i, ch) in chars.iter().enumerate() {

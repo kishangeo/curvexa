@@ -268,6 +268,24 @@ impl App {
         true
     }
 
+    /// The alignment of the paragraph the caret is in, if it has its own.
+    pub fn paragraph_align(&self) -> Option<text::Align> {
+        let ed = self.text_edit.as_ref()?;
+        text::align_at(&self.text_layout(ed.id)?.runs, ed.caret)
+    }
+
+    /// Aligns the paragraphs picked; false when that is all of them (the text's own alignment then).
+    pub fn align_picked(&mut self, to: text::Align) -> bool {
+        let Some(ed) = &self.text_edit else { return false };
+        let (r, Some(l)) = (ed.range(), self.text_layout(ed.id)) else { return false };
+        let Some(Geometry::Text { align, .. }) = self.engine.doc.find_deep(ed.id).map(|s| &s.0.geometry) else { return false };
+        if text::paragraphs(&l.runs, r.clone()) == (0..text::char_count(&l.runs)) {
+            return false;
+        }
+        self.set_runs(text::align_paragraphs(&l.runs, r, to, *align));
+        true
+    }
+
     /// Typing, caret keys, clipboard. Takes the keyboard events it uses so the
     /// single-key shortcuts (Delete, tool keys, align keys) don't fire.
     pub fn text_keys(&mut self, ctx: &egui::Context) {

@@ -766,15 +766,13 @@ pub fn toggle_list(g: &Geometry, range: Option<std::ops::Range<usize>>) -> Optio
             runs = text::restyle(&runs, 0..all, |s| s.no_list = false);
         }
         Some(r) => {
-            let chars: Vec<char> = text::plain(&runs).chars().collect();
-            let a = chars[..r.start.min(all)].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
-            let b = chars[r.end.min(all)..].iter().position(|&c| c == '\n').map_or(all, |i| r.end + i + 1);
-            let join = para.list.is_none() || text::slice(&runs, a..b).iter().any(|s| s.no_list);
+            let r = text::paragraphs(&runs, r);
+            let join = para.list.is_none() || text::slice(&runs, r.clone()).iter().any(|s| s.no_list);
             if para.list.is_none() {
                 para.list = Some(add);
                 runs = text::restyle(&runs, 0..all, |s| s.no_list = true);
             }
-            runs = text::restyle(&runs, a..b, |s| s.no_list = !join);
+            runs = text::restyle(&runs, r, |s| s.no_list = !join);
             if runs.iter().all(|s| s.no_list) {
                 para.list = None;
                 runs = text::restyle(&runs, 0..all, |s| s.no_list = false);

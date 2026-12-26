@@ -3046,8 +3046,11 @@ impl App {
             if a == Align::Justify && wrap.is_none() {
                 continue;
             }
-            if ui.add(egui::Button::selectable(align == a, label)).on_hover_text(tip).clicked() {
+            // While typing: of the paragraphs picked, or the one the caret is in.
+            let own = if typing { self.paragraph_align() } else { None };
+            if ui.add(egui::Button::selectable(own.unwrap_or(align) == a, label)).on_hover_text(tip).clicked() && !(typing && self.align_picked(a)) {
                 align = a;
+                spans.iter_mut().for_each(|s| s.align = None);
             }
         }
         // Paragraph text: lines wrap to a width.

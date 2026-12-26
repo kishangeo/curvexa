@@ -298,6 +298,7 @@ fn text_span(sp: &td::TextSpan, first: &td::TextSpan, report: &mut Report) -> Te
         strike: sp.strikethrough != LineStyle::None,
         overline: false,
         no_list: false,
+        align: None,
     }
 }
 
@@ -439,17 +440,21 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             even_odd = false;
             // Text outlines are Y down; this local space is Y up, so flip them back.
             // Sizes are in this local space's units: millimetres.
-            let align = match align {
+            let aligned = |a: td::document::TextAlign| match a {
                 td::document::TextAlign::Center => Align::Center,
                 td::document::TextAlign::Right => Align::Right,
                 td::document::TextAlign::Justify | td::document::TextAlign::ForceJustify if frame.is_some() => Align::Justify,
                 _ => Align::Left,
             };
+            let align = aligned(*align);
+            for (sp, o) in spans.iter().zip(&mut out) {
+                o.align = sp.paragraph.as_ref().map(|f| aligned(f.align)).filter(|a| *a != align);
+            }
             let (font, size) = (first.font_family.clone(), first.size_pt / MM);
             let wrap = frame.map(|f| f.width);
             let mut para = paragraph(para, on_path.as_ref(), *frame, first, size, align, report);
             if spans.iter().any(|sp| sp.paragraph.is_some()) {
-                let look = |sp: &td::TextSpan| td::paragraphs::ParagraphFormat { bullets: false, bullet_char: String::new(), bullet_indent: 0.0, bullet: Default::default(), ..sp.paragraph.as_deref().unwrap_or(&whole).clone() };
+                let look = |sp: &td::TextSpan| td::paragraphs::ParagraphFormat { align: whole.align, bullets: false, bullet_char: String::new(), bullet_indent: 0.0, bullet: Default::default(), ..sp.paragraph.as_deref().unwrap_or(&whole).clone() };
                 if spans.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
                     report.note("texts whose paragraphs are set apart, all in the first one's settings");
                 }
