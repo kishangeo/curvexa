@@ -1039,7 +1039,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "curvexa"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "curvexa-core",
  "curvexa-io",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "curvexa-cli"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "curvexa-core",
  "curvexa-io",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "curvexa-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "barcoders",
  "base64 0.23.1",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "curvexa-io"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "curvexa-core",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "curvexa-render"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "curvexa-core",
  "kurbo",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "curvexa-script"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "curvexa-core",
  "kurbo",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "curvexa-trace"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "curvexa-core",
  "curvexa-render",

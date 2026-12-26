@@ -7,5 +7,5 @@ license.workspace = true
 
 [dependencies]
 kurbo = "0.13.1"
-curvexa-core = { version = "0.1.0", path = "../core" }
+curvexa-core = { version = "0.2.0", path = "../core" }
 tiny-skia = "0.12.0"

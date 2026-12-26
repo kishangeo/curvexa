@@ -8,11 +8,11 @@ license.workspace = true
 [dependencies]
 eframe = "0.37.0"
 kurbo = "0.13.1"
-curvexa-core = { version = "0.1.0", path = "../../crates/core" }
-curvexa-io = { version = "0.1.0", path = "../../crates/io" }
-curvexa-render = { version = "0.1.0", path = "../../crates/render" }
-curvexa-trace = { version = "0.1.0", path = "../../crates/trace" }
-curvexa-script = { version = "0.1.0", path = "../../crates/script" }
+curvexa-core = { version = "0.2.0", path = "../../crates/core" }
+curvexa-io = { version = "0.2.0", path = "../../crates/io" }
+curvexa-render = { version = "0.2.0", path = "../../crates/render" }
+curvexa-trace = { version = "0.2.0", path = "../../crates/trace" }
+curvexa-script = { version = "0.2.0", path = "../../crates/script" }
 rfd = "0.18.0"
 tiny-skia = "0.12.0"
 serde = { version = "1", features = ["derive"] }
