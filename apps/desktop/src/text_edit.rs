@@ -286,6 +286,24 @@ impl App {
         true
     }
 
+    /// The spacing and indents of the paragraph the caret is in, if it has its own.
+    pub fn paragraph_apart(&self) -> Option<text::Apart> {
+        let ed = self.text_edit.as_ref()?;
+        text::apart_at(&self.text_layout(ed.id)?.runs, ed.caret)
+    }
+
+    /// Whether some paragraphs of the text being typed are picked, but not all.
+    pub fn some_paragraphs(&self) -> bool {
+        self.text_edit.as_ref().is_some_and(|ed| self.text_layout(ed.id).is_some_and(|l| text::paragraphs(&l.runs, ed.range()) != (0..text::char_count(&l.runs))))
+    }
+
+    /// Changes the spacing and indents of the paragraphs picked, in a text set as `whole`.
+    pub fn set_picked_apart(&mut self, old: text::Apart, new: text::Apart, whole: text::Apart) {
+        let Some(ed) = &self.text_edit else { return };
+        let (r, Some(l)) = (ed.range(), self.text_layout(ed.id)) else { return };
+        self.set_runs(text::set_paragraphs_apart(&l.runs, r, old, new, whole));
+    }
+
     /// Typing, caret keys, clipboard. Takes the keyboard events it uses so the
     /// single-key shortcuts (Delete, tool keys, align keys) don't fire.
     pub fn text_keys(&mut self, ctx: &egui::Context) {

@@ -233,12 +233,9 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
         if out.columns == 0 {
             out.gutter = 0.0;
         }
-        // In the character height, the larger of the two parts paragraphs (see TraceDraw's `paragraph_spacing`).
-        let line = (up + down) * size;
-        out.space_after = match (p.space_before_pct, p.space_after_pct) {
-            (None, None) => p.space_before + p.space_after,
-            (before, after) => (before.unwrap_or(100.0).max(after.unwrap_or(0.0)).max(100.0) / 100.0 - 1.0) * line,
-        };
+        out.space_after = space_between(p, p, (up + down) * size, out.line_height(size));
+        // What CorelDRAW starts from; ponytail: the file's own `minInterWordSpacing` when someone has changed it.
+        out.min_space = 0.6;
         if p.bullets {
             let (l, offset) = list(&p.bullet_char, &p.bullet, p.bullet_indent, &first.font_family, size);
             out.list = Some(l);
@@ -255,6 +252,15 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
         (out.path_mirror_h, out.path_mirror_v) = (f.mirror != f.mirror_h, f.mirror != f.mirror_v);
     }
     out
+}
+
+/// Room between two paragraphs besides the line spacing `leading`. In the character height `line`, the larger
+/// of the space after the one and before the other is the whole step from line to line (measured in CorelDRAW 2018).
+fn space_between(above: &td::ParagraphStyle, below: &td::ParagraphStyle, line: f64, leading: f64) -> f64 {
+    match (below.space_before_pct, above.space_after_pct) {
+        (None, None) => below.space_before + above.space_after,
+        (before, after) => before.unwrap_or(100.0).max(after.unwrap_or(0.0)) / 100.0 * line - leading,
+    }
 }
 
 /// A bullet's setting, and how far it stands from the frame's edge.
@@ -299,6 +305,7 @@ fn text_span(sp: &td::TextSpan, first: &td::TextSpan, report: &mut Report) -> Te
         overline: false,
         no_list: false,
         align: None,
+        apart: None,
     }
 }
 
@@ -452,11 +459,12 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             }
             let (font, size) = (first.font_family.clone(), first.size_pt / MM);
             let wrap = frame.map(|f| f.width);
-            let mut para = paragraph(para, on_path.as_ref(), *frame, first, size, align, report);
+            let style = para;
+            let mut para = paragraph(style, on_path.as_ref(), *frame, first, size, align, report);
             if spans.iter().any(|sp| sp.paragraph.is_some()) {
-                let look = |sp: &td::TextSpan| td::paragraphs::ParagraphFormat { align: whole.align, bullets: false, bullet_char: String::new(), bullet_indent: 0.0, bullet: Default::default(), ..sp.paragraph.as_deref().unwrap_or(&whole).clone() };
+                let look = |sp: &td::TextSpan| td::paragraphs::ParagraphFormat { align: whole.align, leading_pct: 0.0, leading_unit: Default::default(), space_before: 0.0, space_after: 0.0, space_before_pct: None, space_after_pct: None, first_line_indent: 0.0, left_indent: 0.0, right_indent: 0.0, bullets: false, bullet_char: String::new(), bullet_indent: 0.0, bullet: Default::default(), ..sp.paragraph.as_deref().unwrap_or(&whole).clone() };
                 if spans.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
-                    report.note("texts whose paragraphs are set apart, all in the first one's settings");
+                    report.note("texts whose paragraphs have their own tabs, drop caps or letter spacing, all in the first one's settings");
                 }
                 // Paragraphs without a bullet stay out of the list.
                 let all = para.list.is_some();
@@ -467,6 +475,32 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
                     if let (None, Some(f)) = (&para.list, own.filter(|f| f.bullets)) {
                         para.list = Some(list(&f.bullet_char, &f.bullet, f.bullet_indent, &font, size).0);
                     }
+                }
+            }
+            // Paragraphs with their own spacing and indents.
+            if frame.is_some() && spans.iter().any(|sp| sp.paragraph.is_some()) {
+                let style_at = |at: usize| {
+                    let mut left = at;
+                    let sp = spans.iter().zip(&out).find(|(_, o)| { let n = o.text.chars().count(); let here = left < n; left = left.saturating_sub(n); here });
+                    let mut p = style.clone();
+                    sp.and_then(|s| s.0.paragraph.as_ref()).unwrap_or(&Box::new(whole.clone())).apply_to(&mut p);
+                    p
+                };
+                let (up, down) = curvexa_core::text::reach(&first.font_family, first.bold, first.italic);
+                let (mut own, mut at, mut above) = (vec![], 0, None);
+                let chars: String = out.iter().map(|sp| sp.text.as_str()).collect();
+                for words in chars.split_inclusive('\n') {
+                    let p = style_at(at);
+                    let set = paragraph(&p, None, *frame, first, size, align, report);
+                    let mut a = set.apart();
+                    a.space = space_between(above.as_ref().unwrap_or(&p), &p, (up + down) * size, set.line_height(size));
+                    let n = words.chars().count();
+                    own.push((at..at + n, a));
+                    (at, above) = (at + n, Some(p));
+                }
+                let text = para.apart();
+                for (range, a) in own.into_iter().filter(|o| o.1 != text) {
+                    out = curvexa_core::text::restyle(&out, range, |s| s.apart = Some(a));
                 }
             }
             let text: String = out.iter().map(|sp| sp.text.as_str()).collect();

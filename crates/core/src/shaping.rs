@@ -456,7 +456,7 @@ pub fn update_text_links(doc: &mut crate::Document) {
         loop {
             let next = links.iter().find(|l| l.0 == cur).map(|l| l.1).filter(|n| !seen.contains(n));
             let Ok(s) = doc.find_mut(cur) else { break };
-            let Geometry::Text { text: t, spans: sp, font, size, wrap: Some(w), para, .. } = &mut s.geometry else { break };
+            let Geometry::Text { text: t, spans: sp, font, size, wrap: Some(w), para, align } = &mut s.geometry else { break };
             if cur != head {
                 let plain = text::plain(&rest);
                 let styled = if rest.iter().all(text::is_unstyled) { vec![] } else { rest.clone() };
@@ -474,9 +474,9 @@ pub fn update_text_links(doc: &mut crate::Document) {
             };
             let lh = para.line_height(*size);
             let height = if para.frame_height > 0.0 { para.frame_height } else { 10.0 * lh };
-            let wrapped = text::wrap_para(&rest, font, *size, *w, para);
+            let wrapped = text::wrap_aligned(&rest, font, *size, *w, para, *align);
             let carets = text::carets_para(&wrapped, font, *size, lh, text::Align::Left, &text::Para { frame_width: *w, ..para.clone() });
-            let framed = text::Para { frame_width: *w, frame_height: height, ..para.clone() }.with_starts(&wrapped);
+            let framed = text::Para { frame_width: *w, frame_height: height, ..para.clone() }.with_steps(&wrapped, *size);
             let cap = framed.lines_that_fit(carets.last().map_or(1, |c| c.1 + 1), lh, *size);
             let total = text::char_count(&rest);
             let cut = carets.iter().position(|c| c.1 >= cap).unwrap_or(total).min(total);

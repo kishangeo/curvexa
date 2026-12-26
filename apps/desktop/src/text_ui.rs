@@ -305,12 +305,19 @@ impl App {
         let mut open = self.text_tools.para_window;
         let texts = self.selected_texts();
         let mut new: Option<Para> = None;
+        // While typing: of the paragraphs picked, or the one the caret is in.
+        let some = self.some_paragraphs();
+        let own = if some { self.paragraph_apart() } else { None };
         crate::ui_style::window("Paragraph Formatting").open(&mut open).resizable(false).show(ctx, |ui| {
             let Some((_, first, size)) = texts.first() else {
                 ui.weak("Select text objects.");
                 return;
             };
             let mut p = first.clone();
+            if let Some(own) = own {
+                p.set_apart(own);
+            }
+            let shown = p.clone();
             let mut ls = if p.line_spacing > 0.0 { p.line_spacing * 100.0 } else { 120.0 };
             egui::Grid::new("para").show(ui, |ui| {
                 ui.label("Line spacing");
@@ -326,9 +333,15 @@ impl App {
                     }
                     ui.end_row();
                 };
-                mm(ui, "Space between paragraphs", &mut p.space_after);
+                mm(ui, if some { "Space above the paragraph" } else { "Space between paragraphs" }, &mut p.space_after);
                 mm(ui, "Character spacing", &mut p.char_spacing);
                 mm(ui, "Word spacing", &mut p.word_spacing);
+                ui.label("Narrowest space, justified");
+                let mut least = if p.min_space > 0.0 { p.min_space * 100.0 } else { 100.0 };
+                if ui.add(DragValue::new(&mut least).range(30.0..=100.0).suffix(" %")).on_hover_text("Justified lines may squeeze their spaces this far to fit another word; a paragraph's last line does").changed() {
+                    p.min_space = if least < 100.0 { least / 100.0 } else { 0.0 };
+                }
+                ui.end_row();
                 mm(ui, "Left indent", &mut p.indent_left);
                 mm(ui, "First-line indent", &mut p.indent_first);
                 mm(ui, "Right indent", &mut p.indent_right);
@@ -358,14 +371,24 @@ impl App {
             })
             .header_response
             .on_hover_text("They show when the font has them");
-            if p != *first {
+            if p != shown {
                 new = Some(p);
             }
         });
+        if let Some(p) = &mut new && some && let Some((_, whole, _)) = texts.first() {
+            let (old, set) = (own.unwrap_or(whole.apart()), p.apart());
+            p.set_apart(whole.apart());
+            if set != old {
+                self.set_picked_apart(old, set, whole.apart());
+                new = None;
+            }
+        }
         if let Some(p) = new {
             let doc = &self.engine.doc;
             let cmds = texts.iter().filter_map(|(id, ..)| match &doc.find(*id)?.geometry {
-                Geometry::Text { text, font, size, spans, align, wrap, .. } => Some(Command::SetGeometry { id: *id, geometry: Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: *wrap, para: p.clone() } }),
+                Geometry::Text { text, font, size, spans, align, wrap, para } => Some(Command::SetGeometry { id: *id, geometry: Geometry::Text { text: text.clone(), font: font.clone(), size: *size,
+                    // Paragraphs set apart follow what changed.
+                    spans: spans.iter().map(|s| curvexa_core::text::TextSpan { apart: s.apart.map(|a| a.changed(para.apart(), p.apart())).filter(|a| *a != p.apart()), ..s.clone() }).collect(), align: *align, wrap: *wrap, para: p.clone() } }),
                 _ => None,
             }).collect();
             // Dragging a value is one undo step.

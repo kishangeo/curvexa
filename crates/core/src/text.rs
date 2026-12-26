@@ -117,6 +117,35 @@ pub struct TextSpan {
     /// Alignment of a paragraph that starts with these characters, where it is not the text's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Align>,
+    /// Spacing and indents of a paragraph that starts with these characters, where they are not the text's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apart: Option<Apart>,
+}
+
+/// What each paragraph of a text can have its own of (see the fields of the same names in [`Para`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Apart {
+    pub line_spacing: f64,
+    /// Extra room above the paragraph (points).
+    pub space: f64,
+    pub indent_left: f64,
+    pub indent_first: f64,
+    pub indent_right: f64,
+}
+
+impl Apart {
+    /// `self` with what changed between `old` and `new`.
+    pub fn changed(self, old: Apart, new: Apart) -> Apart {
+        let pick = |own: f64, old: f64, new: f64| if old == new { own } else { new };
+        Apart {
+            line_spacing: pick(self.line_spacing, old.line_spacing, new.line_spacing),
+            space: pick(self.space, old.space, new.space),
+            indent_left: pick(self.indent_left, old.indent_left, new.indent_left),
+            indent_first: pick(self.indent_first, old.indent_first, new.indent_first),
+            indent_right: pick(self.indent_right, old.indent_right, new.indent_right),
+        }
+    }
 }
 
 pub(crate) fn is_zero(v: &f64) -> bool {
@@ -287,9 +316,13 @@ pub struct Para {
     /// The first line carries on a paragraph of the frame before (set for linked frames).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continued: bool,
-    /// The lines that start a paragraph (filled in when laid out).
+    /// Justified lines may squeeze their spaces to this share of their width to fit another word,
+    /// and a paragraph's last line does (0: spaces only stretch).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_space: f64,
+    /// Room above each line besides the line spacing (filled in when laid out).
     #[serde(skip)]
-    pub starts: Vec<usize>,
+    pub steps: Vec<f64>,
 }
 
 /// Bullets or numbers standing out to the left of their paragraphs.
@@ -393,6 +426,11 @@ impl Para {
         size * if self.line_spacing > 0.0 { self.line_spacing } else { 1.2 }
     }
 
+    /// Whether justified lines squeeze their spaces (not beside objects: such lines may jump one).
+    fn squeezes(&self) -> bool {
+        self.min_space > 0.0 && self.min_space < 1.0 && self.frame_width > 0.0 && self.wrap_around.is_empty()
+    }
+
     fn cols(&self) -> usize {
         if self.frame_width > 0.0 { self.columns.max(1) as usize } else { 1 }
     }
@@ -404,16 +442,32 @@ impl Para {
     }
 
     /// Where the text of a paragraph starts: past the left indent and any bullet (`bare`: it has none).
-    fn left(&self, bare: bool) -> f64 {
-        self.indent_left + self.list.as_ref().filter(|_| !bare && self.on_path.is_none()).map_or(0.0, |l| l.indent)
+    fn left(&self, own: Option<Apart>, bare: bool) -> f64 {
+        own.map_or(self.indent_left, |a| a.indent_left) + self.list.as_ref().filter(|_| !bare && self.on_path.is_none()).map_or(0.0, |l| l.indent)
     }
 
-    /// Fills in which lines of the (wrapped) `spans` start a paragraph.
-    pub fn with_starts(mut self, spans: &[TextSpan]) -> Para {
-        self.starts.clear();
-        if self.space_after != 0.0 {
+    /// The spacing and indents of the paragraphs that have none of their own.
+    pub fn apart(&self) -> Apart {
+        Apart { line_spacing: self.line_spacing, space: self.space_after, indent_left: self.indent_left, indent_first: self.indent_first, indent_right: self.indent_right }
+    }
+
+    pub fn set_apart(&mut self, a: Apart) {
+        (self.line_spacing, self.space_after, self.indent_left, self.indent_first, self.indent_right) = (a.line_spacing, a.space, a.indent_left, a.indent_first, a.indent_right);
+    }
+
+    /// Room above a line besides the text's line spacing, in a paragraph with its `own` settings.
+    fn step(&self, own: Option<Apart>, starts: bool, size: f64) -> f64 {
+        let a = own.unwrap_or(self.apart());
+        Para { line_spacing: a.line_spacing, ..Default::default() }.line_height(size) - self.line_height(size) + if starts { a.space } else { 0.0 }
+    }
+
+    /// Fills in the room above the lines of the (wrapped) `spans`, for type of `size`.
+    pub fn with_steps(mut self, spans: &[TextSpan], size: f64) -> Para {
+        self.steps.clear();
+        if self.space_after != 0.0 || spans.iter().any(|s| s.apart.is_some()) {
+            let own = by_line(spans, |s| s.apart);
             let breaks = spans.iter().flat_map(|s| s.text.chars()).filter(|c| matches!(*c, '\n' | HYPHEN_BREAK | SOFT_BREAK));
-            self.starts = breaks.enumerate().filter(|b| b.1 == '\n').map(|b| b.0 + 1).collect();
+            self.steps = std::iter::once(0.0).chain(breaks.zip(own.iter().skip(1)).map(|(c, &own)| self.step(own, c == '\n', size))).collect();
         }
         self
     }
@@ -461,12 +515,9 @@ impl Para {
 
     fn places_in(&self, height: f64, lines: usize, line_h: f64, size: f64) -> Vec<(usize, f64)> {
         let mut at = (0, 0.0);
-        let mut starts = self.starts.iter().peekable();
         (0..lines)
             .map(|line| {
-                if starts.next_if_eq(&&line).is_some() {
-                    at.1 += self.space_after;
-                }
+                at.1 += self.steps.get(line).unwrap_or(&0.0);
                 let here = self.next_place(at, height, line_h, size);
                 at = (here.0, here.1 + line_h);
                 here
@@ -719,6 +770,16 @@ pub fn align_paragraphs(spans: &[TextSpan], range: std::ops::Range<usize>, to: A
     restyle(spans, paragraphs(spans, range), |s| s.align = (to != text).then_some(to))
 }
 
+/// The paragraphs of characters `range` set apart: what changed between `old` and `new`, in a text set as `text`.
+pub fn set_paragraphs_apart(spans: &[TextSpan], range: std::ops::Range<usize>, old: Apart, new: Apart, text: Apart) -> Vec<TextSpan> {
+    restyle(spans, paragraphs(spans, range), |s| s.apart = Some(s.apart.unwrap_or(text).changed(old, new)).filter(|a| *a != text))
+}
+
+/// The spacing and indents of the paragraph character `at` is in, if it has its own.
+pub fn apart_at(spans: &[TextSpan], at: usize) -> Option<Apart> {
+    slice(spans, paragraphs(spans, at..at)).first().and_then(|s| s.apart)
+}
+
 /// The alignment of the paragraph character `at` is in, if it has its own.
 pub fn align_at(spans: &[TextSpan], at: usize) -> Option<Align> {
     slice(spans, paragraphs(spans, at..at)).first().and_then(|s| s.align)
@@ -736,8 +797,8 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
 }
 
 /// `stretch`: extra room after every space of each line, which justified text works out for itself in a first pass.
-fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[f64]>) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
-    let para = &para.clone().with_starts(spans);
+fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[(f64, f64)]>) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+    let para = &para.clone().with_steps(spans, size);
     let fits = |align: Align| if align == Align::Justify && (para.frame_width <= 0.0 || para.on_path.is_some()) { Align::Left } else { align };
     let align = fits(align);
     // On a path, centred or right-aligned text is moved along the path by the room left over
@@ -765,8 +826,9 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     // Where a line starts: past a drop cap beside it, the left indent, and the first-line indent in a new paragraph.
     let bare = by_line(spans, |s| s.no_list);
     let aligns: Vec<Align> = by_line(spans, |s| s.align).into_iter().map(|a| fits(a.unwrap_or(align))).collect();
+    let own = by_line(spans, |s| s.apart);
     let line_x = |line: usize, indent: Option<f64>, new_para: bool| {
-        rooms[line].0.0 + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.left(bare[line]) + if new_para { para.indent_first } else { 0.0 }
+        rooms[line].0.0 + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.left(own[line], bare[line]) + if new_para { own[line].map_or(para.indent_first, |a| a.indent_first) } else { 0.0 }
     };
     let on_path = para.on_path.as_ref().map(|f| (f.samples(), f.offset));
     let features: Vec<rustybuzz::Feature> = para.features.iter().filter_map(|f| f.parse().ok()).collect();
@@ -906,7 +968,10 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                     placed.push(((line, jumped.contains_key(&line)), PlacedGlyph { span: origin[si], face: face_id, glyph: info.glyph_id as u16, transform: t, text, units_per_em: face.units_per_em() as u16 }));
                     x += pos.x_advance as f64 * scale * (1.0 + span.hscale) + span.tracking * glyph_size + para.char_spacing;
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(' ')) {
-                        x += para.word_spacing + stretch.map_or(0.0, |s| s[line]);
+                        x += para.word_spacing + stretch.map_or(0.0, |s| s[line].0);
+                    } else if piece.get(info.cluster as usize..).and_then(|r| r.chars().nth(1)).is_some_and(|c| !c.is_whitespace() && !matches!(c, HYPHEN_BREAK | SOFT_BREAK)) {
+                        // Between the letters inside a word.
+                        x += stretch.map_or(0.0, |s| s[line].1);
                     }
                 }
                 bars(&mut path, part, x, baseline);
@@ -939,15 +1004,53 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     carets.push((x, line));
     if aligns.contains(&Align::Justify) && stretch.is_none() {
         let text = plain(spans);
-        let mut extra: Vec<f64> = vec![];
+        // Per line: extra room at each space, and between letters.
+        let mut extra: Vec<(f64, f64)> = vec![];
+        // Room left once the spaces are as wide as they get.
+        let mut left = vec![0.0; lines];
+        let mut at = 0;
         for (l, words) in text.split_inclusive(['\n', HYPHEN_BREAK, SOFT_BREAK]).enumerate() {
             let gaps = words.chars().filter(|&c| c == ' ').count();
-            let room = rooms[l].0.1 - para.indent_right - widths[l];
+            let room = rooms[l].0.1 - own[l].map_or(para.indent_right, |a| a.indent_right) - widths[l];
             // Not a paragraph's last line, nor one that jumps an object.
             let full = aligns[l] == Align::Justify && words.ends_with([HYPHEN_BREAK, SOFT_BREAK]) && gaps > 0 && !jumped.contains_key(&l);
-            extra.push(if full { room.max(0.0) / gaps as f64 } else { 0.0 });
+            // Squeezed as far as it goes: filled lines hold no more than fits, last ones stay so.
+            // Measured in CorelDRAW 2018, whose widest space is 300 %: they stretch to 150 % past the narrowest.
+            let spaces = words.chars().enumerate().filter(|c| c.1 == ' ').map(|(i, _)| carets[at + i + 1].0 - carets[at + i].0).sum::<f64>();
+            let (tight, wide) = ((para.min_space - 1.0) * spaces, (para.min_space + 0.5) * spaces);
+            at += words.chars().count();
+            let squeezed = para.squeezes() && aligns[l] == Align::Justify && gaps > 0;
+            if full && squeezed {
+                left[l] = (room - wide).max(0.0);
+            }
+            let space = match (full, squeezed) {
+                (true, true) => room.clamp(tight, wide) / gaps as f64,
+                (true, false) => room.max(0.0) / gaps as f64,
+                (false, true) => tight / gaps as f64,
+                (false, false) => 0.0,
+            };
+            extra.push((space, 0.0));
         }
-        extra.resize(lines, 0.0);
+        extra.resize(lines, (0.0, 0.0));
+        if left.iter().any(|r| *r > 0.0) {
+            // How much a line grows for each point between its letters.
+            let ends = |extra: &[(f64, f64)]| {
+                let mut out = vec![0.0f64; lines];
+                for (x, l) in shape_stretched(spans_in, font, size, line_height, Align::Left, &Para { min_space: 0.0, ..para.clone() }, Some(extra)).1 {
+                    out[l] = out[l].max(x);
+                }
+                out
+            };
+            let (plain, spread) = (ends(&vec![(0.0, 0.0); lines]), ends(&vec![(0.0, 1.0); lines]));
+            for (l, e) in extra.iter_mut().enumerate().filter(|(l, _)| left[*l] > 0.0) {
+                let letters = spread[l] - plain[l];
+                if letters > 0.5 {
+                    e.1 = left[l] / letters;
+                } else {
+                    e.0 += left[l] / text.split(['\n', HYPHEN_BREAK, SOFT_BREAK]).nth(l).map_or(1, |w| w.matches(' ').count().max(1)) as f64;
+                }
+            }
+        }
         // The spans went in with any drop cap split off already; start again from the ones given.
         return shape_stretched(spans_in, font, size, line_height, align, para, Some(&extra));
     }
@@ -956,7 +1059,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
         // The room the text is aligned in, from the column's left edge, and where the text ends.
         let (w, (mut room, gap), mut end) = (para.frame_width, rooms[line], widths[line]);
         if w > 0.0 {
-            room.1 -= para.indent_right;
+            room.1 -= own[line].map_or(para.indent_right, |a| a.indent_right);
         }
         if let Some(g) = gap {
             if past {
@@ -1341,10 +1444,54 @@ mod tests {
     }
 
     #[test]
+    fn paragraphs_set_apart_on_their_own() {
+        let words = "first paragraph here\nsecond one goes over some lines of the frame\nthird";
+        let own = Apart { line_spacing: 2.0, space: 5.0, indent_left: 20.0, indent_first: 10.0, indent_right: 30.0 };
+        let runs = restyle(&[run(words)], paragraphs(&[run(words)], 25..25), |s| s.apart = Some(own));
+        let para = Para { frame_width: 130.0, space_after: 3.0, ..Default::default() };
+        let w = wrap_para(&runs, "Arial", 10.0, 130.0, &para);
+        let para = para.with_steps(&w, 10.0);
+        let c = carets_para(&w, "Arial", 10.0, 12.0, Align::Left, &para);
+        let lines = c.last().unwrap().1 + 1;
+        let starts: Vec<f64> = (0..lines).map(|l| c.iter().find(|q| q.1 == l).unwrap().0).collect();
+        assert!(lines >= 4 && starts[0] == 0.0 && starts[1] == 30.0 && starts[2..lines - 1].iter().all(|x| *x == 20.0) && starts[lines - 1] == 0.0, "{starts:?}");
+        // A space at a line's end may stand out by its own width.
+        assert!(c.iter().filter(|q| q.1 > 0 && q.1 < lines - 1).all(|q| q.0 <= 103.0), "{c:?}");
+        let y = para.baselines(lines, 12.0, 10.0);
+        assert_eq!((y[1], y[2] - y[1], y[lines - 1] - y[lines - 2]), (25.0, 20.0, 15.0));
+    }
+
+    /// Spaces squeezed to 60 %: one more word on the line, which still ends at the frame's edge.
+    #[test]
+    fn justified_lines_squeeze() {
+        let words = [run("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty and then the end")];
+        let first = |min_space: f64, width: f64| {
+            let para = Para { frame_width: width, min_space, ..Default::default() };
+            let w = wrap_aligned(&words, "Arial", 12.0, width, &para, Align::Justify);
+            let c = carets_para(&w, "Arial", 12.0, 14.4, Align::Justify, &para);
+            let last = c.last().unwrap().1;
+            assert!((0..last).all(|l| (c.iter().filter(|q| q.1 == l).map(|q| q.0).fold(0.0, f64::max) - width).abs() < 1e-6), "{c:?}");
+            plain(&w).split([SOFT_BREAK]).next().unwrap().to_string()
+        };
+        // Measured: 68 mm holds "eight" with spaces at 63 %; 64 mm does not.
+        let mm = 72.0 / 25.4;
+        assert_eq!(first(0.6, 68.0 * mm), "one two three four five six seven eight");
+        assert_eq!(first(0.6, 64.0 * mm), "one two three four five six seven");
+        assert_eq!(first(0.0, 68.0 * mm), "one two three four five six seven");
+        // A loose line: spaces of 7 points (measured), the rest between the letters.
+        let para = Para { frame_width: 60.0 * mm, min_space: 0.6, ..Default::default() };
+        let w = wrap_aligned(&words, "Arial", 12.0, 60.0 * mm, &para, Align::Justify);
+        let (c, t) = (carets_para(&w, "Arial", 12.0, 14.4, Align::Justify, &para), plain(&w));
+        let at = t.find("nine ten").unwrap() + 4;
+        let at = t[..at].chars().count();
+        assert!((c[at + 1].0 - c[at].0 - 7.0).abs() < 0.02, "{}", c[at + 1].0 - c[at].0);
+    }
+
+    #[test]
     fn lists_hang_and_paragraphs_part() {
         let para = Para { frame_width: 100.0, space_after: 6.0, list: Some(List { numbers: 1, start: 9, indent: 20.0, ..Default::default() }), ..Default::default() };
         let w = wrap_para(&[run("one two three four five six seven\n\nlast")], "Arial", 10.0, 100.0, &para);
-        let para = para.with_starts(&w);
+        let para = para.with_steps(&w, 10.0);
         let c = carets_para(&w, "Arial", 10.0, 12.0, Align::Left, &para);
         let lines = c.last().unwrap().1 + 1;
         // Every line starts past the number, and no line runs out of the frame.
@@ -1432,6 +1579,11 @@ pub fn wrap(spans: &[TextSpan], font: &str, size: f64, width: f64) -> Vec<TextSp
 /// As [`wrap`], with tab stops and a drop cap (the lines beside it are shorter).
 /// Lines also break at optional hyphens (U+00AD), which then show as a hyphen.
 pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &Para) -> Vec<TextSpan> {
+    wrap_aligned(spans, font, size, width, para, Align::Left)
+}
+
+/// As [`wrap_para`], for a text aligned as `align`: justified lines may squeeze their spaces ([`Para::min_space`]).
+pub fn wrap_aligned(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &Para, align: Align) -> Vec<TextSpan> {
     let frame = Para { frame_width: width, ..para.clone() };
     let line_h = para.line_height(size);
     // Even columns round an object: how tall they are decides which lines are beside it, and
@@ -1440,19 +1592,19 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
     let even = frame.cols() > 1 && para.frame_height <= 0.0 && !para.wrap_around.is_empty();
     let mut tall = if even { line_h } else { frame.column_height(1, line_h, size) };
     for _ in 0..20 {
-        let out = wrap_rows(spans, font, size, &frame, tall);
+        let out = wrap_rows(spans, font, size, &frame, tall, align);
         let lines = 1 + plain(&out).chars().filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
-        let want = if even { frame.clone().with_starts(&out).column_height(lines, line_h, size) } else { tall };
+        let want = if even { frame.clone().with_steps(&out, size).column_height(lines, line_h, size) } else { tall };
         if want == tall {
             return out;
         }
         tall = want;
     }
-    wrap_rows(spans, font, size, &frame, tall)
+    wrap_rows(spans, font, size, &frame, tall, align)
 }
 
 /// [`wrap_para`] for columns `tall` points tall (`frame` has its width set).
-fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64) -> Vec<TextSpan> {
+fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64, align: Align) -> Vec<TextSpan> {
     let line_h = frame.line_height(size);
     // In columns, lines are as wide as a column.
     let width = frame.column_width(frame.frame_width);
@@ -1467,11 +1619,27 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64)
     let para = &Para { frame_width: 0.0, wrap_around: vec![], ..frame.clone() };
     // Measured from the line's start, whatever the paragraphs' own alignment.
     let left: Vec<TextSpan> = spans.iter().map(|s| TextSpan { align: None, ..s.clone() }).collect();
-    let carets = carets_para(&left, font, size, para.line_height(size), Align::Left, para);
+    let mut carets = carets_para(&left, font, size, para.line_height(size), Align::Left, para);
     let chars: Vec<char> = plain(spans).chars().collect();
+    // Justified paragraphs are filled with their spaces squeezed.
+    if frame.squeezes() {
+        let aligns = by_line(spans, |s| s.align);
+        let (mut off, mut before) = (0.0, carets[0].0);
+        for (i, ch) in chars.iter().enumerate() {
+            let (x, line) = carets[i + 1];
+            match ch {
+                '\n' => off = 0.0,
+                ' ' if aligns[line].unwrap_or(align) == Align::Justify => off += (1.0 - frame.min_space) * (x - before),
+                _ => {}
+            }
+            carets[i + 1].0 -= off;
+            before = x;
+        }
+    }
     // How far the lines beside a drop cap are pushed in (where line 0's text starts).
     let indent = if para.drop_cap >= 2 { carets.get(1).map_or(0.0, |c| c.0) } else { 0.0 };
     let (bare, mut paragraph) = (by_line(spans, |s| s.no_list), 0);
+    let own = by_line(spans, |s| s.apart);
     let mut breaks: Vec<(usize, &str)> = vec![];
     let (mut line_start, mut last_break, mut visual) = (0.0, None::<(usize, &str)>, 0usize);
     for (i, ch) in chars.iter().enumerate() {
@@ -1479,7 +1647,7 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64)
             '\n' => {
                 paragraph += 1;
                 (line_start, last_break, visual, jumped) = (0.0, None, visual + 1, false);
-                (at_row, room) = room_from((at_row.0, at_row.1 + line_h + frame.space_after));
+                (at_row, room) = room_from((at_row.0, at_row.1 + line_h + frame.step(own[paragraph], true, size)));
             }
             // Break rules: not before a character that may not start a line, nor after one that may not end it.
             ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
@@ -1501,15 +1669,15 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64)
                         continue;
                     }
                 }
-                if at_x > wr.min(width - para.indent_right) {
+                if at_x > wr.min(width - own[paragraph].map_or(para.indent_right, |a| a.indent_right)) {
                     if let Some((at, with)) = last_break.take() {
                         jumped = false;
                         breaks.push((at, with));
                         visual += 1;
-                        (at_row, room) = room_from((at_row.0, at_row.1 + line_h));
+                        (at_row, room) = room_from((at_row.0, at_row.1 + line_h + frame.step(own[paragraph], false, size)));
                         let beside_cap = (visual as u32) < para.drop_cap;
                         // The next line starts at the left indent (no first-line indent: same paragraph).
-                        line_start = carets[at + 1].0 - para.left(bare[paragraph]) - if beside_cap { indent } else { 0.0 };
+                        line_start = carets[at + 1].0 - para.left(own[paragraph], bare[paragraph]) - if beside_cap { indent } else { 0.0 };
                     }
                 }
             }

@@ -9053,6 +9053,8 @@ fn paragraph_spacing(style: &text::RunStyle, base: &ParagraphStyle) -> Paragraph
                 (method == 0 && b.is_finite()).then(|| (b * 100.0).clamp(0.0, 10000.0));
         }
         if let Some(a) = style.para_after {
+            // The file's own percent (Curvexa: which paragraphs it parts is decided there).
+            let own = a;
             let a = if method == 0 {
                 (a - style.para_before.unwrap_or(1.0).max(1.0)).max(0.0)
             } else {
@@ -9060,7 +9062,7 @@ fn paragraph_spacing(style: &text::RunStyle, base: &ParagraphStyle) -> Paragraph
             };
             p.space_after = to_mm(a).clamp(0.0, 1000.0);
             p.space_after_pct =
-                (method == 0 && a.is_finite()).then(|| (a * 100.0).clamp(0.0, 10000.0));
+                (method == 0 && own.is_finite()).then(|| (own * 100.0).clamp(0.0, 10000.0));
         }
     }
     if let Some((left, first, right)) = style.indent_pt {
@@ -9303,7 +9305,7 @@ pub(crate) mod tests {
         // Kept in percent of the character height too (#2613).
         assert_eq!(
             (p.space_before_pct, p.space_after_pct),
-            (Some(200.0), Some(0.0))
+            (Some(200.0), Some(50.0))
         );
         assert!((p.leading_pct - 120.0).abs() < 1e-9);
         // A space after past the space before adds what goes past it;
@@ -9312,12 +9314,12 @@ pub(crate) mod tests {
             r#"{"paragraph":{"beforeParaSpacing":"1500000","afterParaSpacing":"2000000"}}"#,
         );
         let p = paragraph_spacing(&more, &ParagraphStyle::default());
-        assert!((p.space_after_pct.unwrap() - 50.0).abs() < 1e-9, "{p:?}");
+        assert!((p.space_after_pct.unwrap() - 200.0).abs() < 1e-9, "{p:?}");
         let same = text::parse_style_string(
             r#"{"paragraph":{"beforeParaSpacing":"1500000","afterParaSpacing":"1500000"}}"#,
         );
         let p = paragraph_spacing(&same, &ParagraphStyle::default());
-        assert_eq!(p.space_after_pct, Some(0.0), "{p:?}");
+        assert_eq!(p.space_after_pct, Some(150.0), "{p:?}");
         assert!((p.space_before_pct.unwrap() - 150.0).abs() < 1e-9, "{p:?}");
         // The defaults files hold: no extra room.
         let d = text::parse_style_string(

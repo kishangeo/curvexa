@@ -397,10 +397,10 @@ impl Geometry {
         let Geometry::Text { text: t, font, size, spans, align, wrap, para } = self else { return None };
         let runs = text::runs(t, spans);
         let runs = match wrap {
-            Some(w) => text::wrap_para(&runs, font, *size, *w, para),
+            Some(w) => text::wrap_aligned(&runs, font, *size, *w, para, *align),
             None => runs,
         };
-        let para = text::Para { frame_width: wrap.unwrap_or(0.0), ..para.clone() }.with_starts(&runs);
+        let para = text::Para { frame_width: wrap.unwrap_or(0.0), ..para.clone() }.with_steps(&runs, *size);
         Some((runs, font, *size, *align, para))
     }
 

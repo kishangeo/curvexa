@@ -312,7 +312,7 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
     // settings that place letters or lines in other ways need curves.
     let odd_lines = matches!(&s.geometry, Geometry::Text { para, align, wrap, spans, .. } if {
         let simple = curvexa_core::text::Para { line_spacing: para.line_spacing, frame_height: para.frame_height, no_start: para.no_start.clone(), no_end: para.no_end.clone(), ..Default::default() };
-        *para != simple || spans.iter().any(|sp| sp.align.is_some()) || (wrap.is_some() && *align == Align::Justify)
+        *para != simple || spans.iter().any(|sp| sp.align.is_some() || sp.apart.is_some()) || (wrap.is_some() && *align == Align::Justify)
     });
     let odd_look = matches!(s.geometry, Geometry::Text { .. })
         && (!matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| cx.version < 16 || !st.dash.is_empty()));
