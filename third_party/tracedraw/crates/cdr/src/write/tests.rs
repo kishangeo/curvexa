@@ -1431,7 +1431,7 @@ fn the_style_table_numbers_its_entries_once_and_styles_name_them() {
         outline: 9,
         font: 3,
         font_flags: 0x40,
-        formats: Vec::new(),
+        formats: Vec::new(), frames: false,
     };
     for v in versions() {
         let d = stlt(Ver(v), uses.clone());
@@ -4633,7 +4633,7 @@ fn a_version_8_style_table_with_set11_is_read() {
         outline: 3,
         font: 1,
         font_flags: 0x40,
-        formats: Vec::new(),
+        formats: Vec::new(), frames: false,
     };
     let d = stlt(Ver(9), uses);
     let nine = crate::text::read_stlt(&d, 9, &mut |w| panic!("{w}"));
@@ -4659,7 +4659,7 @@ fn version_8_style_tables_have_no_set11() {
         outline: 3,
         font: 1,
         font_flags: 0x40,
-        formats: Vec::new(),
+        formats: Vec::new(), frames: false,
     };
     let seven = stlt(Ver(7), uses.clone());
     let eight = stlt(Ver(8), uses.clone());

@@ -435,6 +435,11 @@ fn style_for(align: TextAlign) -> u32 {
         .map_or(STYLE_ID, |i| STYLE_ID + i as u32)
 }
 
+/// Curvexa's patch: the style of a frame's text (see [`StyleUses::frames`]), after the graphic one from version 16.
+fn frame_style(v: Ver, align: TextAlign) -> u32 {
+    style_for(align) + if v.0 >= 16 { GRAPHIC_STYLE_ID } else { 0 }
+}
+
 /// The version being written and what it implies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ver(u16);
@@ -2880,6 +2885,9 @@ struct StyleUses {
     /// Text formats of versions 7 to 15, one style each after the
     /// graphic style (ids from `GRAPHIC_STYLE_ID + 1`).
     formats: Vec<TextFormat>,
+    /// Curvexa's patch: whether there are paragraph frames (version 16+), which need styles that
+    /// name paragraph settings too: CorelDRAW 2018 fails on a frame in a style without.
+    frames: bool,
 }
 
 /// The look a paragraph of text takes from its style before version 16,
@@ -2943,9 +2951,11 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     let format_intervals: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
     let set5 = id();
     let set11 = id();
+    let (tab, bullet, indent, hyphen, drop) = (id(), id(), id(), id(), id());
     let format_entries: Vec<(u32, u32)> = format_fills.into_iter().zip(format_fonts).collect();
     let mut t = Buf::default();
-    t.u32(STYLE_ALIGNS.len() as u32 + 1 + uses.formats.len() as u32); // records
+    let framed = if uses.frames { aligns.len() as u32 } else { 0 };
+    t.u32(STYLE_ALIGNS.len() as u32 + 1 + uses.formats.len() as u32 + framed); // records
                                                                       // Fills: id, 4 unknown, the fill record, from 13 the fill's matrix.
     t.u32(2 + uses.formats.len() as u32);
     let fills = [
@@ -3031,8 +3041,21 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     }
     // Tabs, bullets, indents, hyphenation, drop caps: none; set11 from 9
     // (see `Ver::set11`).
-    for _ in 0..5 {
-        t.u32(0);
+    if uses.frames {
+        // As a version 20 file of CorelDRAW 2018 has them: a stop each 12.7 mm, no bullet or indent, no
+        // hyphens, no drop cap.
+        t.u32(1).u32(tab).u32(0).u32(0x1_000c).u32(0x2e);
+        for k in 0..64 {
+            t.u32(0).u32(0).u32(if k < 12 { 127_000 * (k + 1) } else { 0 });
+        }
+        t.u32(1).u32(bullet).zeros(12).u32(1).u16(uses.font).u16(0).u32(35_983).u32(0x40).zeros(20).u32(0x2022).u32(35_263);
+        t.u32(1).u32(indent).u32(0).u32(indent).zeros(16);
+        t.u32(1).u32(hyphen).zeros(16).u32(6).u32(3).u32(2).u32(127_000);
+        t.u32(1).u32(drop).zeros(12).u32(3).zeros(8);
+    } else {
+        for _ in 0..5 {
+            t.u32(0);
+        }
     }
     if v.set11() {
         t.u32(1).u32(set11).u32(0).u32(0);
@@ -3078,6 +3101,13 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
         if v.set11() {
             t.u32(set11);
         }
+    }
+    for (i, align) in aligns.iter().enumerate().take(framed as usize) {
+        t.u32(3).u32(GRAPHIC_STYLE_ID + STYLE_ID + i as u32).u32(0).zeros(8);
+        name(&mut t, "Frame");
+        t.u32(text_fill).u32(outline);
+        t.u32(font).u32(*align).u32(interval).u32(set5).u32(set11);
+        t.u32(tab).u32(bullet).u32(indent).u32(hyphen).u32(drop);
     }
     t.done()
 }
@@ -4085,6 +4115,35 @@ pub(crate) const FRAME_TEXT_PARAGRAPH: &[(&str, &str)] = &[
     ),
 ];
 
+/// Curvexa's patch: the members of [`FRAME_TEXT_PARAGRAPH`] a paragraph of its own settings writes otherwise, as a
+/// version 20 file CorelDRAW 2018 saved has them: both indents count from the frame's edge.
+fn frame_members(f: &tracedraw_core::ParagraphFormat, size_pt: f64) -> Vec<(&'static str, String)> {
+    let mm = |v: f64| format!(r#""{}""#, units(v));
+    let mut out = vec![
+        ("firstLineIndent", mm(f.left_indent + f.first_line_indent)),
+        ("restOfLinesIndent", mm(f.left_indent)),
+        ("rightMargin", mm(f.right_indent)),
+    ];
+    if f.drop_cap_lines > 1 {
+        out.push(("dropCapOn", r#""1""#.into()));
+        out.push(("linesToDrop", format!(r#""{}""#, f.drop_cap_lines)));
+        out.push(("spacingFromText", mm(f.drop_cap_gap.unwrap_or(0.0))));
+    }
+    if let Some(c) = f.bullet_char.chars().next().filter(|_| f.bullets) {
+        let font = f.bullet.font.as_deref().unwrap_or("Arial");
+        out.push(("firstLineIndent", mm(f.bullet.offset)));
+        out.push(("bulletOn", r#""1""#.into()));
+        out.push(("bulletChar", format!(r#""{:08x}""#, (c as u32).swap_bytes())));
+        out.push(("bulletFirstCharIndent", mm(f.bullet_indent)));
+        out.push(("bulletHanging", format!(r#""{}""#, u8::from(!f.bullet.no_hanging))));
+        let size = (size_pt * f.bullet.size_pct / 100.0 * 254_000.0 / 72.0).round() as i64;
+        let name = font.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push(("bulletFont", format!(r#"{{"charset":"{}","effect":"0","font":"{name}","overline":"0","script":"0","size":"{size}","strikeout":"0","technology":"4","underline":"0","version":"","weight":"64"}}"#, font_charset(font))));
+        out.remove(0);
+    }
+    out
+}
+
 /// A text paragraph's whole default style, as files of versions 16 and
 /// later write it: the first run's font, size, weight and colour, the
 /// alignment, and every other member with the values files hold when it
@@ -4100,25 +4159,37 @@ fn full_text_style(
     leading: f64,
     tabs: &[tracedraw_core::TabStop],
     tech: &fonts::FaceTech,
-    frame_text: bool,
+    frame_text: Option<&tracedraw_core::ParagraphFormat>,
 ) -> String {
+    // Curvexa's patch: a frame's paragraph with its indents, bullet, drop cap and spacing.
+    let own = frame_text.map(|f| frame_members(f, sp.map_or(12.0, |s| s.size_pt)));
+    let factor = |pct: f64| (pct * 10_000.0).round() as i64;
+    let (chars, words) = frame_text.map_or((0, 1_000_000), |f| (factor(f.char_spacing_pct), factor(f.word_spacing_pct)));
+    let (min_word, max_word) = frame_text.and_then(|f| f.word_range_pct).map_or((600_000, 3_000_000), |(a, b)| (factor(a), factor(b)));
+    let line = (leading * 1_000_000.0).round() as i64;
+    let before = frame_text.and_then(|f| f.space_before_pct).map_or(line, factor);
+    let after = frame_text.and_then(|f| f.space_after_pct).map_or(0, factor);
     // Paragraph text holds one `tabs` member, among the members of
     // [`FRAME_TEXT_PARAGRAPH`]: the paragraph's own stops when it has
     // them, else the files' default; artistic text holds its stops only
     // when it has some.
     let own_tabs = tab_list(tabs);
-    let frame_members: String = if frame_text {
+    let frame_members: String = if let Some(own) = &own {
         FRAME_TEXT_PARAGRAPH
             .iter()
             .map(|(k, v)| match (*k, &own_tabs) {
                 ("tabs", Some(list)) => format!(r#""tabs":"{list}","#),
-                _ => format!(r#""{k}":{v},"#),
+                _ => match own.iter().find(|o| o.0 == *k) {
+                    Some((_, v)) => format!(r#""{k}":{v},"#),
+                    None => format!(r#""{k}":{v},"#),
+                },
             })
+            .chain(own.iter().filter(|o| o.0 == "rightMargin").map(|(k, v)| format!(r#""{k}":{v},"#)))
             .collect()
     } else {
         String::new()
     };
-    let tabs = if frame_text {
+    let tabs = if frame_text.is_some() {
         String::new()
     } else {
         tabs_members(tabs)
@@ -4133,7 +4204,7 @@ fn full_text_style(
             r#"{{"character":{{{fill},"#,
             r#""angle":"{angle}","outline":{outline},"#,
             r#""RTL":{rtl},"latin":{latin},"h_shift":"{along}","v_shift":"{up}","farEast":{far}}},"frame":{{}},"#,
-            r#""paragraph":{{{frame_members}"interCharSpacing":"0","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"0","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"1000000","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{leading}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
+            r#""paragraph":{{{frame_members}"interCharSpacing":"{chars}","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{line}","dblOverline1Thickness":"45455","afterParaSpacing":"{after}","thickOverlineThickness":"90909","spacingMethod":"0","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"{words}","maxInterWordSpacing":"{max_word}","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{before}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"{min_word}","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
         ),
         tabs = tabs,
         fill = fill_json(&colour),
@@ -4142,7 +4213,13 @@ fn full_text_style(
         latin = font_json(v, sp, 0, tech),
         far = font_json(v, sp, 128, tech),
         justify = justify_code(align),
-        leading = (leading * 1_000_000.0).round() as i64,
+        line = line,
+        before = before,
+        after = after,
+        chars = chars,
+        words = words,
+        min_word = min_word,
+        max_word = max_word,
         frame_members = frame_members,
         angle = angle,
         along = along,
@@ -4352,6 +4429,7 @@ struct Writer<'a> {
     /// which each page's entries for them repeat.
     master_guids: [[u8; 16]; 3],
     has_text: bool,
+    has_frames: bool,
     /// The static id each object was written with, by shape (the
     /// outermost list written for it), and the blends written as groups:
     /// the package's own member names them (#986).
@@ -4577,6 +4655,7 @@ impl<'a> Writer<'a> {
             guids: master_guids.len() as u64,
             master_guids,
             has_text: false,
+            has_frames: false,
             faces: &[],
             embed_fonts: false,
             paragraph_frames: false,
@@ -4926,6 +5005,7 @@ impl<'a> Writer<'a> {
             font: self.fonts.first().map(|(id, _)| *id).unwrap_or(1),
             font_flags: style_face,
             formats: std::mem::take(&mut self.text_formats),
+            frames: self.has_frames,
         };
 
         let fills = std::mem::take(&mut self.fills)
@@ -6785,6 +6865,7 @@ impl<'a> Writer<'a> {
                     None => s.transform * Affine::translate(origin.to_vec2()) * turn,
                 };
                 self.has_text = true;
+                self.has_frames |= frame.is_some() && v.0 >= 16;
                 let record = if v.0 >= 16 {
                     self.txsm16(
                         spans,
@@ -6832,7 +6913,7 @@ impl<'a> Writer<'a> {
                         &s.fill,
                         t,
                         page_box,
-                        Some((record, character, style_for(*align))),
+                        Some((record, character, frame_style(v, *align))),
                         centre,
                     );
                     self.keep_slanted(s, slant_kept, usdn_before);
@@ -7031,16 +7112,20 @@ impl<'a> Writer<'a> {
         first: Option<&TextSpan>,
         fill: &Fill,
         tech: &fonts::FaceTech,
+        own_first: bool,
     ) -> RunLooks {
         let json = |sp: &TextSpan| run_style_json(v, sp, sp.fill.as_ref().or(Some(fill)), tech);
         let base = first.map(json);
         // Record 0 counts the paragraph's end.
         let mut records: Vec<(usize, Option<String>)> = vec![(1, None)];
         let mut record_of_run = Vec::with_capacity(runs.len());
-        for sp in runs {
+        for (at, sp) in runs.iter().enumerate() {
             let letters = sp.text.encode_utf16().count();
             let own = json(sp);
-            let k = if letters == 0 || Some(&own) == base.as_ref() {
+            let k = if own_first && at == 0 {
+                records.push((0, Some(own)));
+                1
+            } else if letters == 0 || Some(&own) == base.as_ref() {
                 0
             } else if let Some(k) = records
                 .iter()
@@ -7390,7 +7475,8 @@ impl<'a> Writer<'a> {
         // artistic text's 1700 header, which no paragraph text of any
         // file has, and the program that reads the files hung on opening
         // it; its user reports one-line text hanging too (#1698).
-        let recent = v.0 >= 19;
+        // Curvexa's patch: frames up to 21 as CorelDRAW 2018 saves them.
+        let recent = v.0 >= if frame.is_some() { 22 } else { 19 };
         let none = if recent { 1 } else { u32::MAX };
         // Paragraph text starts with 0: its frames hold their size and
         // its paragraphs no flag byte.
@@ -7444,6 +7530,31 @@ impl<'a> Writer<'a> {
         let formats = tracedraw_core::paragraphs::paragraph_formats_of(spans, align, para);
         for (pi, runs) in paragraphs.iter().enumerate() {
             let format = formats.get(pi);
+            // Curvexa's patch: a bullet is its paragraph's first letter, in a look of its own.
+            let marked = format.filter(|f| f.bullets && frame.is_some()).and_then(|f| {
+                let first = runs.first()?;
+                let mut mark = first.clone();
+                mark.text = f.bullet_char.chars().take(1).collect();
+                if let Some(font) = &f.bullet.font {
+                    mark.font_family.clone_from(font);
+                }
+                mark.size_pt *= f.bullet.size_pct / 100.0;
+                (mark.underline, mark.strikethrough) = Default::default();
+                Some(std::iter::once(mark).chain(runs.iter().cloned()).collect::<Vec<_>>())
+            });
+            // A drop cap is a run of its own too, in the looks of the others.
+            let capped = format.filter(|f| f.drop_cap_lines > 1 && frame.is_some() && marked.is_none()).and_then(|_| {
+                let (mut cap, mut rest) = (runs.first()?.clone(), runs.first()?.clone());
+                let n = cap.text.chars().next()?.len_utf8();
+                rest.text = cap.text.split_off(n);
+                Some([cap, rest].into_iter().chain(runs.iter().skip(1).cloned()).collect::<Vec<_>>())
+            });
+            let own_first = capped.is_some() || marked.is_some();
+            // The first letter's flag: a bullet or a drop cap; without it its room beside the text is lost.
+            let mut role = if marked.is_some() { 2 } else if capped.is_some() { 4 } else { 0 };
+            let marked = marked.or(capped);
+            let letters = if marked.is_some() { &runs[..] } else { &[] };
+            let runs = marked.as_ref().unwrap_or(runs);
             let align = format.map_or(align, |f| f.align);
             for sp in runs {
                 let id = self.font_id(&sp.font_family);
@@ -7454,7 +7565,7 @@ impl<'a> Writer<'a> {
                     self.run_faces.push(face);
                 }
             }
-            let first = runs.first().or(spans.first());
+            let first = letters.first().or(runs.first()).or(spans.first());
             let leading = format.map_or(1.0, |f| {
                 line_spacing_factor(f, first.map_or(12.0, |sp| sp.size_pt))
             });
@@ -7473,9 +7584,9 @@ impl<'a> Writer<'a> {
                 leading,
                 tabs,
                 &self.tech,
-                frame.is_some(),
+                format.filter(|_| frame.is_some()),
             );
-            t.u32(style_for(align)).zeros(1);
+            t.u32(if frame.is_some() { frame_style(v, align) } else { style_for(align) }).zeros(1);
             if frame.is_none() {
                 t.u8(0);
             }
@@ -7490,7 +7601,7 @@ impl<'a> Writer<'a> {
             // its letter count, which of the style's members apply,
             // flags, a locale, then its style. Records of no letters make
             // the program that opens the file hang.
-            let looks = Self::run_looks(v, runs, first, fill, &self.tech);
+            let looks = Self::run_looks(v, runs, first, fill, &self.tech, own_first);
             t.u32(looks.records.len() as u32);
             for (n, json) in &looks.records {
                 let (members, flags) = if json.is_some() {
@@ -7532,9 +7643,10 @@ impl<'a> Writer<'a> {
                 (0..n).map(move |k| (c, pair[k]))
             });
             for ((c, unit), k) in units.zip(&index) {
-                let one = if v.0 >= 16 { text_byte(c) } else { None };
+                // A bullet is its Windows-1252 letter; as a marked one it went out too wide.
+                let one = if v.0 >= 16 { text_byte(c).or_else(|| cp1252(&c.to_string()).filter(|b| role == 2 && b.len() == 1).map(|b| b[0])) } else { None };
                 let wide = one.is_none();
-                t.u16(u16::from(wide && v.0 >= 16))
+                t.u16(u16::from(wide && v.0 >= 16) | std::mem::take(&mut role))
                     .u8(k.saturating_mul(2))
                     .zeros(5);
                 match one {

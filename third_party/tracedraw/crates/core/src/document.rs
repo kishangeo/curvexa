@@ -2109,6 +2109,12 @@ pub struct ParagraphStyle {
     /// between them. Off by default; not in older files.
     #[serde(default, skip_serializing_if = "Kashida::is_off")]
     pub kashida: Kashida,
+    /// Curvexa's patch: the narrowest and widest a justified line's spaces get, percent of their own width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_range_pct: Option<(f64, f64)>,
+    /// Curvexa's patch: room between a drop cap and the lines beside it, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_cap_gap: Option<f64>,
     /// The paragraph frame's background; `None` = transparent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_fill: Option<Fill>,
@@ -2476,6 +2482,8 @@ impl Default for ParagraphStyle {
             vertical_columns: VerticalColumns::RightToLeft,
             direction: TextDirection::LeftToRight,
             kashida: Kashida::Off,
+            word_range_pct: None,
+            drop_cap_gap: None,
             frame_fill: None,
             bullet_part: None,
             flow: crate::text_flow::FrameFlow::default(),

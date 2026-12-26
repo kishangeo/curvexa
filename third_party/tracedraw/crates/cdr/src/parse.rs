@@ -2995,7 +2995,13 @@ impl<'a> Ctx<'a> {
             let columns = parsed
                 .frame_style
                 .as_deref()
-                .and_then(text::frame_columns)
+                .and_then(|style| {
+                    // Curvexa's patch: the widths are shares of the frame's own (2018: 196875,56250|196875
+                    // for columns of 35 mm, 10 mm apart).
+                    let (n, gap) = text::frame_columns(style)?;
+                    let share = gap / text::frame_width_units(style)?;
+                    Some((n, frame.map_or(gap, |f| share * f.width * 254000.0 / 25.4)))
+                })
                 .or(parsed.columns);
             if let (Some((n, gap)), ShapeKind::Text { para, .. }) = (columns, &mut kind) {
                 para.columns = n;
@@ -9087,6 +9093,17 @@ fn paragraph_spacing(style: &text::RunStyle, base: &ParagraphStyle) -> Paragraph
     }
     if let Some(ws) = style.word_spacing {
         p.word_spacing_pct = (ws * 100.0).clamp(0.0, 2000.0);
+    }
+    // Curvexa's patch.
+    if style.drop_cap_on == Some(true) {
+        p.drop_cap_lines = style.drop_cap_lines.unwrap_or(3);
+        p.drop_cap_gap = style.drop_cap_gap;
+    }
+    if let [Some(first), Some(left), right] = style.indent_mm {
+        (p.left_indent, p.first_line_indent, p.right_indent) = (left, first - left, right.unwrap_or(0.0));
+    }
+    if let (Some(min), Some(max)) = (style.min_word, style.max_word) {
+        p.word_range_pct = Some((min * 100.0, max * 100.0));
     }
     p
 }

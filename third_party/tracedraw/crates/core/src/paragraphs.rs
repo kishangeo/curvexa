@@ -51,6 +51,11 @@ pub struct ParagraphFormat {
     /// files.
     #[serde(skip_serializing_if = "crate::document::Kashida::is_off")]
     pub kashida: crate::document::Kashida,
+    /// Curvexa's patch (see [`ParagraphStyle::word_range_pct`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_range_pct: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_cap_gap: Option<f64>,
 }
 
 impl Default for ParagraphFormat {
@@ -84,6 +89,8 @@ impl ParagraphFormat {
             hyphenate: p.hyphenate,
             direction: p.direction,
             kashida: p.kashida,
+            word_range_pct: p.word_range_pct,
+            drop_cap_gap: p.drop_cap_gap,
         }
     }
 
@@ -110,6 +117,8 @@ impl ParagraphFormat {
         p.hyphenate = self.hyphenate;
         p.direction = self.direction;
         p.kashida = self.kashida;
+        p.word_range_pct = self.word_range_pct;
+        p.drop_cap_gap = self.drop_cap_gap;
         self.align
     }
 

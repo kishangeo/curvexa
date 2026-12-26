@@ -3068,6 +3068,7 @@ impl App {
         let mut cap = para.drop_cap > 0;
         if ui.checkbox(&mut cap, "Drop cap").on_hover_text("The first letter spans several lines").changed() {
             para.drop_cap = if cap { 3 } else { 0 };
+            para.cap_gap = cap.then_some(0.1 * size);
         }
         if para.drop_cap > 0 {
             ui.add(DragValue::new(&mut para.drop_cap).range(2..=10).suffix(" lines"));

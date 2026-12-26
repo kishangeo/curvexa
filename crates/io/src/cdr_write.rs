@@ -8,7 +8,7 @@
 //! contour, envelope, distort, extrude, artistic media) and pattern, texture
 //! and mesh fills go out as the pieces they draw.
 
-use curvexa_core::text::{Align, Script};
+use curvexa_core::text::{Align, Script, TextSpan};
 use curvexa_core::{Cap, Color, Document, Fill, Geometry, Join, Shape};
 use kurbo::{Affine, BezPath, PathEl};
 use tracedraw_core as td;
@@ -42,7 +42,8 @@ pub const DEFAULT_VERSION: u16 = 14;
 pub fn export(doc: &Document, version: u16) -> (Vec<u8>, Report) {
     let mut report = Report::default();
     let td_doc = to_tracedraw(doc, version, &mut report);
-    (tracedraw_cdr::write::document_to_cdr_version(&td_doc, version), report)
+    let how = tracedraw_cdr::write::Previews { paragraph_frames: true, ..Default::default() };
+    (tracedraw_cdr::write::document_to_cdr_version_with(&td_doc, version, &how), report)
 }
 
 /// The versions offered: TraceDraw writes 7 to 27, but CorelDRAW 2018 closed
@@ -58,6 +59,8 @@ struct Ctx<'a> {
     /// The version written: before 17 circles, squares and cones of fountain fills cannot be
     /// stretched, and before 16 letters cannot have an outline.
     version: u16,
+    /// From the space the object being written is in to the page (millimetres, Y up).
+    world: Affine,
 }
 
 impl Ctx<'_> {
@@ -76,7 +79,7 @@ fn play_metafile(bytes: &[u8], ids: &mut td::id::IdSource) -> Option<(Vec<td::Sh
     let page = doc.pages.first()?;
     let to_td = Affine::new([1.0 / MM, 0.0, 0.0, -1.0 / MM, 0.0, page.height / MM]);
     let mut report = Report::default();
-    let mut cx = Ctx { ids, report: &mut report, version: u16::MAX };
+    let mut cx = Ctx { ids, report: &mut report, version: u16::MAX, world: Affine::IDENTITY };
     let shapes: Vec<td::Shape> = page.layers.iter().flat_map(|l| &l.shapes).flat_map(|s| convert(s, to_td, &mut cx)).collect();
     // emf::import pads the page by 4 pt past the drawing; the picture's frame is without it.
     (!shapes.is_empty()).then(|| (shapes, td::Size::new((page.width - 4.0).max(1.0) / MM, (page.height - 4.0).max(1.0) / MM)))
@@ -108,7 +111,7 @@ pub fn to_tracedraw(doc: &Document, version: u16, report: &mut Report) -> td::Do
             .map(|l| {
                 let mut layer = td::document::Layer::new(ids.layer(), l.name.clone());
                 (layer.visible, layer.locked) = (l.visible, l.locked);
-                let mut cx = Ctx { ids: &mut ids, report: &mut *report, version };
+                let mut cx = Ctx { ids: &mut ids, report: &mut *report, version, world: Affine::IDENTITY };
                 layer.shapes = l.shapes.iter().flat_map(|s| convert(s, to_td, &mut cx)).collect();
                 layer
             })
@@ -306,13 +309,20 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         cx.report.note("pattern, texture and mesh fills written as their pieces");
         return pieces(s, to_td, cx);
     };
+    if let Some((kind, k)) = framed_text(s, cx.world * to_td * s.transform, cx.version) {
+        let mut t = cx.new_shape(kind);
+        t.transform = to_td * s.transform * Affine::FLIP_Y * Affine::scale(1.0 / k);
+        t.fill = f;
+        style(s, &mut t, cx);
+        return vec![t];
+    }
     // CorelDRAW has these letter settings for whole paragraphs only, or not at all: the look counts.
     let odd_letters = matches!(&s.geometry, Geometry::Text { spans, .. } if spans.iter().any(|sp| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline));
     // Paragraph text goes out as text with its line breaks (newer CorelDRAWs hang on the frames TraceDraw writes);
     // settings that place letters or lines in other ways need curves.
     let odd_lines = matches!(&s.geometry, Geometry::Text { para, align, wrap, spans, .. } if {
-        let simple = curvexa_core::text::Para { line_spacing: para.line_spacing, frame_height: para.frame_height, no_start: para.no_start.clone(), no_end: para.no_end.clone(), ..Default::default() };
-        *para != simple || spans.iter().any(|sp| sp.align.is_some() || sp.apart.is_some()) || (wrap.is_some() && *align == Align::Justify)
+        let simple = curvexa_core::text::Para { line_spacing: para.line_spacing, space_after: para.space_after, min_space: para.min_space, frame_height: para.frame_height, no_start: para.no_start.clone(), no_end: para.no_end.clone(), ..Default::default() };
+        *para != simple || spans.iter().any(|sp| sp.align.is_some() || sp.apart.is_some_and(|a| (a.indent_left, a.indent_first, a.indent_right) != (0.0, 0.0, 0.0))) || (wrap.is_some() && *align == Align::Justify)
     });
     let odd_look = matches!(s.geometry, Geometry::Text { .. })
         && (!matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| cx.version < 16 || !st.dash.is_empty()));
@@ -345,43 +355,33 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         Geometry::Text { font, size, align, para, .. } => {
             use curvexa_core::text::{HYPHEN_BREAK, SOFT_BREAK};
             // The runs as laid out, so the lines break where they do here.
-            let mut runs = s.geometry.text_runs().unwrap().0;
+            let (mut runs, .., laid_out) = s.geometry.text_runs().unwrap();
             for r in &mut runs {
                 r.text = r.text.replace(HYPHEN_BREAK, "-\n").replace(SOFT_BREAK, "\n").replace('\u{AD}', "");
             }
-            let first = &runs[0];
-            let (up, down) = curvexa_core::text::reach(first.font.as_deref().unwrap_or(font), first.bold, first.italic);
-            let leading = td::ParagraphStyle { leading_pct: para.line_height(1.0) / (up + down) * 100.0, ..Default::default() };
-            let spans: Vec<td::TextSpan> = runs
-                .iter()
-                .map(|sp| {
-                    let mut t = td::TextSpan::new(sp.text.clone(), sp.font.clone().unwrap_or_else(|| font.clone()), sp.size.unwrap_or(*size) * MM);
-                    (t.bold, t.italic) = (sp.bold, sp.italic);
-                    t.position = match sp.script {
-                        Script::Super => td::document::TextPosition::Superscript,
-                        Script::Sub => td::document::TextPosition::Subscript,
-                        _ => td::document::TextPosition::Normal,
-                    };
-                    t.baseline_shift_pt = sp.shift * MM;
-                    t.tracking_pct = sp.tracking * 100.0;
-                    t.angle_deg = sp.angle;
-                    t.width_pct = (sp.hscale + 1.0) * 100.0;
-                    t.offset_x_pct = sp.offset_x * 100.0;
-                    let line = |on: bool| if on { td::document::LineStyle::SingleThin } else { td::document::LineStyle::None };
-                    (t.underline, t.strikethrough) = (line(sp.underline), line(sp.strike));
-                    t.fill = sp.color.map(|c| td::Fill::Solid(color(c)));
-                    t
-                })
-                .collect();
+            // Every line is a paragraph there, a share of its own height and the depth of the one above below that.
+            let text = curvexa_core::text::plain(&runs);
+            let places = laid_out.places(text.matches('\n').count() + 1, para.line_height(*size), *size);
+            let (mut spans, mut leading, mut at, mut above) = (vec![], td::ParagraphStyle::default(), 0, None);
+            for (i, line) in text.split_inclusive('\n').enumerate() {
+                let n = line.chars().count();
+                let words = curvexa_core::text::slice(&runs, at..at + n);
+                at += n;
+                let (up, down) = tallest(&words, font, *size);
+                let step = if i > 0 { places[i].1 - places[i - 1].1 } else { para.line_height(*size) };
+                let own = td::ParagraphStyle { leading_pct: step / (up + above.unwrap_or(down)) * 100.0, ..Default::default() };
+                above = Some(down);
+                if i == 0 {
+                    leading = own.clone();
+                }
+                let own = td::paragraphs::ParagraphFormat::of(td_align(*align), &own);
+                spans.extend(words.iter().map(|sp| td::TextSpan { paragraph: Some(Box::new(own.clone())), ..td_span(sp, font, *size, 1.0) }));
+            }
             let kind = td::ShapeKind::Text {
                 spans,
                 origin: td::Point::ORIGIN,
                 frame: None,
-                align: match align {
-                    Align::Center => td::document::TextAlign::Center,
-                    Align::Right => td::document::TextAlign::Right,
-                    _ => td::document::TextAlign::Left,
-                },
+                align: if *align == Align::Justify { td::document::TextAlign::Left } else { td_align(*align) },
                 para: leading,
                 on_path: None,
             };
@@ -392,12 +392,18 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
             td::ShapeKind::Bitmap { rect: td::Rect::new(0.0, -h, *w, 0.0), width_px: wpx, height_px: hpx, png: png.as_ref().into(), fx: None }
         }
         Geometry::Group(kids) => {
+            let world = cx.world;
+            cx.world = world * to_td * s.transform * Affine::FLIP_Y;
             let children = kids.iter().flat_map(|k| convert(k, Affine::FLIP_Y, cx)).collect();
+            cx.world = world;
             td::ShapeKind::Group { children }
         }
         Geometry::Clip { frame, contents } => {
+            let world = cx.world;
+            cx.world = world * to_td * s.transform * Affine::FLIP_Y;
             let frame = convert(frame, Affine::FLIP_Y, cx);
             let contents = contents.iter().flat_map(|k| convert(k, Affine::FLIP_Y, cx)).collect();
+            cx.world = world;
             match frame.into_iter().next() {
                 Some(f) if !matches!(f.kind, td::ShapeKind::Group { .. }) => td::ShapeKind::ClipFrame { frame: Box::new(f), contents },
                 _ => return pieces(s, to_td, cx),
@@ -416,6 +422,157 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         t.stroke = None;
     }
     vec![t]
+}
+
+/// A run of text; a unit of its own space is `k` millimetres.
+fn td_span(sp: &TextSpan, font: &str, size: f64, k: f64) -> td::TextSpan {
+    let mut t = td::TextSpan::new(sp.text.clone(), sp.font.clone().unwrap_or_else(|| font.into()), sp.size.unwrap_or(size) * k * MM);
+    (t.bold, t.italic) = (sp.bold, sp.italic);
+    t.position = match sp.script {
+        Script::Super => td::document::TextPosition::Superscript,
+        Script::Sub => td::document::TextPosition::Subscript,
+        _ => td::document::TextPosition::Normal,
+    };
+    t.baseline_shift_pt = sp.shift * k * MM;
+    t.tracking_pct = sp.tracking * 100.0;
+    t.angle_deg = sp.angle;
+    t.width_pct = (sp.hscale + 1.0) * 100.0;
+    t.offset_x_pct = sp.offset_x * 100.0;
+    let line = |on: bool| if on { td::document::LineStyle::SingleThin } else { td::document::LineStyle::None };
+    (t.underline, t.strikethrough) = (line(sp.underline), line(sp.strike));
+    t.fill = sp.color.map(|c| td::Fill::Solid(color(c)));
+    t
+}
+
+/// How far the largest letters reach up and down.
+fn tallest(runs: &[TextSpan], font: &str, size: f64) -> (f64, f64) {
+    runs.iter().fold((1e-9, 0.0), |m: (f64, f64), sp| {
+        let (up, down) = curvexa_core::text::reach(sp.font.as_deref().unwrap_or(font), sp.bold, sp.italic);
+        let size = sp.size.unwrap_or(size);
+        (m.0.max(up * size), m.1.max(down * size))
+    })
+}
+
+fn td_align(a: Align) -> td::document::TextAlign {
+    match a {
+        Align::Left => td::document::TextAlign::Left,
+        Align::Center => td::document::TextAlign::Center,
+        Align::Right => td::document::TextAlign::Right,
+        Align::Justify => td::document::TextAlign::Justify,
+    }
+}
+
+/// Paragraph text as a frame CorelDRAW flows the words in itself, with each paragraph's own settings, and how many
+/// millimetres a unit of the text is on the page (the frame is that large, unscaled: CorelDRAW scales no letters).
+/// None where it would look otherwise there. `world`: the text's own space to the page.
+fn framed_text(s: &Shape, world: Affine, version: u16) -> Option<(td::ShapeKind, f64)> {
+    use curvexa_core::text::{self, HYPHEN_BREAK};
+    let Geometry::Text { text: words, font, size, spans, align, wrap: Some(wrap), para } = &s.geometry else { return None };
+    let [a, b, c, d, ..] = world.as_coeffs();
+    let k = a.hypot(b);
+    // Turned and scaled alike both ways, not mirrored (the page is Y up, the text Y down).
+    let even = k > 1e-6 && (a + d).abs() < 1e-6 * k && (b - c).abs() < 1e-6 * k;
+    let bare = !para.wrap_around.is_empty() || para.on_path.is_some() || para.max_lines > 0 || para.continued;
+    // Tried in CorelDRAW 2018, whose newest version is 20.
+    if !(16..=20).contains(&version) || !even || bare || !para.features.is_empty() || !para.no_start.is_empty() || !para.no_end.is_empty() {
+        return None;
+    }
+    let (runs, .., laid_out) = s.geometry.text_runs()?;
+    let laid = text::plain(&runs);
+    let odd = |sp: &TextSpan| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline;
+    if words.trim().is_empty() || laid.contains([HYPHEN_BREAK, '\u{AD}']) || spans.iter().any(odd) || !matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| !st.dash.is_empty()) {
+        return None;
+    }
+    let plain = text::runs(words, spans);
+    let space = text::width(" ", font, *size).max(1e-9);
+    // Numbers, and bullets that aren't one letter of a symbol font, are typed in front of a tab; CorelDRAW swaps
+    // the font of the others. "•" goes out as that of Symbol.
+    let symbols = |family: &str| ["Wingdings", "Webdings", "Symbol", "Dingbats"].iter().any(|n| family.contains(n));
+    let symbol = "Symbol".to_string();
+    let dot = |l: &text::List, family: &str| l.bullet == "\u{2022}" && !symbols(family);
+    let typed = para.list.as_ref().filter(|l| l.numbers > 0 || l.bullet.chars().count() != 1 || l.bullet != "\u{2022}" && !symbols(if l.font.is_empty() { font } else { &l.font }) || para.indent_first != 0.0 || spans.iter().any(|sp| sp.apart.is_some_and(|a| a.indent_first != 0.0)));
+    if para.drop_cap > 1 && para.cap_gap.is_none() || typed.is_some() && (*align != Align::Left || spans.iter().any(|sp| sp.align.is_some()) || para.drop_cap > 0) {
+        return None;
+    }
+    let mut out: Vec<td::TextSpan> = vec![];
+    let (mut at, mut marked, mut whole, mut above) = (0, 0, None, None);
+    for line in words.split_inclusive('\n') {
+        let n = line.chars().count();
+        let runs = text::slice(&plain, at..at + n);
+        at += n;
+        let first = runs.first()?;
+        let own = first.apart.unwrap_or(para.apart());
+        // CorelDRAW's lines go by their largest letters: one height for the paragraph, or its lines would part.
+        let (up, down) = tallest(&runs, font, *size);
+        let tall = up + down;
+        if runs.iter().any(|sp| { let r = tallest(std::slice::from_ref(sp), font, *size); !sp.text.trim().is_empty() && (r.0 - up).abs() + (r.1 - down).abs() > 0.01 * tall }) {
+            return None;
+        }
+        let step = text::Para { line_spacing: own.line_spacing, ..Default::default() }.line_height(*size);
+        let mut p = td::paragraphs::ParagraphFormat { align: td_align(first.align.unwrap_or(*align)), ..Default::default() };
+        p.leading_pct = step / tall * 100.0;
+        (p.space_before_pct, p.space_after_pct) = (Some((step + own.space).max(0.0) / (up + above.unwrap_or(down)) * 100.0), Some(0.0));
+        above = Some(down);
+        // Spaces and the letters beside them stay out of CorelDRAW's letter spacing.
+        (p.char_spacing_pct, p.word_spacing_pct) = (para.char_spacing / space * 100.0, (1.0 + (para.word_spacing + 2.0 * para.char_spacing) / space) * 100.0);
+        (p.left_indent, p.first_line_indent, p.right_indent) = (own.indent_left * k, own.indent_first * k, own.indent_right * k);
+        // Only the first paragraph has one here.
+        (p.drop_cap_lines, p.drop_cap_gap) = (if out.is_empty() { para.drop_cap } else { 0 }, para.cap_gap.map(|g| g * k));
+        // Spaces that only stretch take all the room; others go as far as CorelDRAW's own do.
+        p.word_range_pct = Some(if para.min_space > 0.0 && para.min_space < 1.0 { (para.min_space * 100.0, 300.0) } else { (100.0, 10_000.0) });
+        let stop = |pos: f64| td::TabStop::left(pos * k);
+        // Every paragraph has the list's: tabs are the whole text's when it is opened again.
+        let at_list = typed.map(|l| own.indent_left + own.indent_first + l.indent);
+        p.tabs.extend(at_list.map(stop));
+        if line.contains('\t') {
+            let mut x = at_list.unwrap_or(0.0);
+            while x < *wrap && p.tabs.len() < 60 {
+                x = para.next_tab(x);
+                p.tabs.push(stop(x));
+            }
+        }
+        let mut lead = None;
+        if let Some(l) = para.list.as_ref().filter(|_| !first.no_list && !line.trim_end_matches('\n').is_empty()) {
+            let family = if l.font.is_empty() { first.font.as_ref().unwrap_or(font) } else { &l.font };
+            let letter = first.size.unwrap_or(*size);
+            // Symbol's letters are taller: at 88 % they leave the lines where they are.
+            let (family, bullet, scale) = if typed.is_none() && dot(l, family) { (&symbol, "\u{b7}", 0.88 * l.scale) } else { (family, l.bullet.as_str(), l.scale) };
+            if typed.is_some() {
+                lead = Some(TextSpan { text: format!("{}\t", l.marker(marked)), font: Some(family.clone()), size: Some(letter * l.scale), align: None, apart: None, ..first.clone() });
+                (p.left_indent, p.first_line_indent) = ((own.indent_left + l.indent) * k, (own.indent_first - l.indent) * k);
+            } else {
+                (p.bullets, p.bullet_char) = (true, bullet.into());
+                p.bullet = td::document::BulletStyle { font: Some(family.clone()), size_pct: scale * 100.0, offset: own.indent_left * k, ..Default::default() };
+                p.bullet_indent = (l.indent - text::width(bullet, family, letter * scale)) * k;
+                (p.left_indent, p.first_line_indent) = (0.0, 0.0);
+            }
+            marked += 1;
+        }
+        for sp in lead.iter().chain(&runs) {
+            let mut t = td_span(sp, font, *size, k);
+            t.paragraph = Some(Box::new(p.clone()));
+            out.push(t);
+        }
+        whole.get_or_insert(p);
+    }
+    let whole = whole?;
+    // How far down the text goes: a frame too low would hide its last lines there.
+    let (up, down) = tallest(&text::slice(&runs, 0..laid.chars().position(|c| c == '\n' || c == text::SOFT_BREAK).unwrap_or(usize::MAX)), font, *size);
+    let line = para.line_height(*size);
+    let lines = laid.matches(['\n', text::SOFT_BREAK]).count() + 1;
+    let places = laid_out.places(lines, line, *size);
+    let deepest = places.iter().map(|p| p.1).fold(0.0, f64::max);
+    if places.iter().any(|p| p.0 >= para.columns.max(1) as usize) {
+        return None;
+    }
+    let need = up + deepest + down;
+    // Columns hold as many lines as here; one column has room to spare.
+    let height = if para.columns > 1 { need + 0.3 * line } else { para.frame_height.max(need + 0.5 * line) };
+    let mut style = td::ParagraphStyle::default();
+    let all = whole.apply_to(&mut style);
+    (style.columns, style.gutter) = (para.columns.max(1), para.gutter * k);
+    let origin = td::Point::new(-align.origin(*wrap) * k, (up - height) * k);
+    Some((td::ShapeKind::Text { spans: out, origin, frame: Some(td::Size::new(wrap * k, height * k)), align: all, para: style, on_path: None }, k))
 }
 
 /// A curve: closed if any subpath closes (CorelDRAW fills only closed curves).
@@ -487,6 +644,42 @@ pub(crate) mod tests {
     }
 
     /// Paragraphs come back where they were, line for line, and a slanted pen keeps its slant.
+    /// Paragraph text stays text that flows in its frame, with its settings.
+    #[test]
+    fn frames_round_trip() {
+        use curvexa_core::text::Para;
+        let words = "The quick brown fox jumps over\nthe lazy dog while seven wizards box\nwith jugs of ink.";
+        let run = |text: &str, size: f64| curvexa_core::text::TextSpan { text: text.into(), size: Some(size), ..Default::default() };
+        let looks = [
+            (Align::Left, 110.0, Para { indent_left: 10.0, indent_first: 15.0, indent_right: 5.0, ..Default::default() }, vec![]),
+            (Align::Left, 200.0, Para { columns: 2, gutter: 10.0, ..Default::default() }, vec![]),
+            (Align::Left, 140.0, Para { drop_cap: 2, cap_gap: Some(3.0), ..Default::default() }, vec![]),
+            (Align::Left, 140.0, Para { space_after: 6.0, line_spacing: 1.5, ..Default::default() }, vec![]),
+            (Align::Justify, 120.0, Para { min_space: 0.6, ..Default::default() }, vec![]),
+            (Align::Left, 140.0, Para { char_spacing: 1.0, word_spacing: 2.0, ..Default::default() }, vec![]),
+            (Align::Left, 140.0, Para { list: Some(curvexa_core::text::List { bullet: "\u{2022}".into(), indent: 16.0, ..Default::default() }), space_after: 5.0, ..Default::default() }, vec![]),
+            (Align::Left, 140.0, Para::default(), vec![run("Heading\n", 18.0), run(words, 10.0)]),
+        ];
+        for version in versions().filter(|v| (16..=20).contains(v)) {
+            for (align, wrap, para, spans) in &looks {
+                let mut doc = Document::new(600.0, 400.0);
+                let mut s = Shape::new(Geometry::Text { text: if spans.is_empty() { words.into() } else { curvexa_core::text::plain(spans) }, font: "Arial".into(), size: 10.0, spans: spans.clone(), align: *align, wrap: Some(*wrap), para: para.clone() }, Affine::translate((200.0, 150.0)));
+                (s.id, s.stroke, s.fill) = (1, None, Fill::Solid(Color::BLACK));
+                let want = s.bbox();
+                doc.pages[0].layers[0].shapes.push(s);
+                let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+                let s = &back.pages[0].layers[0].shapes[0];
+                let Geometry::Text { wrap: Some(w), para: p, align: a, .. } = &s.geometry else { panic!("v{version} {para:?}: no frame of text any more: {:?}", s.geometry) };
+                assert!((w * s.transform.as_coeffs()[0].abs() - wrap).abs() < 0.5 && a == align, "v{version} {w} {a:?}");
+                assert_eq!(p.list.as_ref().map(|l| &l.bullet), para.list.as_ref().map(|l| &l.bullet), "v{version}");
+                assert_eq!((p.columns.max(1), p.drop_cap), (para.columns.max(1), para.drop_cap), "v{version}");
+                let got = s.bbox();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].into_iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+                assert!(off < 0.5, "v{version} {align:?} {para:?}: {want:?} came back as {got:?}");
+            }
+        }
+    }
+
     #[test]
     fn paragraphs_and_pens_round_trip() {
         use curvexa_core::text::{OnPath, Para};

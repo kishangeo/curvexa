@@ -222,20 +222,22 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
         }
         .max(0.01),
         char_spacing: p.char_spacing_pct / 100.0 * space,
-        word_spacing: (p.word_spacing_pct / 100.0 - 1.0) * space,
+        // Letter spacing stays out of CorelDRAW's spaces, and of the letters beside them.
+        word_spacing: (p.word_spacing_pct / 100.0 - 1.0 - if p.char_spacing_pct != 0.0 { 2.0 * p.char_spacing_pct / 100.0 } else { 0.0 }) * space,
         ..Default::default()
     };
     if let Some(f) = frame {
         (out.indent_left, out.indent_first, out.indent_right) = (p.left_indent, p.first_line_indent, p.right_indent);
         (out.columns, out.gutter, out.frame_height) = (if p.columns > 1 { p.columns } else { 0 }, p.gutter, f.height);
         out.drop_cap = if p.drop_cap_lines > 1 { p.drop_cap_lines } else { 0 };
+        out.cap_gap = p.drop_cap_gap.filter(|_| out.drop_cap > 0);
         out.tabs = p.tabs.iter().map(|t| t.pos).filter(|t| *t > 0.0).collect();
         if out.columns == 0 {
             out.gutter = 0.0;
         }
         out.space_after = space_between(p, p, (up + down) * size, out.line_height(size));
-        // What CorelDRAW starts from; ponytail: the file's own `minInterWordSpacing` when someone has changed it.
-        out.min_space = 0.6;
+        // What CorelDRAW starts from, unless the file says otherwise.
+        out.min_space = p.word_range_pct.map_or(0.6, |r| r.0 / 100.0).clamp(0.0, 1.0);
         if p.bullets {
             let (l, offset) = list(&p.bullet_char, &p.bullet, p.bullet_indent, &first.font_family, size);
             out.list = Some(l);
@@ -269,6 +271,8 @@ fn list(ch: &str, look: &td::document::BulletStyle, gap: f64, font: &str, size: 
     let scale = look.size_pct / 100.0;
     // The room counts from the bullet's right edge.
     let indent = curvexa_core::text::width(ch, &font, size * scale) + gap;
+    // As text goes out from here: a plain bullet.
+    let (ch, font, scale) = if ch == "\u{b7}" && font == "Symbol" { ("\u{2022}", String::new(), scale / 0.88) } else { (ch, font, scale) };
     (curvexa_core::text::List { bullet: ch.into(), indent, scale, font, ..Default::default() }, look.offset)
 }
 
@@ -478,7 +482,8 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
                 }
             }
             // Paragraphs with their own spacing and indents.
-            if frame.is_some() && spans.iter().any(|sp| sp.paragraph.is_some()) {
+            let sizes = spans.windows(2).any(|w| (w[0].size_pt, &w[0].font_family, w[0].bold, w[0].italic) != (w[1].size_pt, &w[1].font_family, w[1].bold, w[1].italic));
+            if on_path.is_none() && (sizes || spans.iter().any(|sp| sp.paragraph.is_some())) {
                 let style_at = |at: usize| {
                     let mut left = at;
                     let sp = spans.iter().zip(&out).find(|(_, o)| { let n = o.text.chars().count(); let here = left < n; left = left.saturating_sub(n); here });
@@ -486,20 +491,32 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
                     sp.and_then(|s| s.0.paragraph.as_ref()).unwrap_or(&Box::new(whole.clone())).apply_to(&mut p);
                     p
                 };
-                let (up, down) = curvexa_core::text::reach(&first.font_family, first.bold, first.italic);
                 let (mut own, mut at, mut above) = (vec![], 0, None);
                 let chars: String = out.iter().map(|sp| sp.text.as_str()).collect();
                 for words in chars.split_inclusive('\n') {
                     let p = style_at(at);
+                    let n = words.chars().count();
+                    // Lines are as high as most of the paragraph's letters; the first one also goes by the depth of the line above.
+                    let runs = curvexa_core::text::slice(&out, at..at + n);
+                    let look = runs.iter().rev().max_by_key(|r| r.text.trim().chars().count()).unwrap_or(&out[0]);
+                    let (up, down) = curvexa_core::text::reach(look.font.as_deref().unwrap_or(&font), look.bold, look.italic);
+                    let (up, down) = (up * look.size.unwrap_or(size), down * look.size.unwrap_or(size));
                     let set = paragraph(&p, None, *frame, first, size, align, report);
                     let mut a = set.apart();
-                    a.space = space_between(above.as_ref().unwrap_or(&p), &p, (up + down) * size, set.line_height(size));
-                    let n = words.chars().count();
+                    let lines = |down: f64| if p.leading_unit == td::document::LeadingUnit::PercentCharHeight { p.leading_pct / 100.0 * (up + down) } else { set.line_height(size) };
+                    let (depth, before) = above.unwrap_or((down, p.clone()));
+                    // Lines of artistic text are paragraphs parted by the line spacing alone.
+                    a.line_spacing = lines(if frame.is_some() { down } else { depth }) / size.max(1e-9);
+                    a.space = if frame.is_some() { space_between(&before, &p, up + depth, lines(down)) } else { 0.0 };
                     own.push((at..at + n, a));
-                    (at, above) = (at + n, Some(p));
+                    (at, above) = (at + n, Some((down, p)));
+                }
+                if let (Some(o), None) = (own.first(), &para.list) {
+                    para.set_apart(o.1);
                 }
                 let text = para.apart();
-                for (range, a) in own.into_iter().filter(|o| o.1 != text) {
+                let same = |a: &curvexa_core::text::Apart| [a.line_spacing - text.line_spacing, a.space - text.space, a.indent_left - text.indent_left, a.indent_first - text.indent_first, a.indent_right - text.indent_right].iter().all(|d| d.abs() < 1e-4 * size);
+                for (range, a) in own.into_iter().filter(|o| !same(&o.1)) {
                     out = curvexa_core::text::restyle(&out, range, |s| s.apart = Some(a));
                 }
             }

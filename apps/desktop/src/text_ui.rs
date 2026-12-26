@@ -61,7 +61,7 @@ const LISTS: [(&str, u8, &str); 9] = [
 ];
 
 /// Bullets and numbers, in rows of the Paragraph Formatting window's grid.
-fn list_rows(ui: &mut egui::Ui, p: &mut Para, size: f64) {
+fn list_rows(ui: &mut egui::Ui, p: &mut Para, size: f64, mm: f64) {
     ui.label("List");
     let is = |l: &List, (_, numbers, bullet): (&str, u8, &str)| l.numbers == numbers && (numbers > 0 || (l.bullet == bullet && l.font.is_empty()));
     let now = p.list.as_ref().map_or("None", |l| LISTS.iter().find(|&&k| is(l, k)).map_or("Own bullet", |k| k.0));
@@ -90,9 +90,9 @@ fn list_rows(ui: &mut egui::Ui, p: &mut Para, size: f64) {
     }
     ui.end_row();
     ui.label("Text stands in by");
-    let mut m = l.indent / MM;
+    let mut m = l.indent / mm;
     if ui.add(DragValue::new(&mut m).range(0.0..=100.0).speed(0.1).suffix(" mm")).changed() {
-        l.indent = m * MM;
+        l.indent = m * mm;
     }
     ui.end_row();
 }
@@ -309,10 +309,12 @@ impl App {
         let some = self.some_paragraphs();
         let own = if some { self.paragraph_apart() } else { None };
         crate::ui_style::window("Paragraph Formatting").open(&mut open).resizable(false).show(ctx, |ui| {
-            let Some((_, first, size)) = texts.first() else {
+            let Some((id, first, size)) = texts.first() else {
                 ui.weak("Select text objects.");
                 return;
             };
+            // A millimetre in the text's own space: scaled text shows its lengths as on the page.
+            let unit = MM / self.engine.doc.find(*id).map_or(1.0, |s| s.transform.determinant().abs().sqrt().max(1e-9));
             let mut p = first.clone();
             if let Some(own) = own {
                 p.set_apart(own);
@@ -327,9 +329,9 @@ impl App {
                 ui.end_row();
                 let mm = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
                     ui.label(label);
-                    let mut m = *v / MM;
+                    let mut m = *v / unit;
                     if ui.add(DragValue::new(&mut m).range(-50.0..=500.0).speed(0.1).suffix(" mm")).changed() {
-                        *v = m * MM;
+                        *v = m * unit;
                     }
                     ui.end_row();
                 };
@@ -345,7 +347,7 @@ impl App {
                 mm(ui, "Left indent", &mut p.indent_left);
                 mm(ui, "First-line indent", &mut p.indent_first);
                 mm(ui, "Right indent", &mut p.indent_right);
-                list_rows(ui, &mut p, *size);
+                list_rows(ui, &mut p, *size, unit);
                 ui.label("Columns");
                 let mut cols = p.columns.max(1);
                 if ui.add(DragValue::new(&mut cols).range(1..=12)).on_hover_text("Paragraph text (with a wrap width) in columns").changed() {

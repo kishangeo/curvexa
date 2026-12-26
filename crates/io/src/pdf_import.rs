@@ -258,6 +258,15 @@ enum Inside {
     Group(f64, Option<art::Mask>, Blend),
 }
 
+/// "10.", "iv)", "b." or a bullet, by itself.
+fn list_marker(s: &str) -> bool {
+    let mut letters = s.chars();
+    match (letters.next(), letters.as_str()) {
+        (Some(c), "") => !c.is_alphanumeric() && !c.is_ascii_punctuation() || matches!(c, '-' | '*'),
+        _ => s.len() <= 6 && s.strip_suffix(['.', ')']).is_some_and(|n| n.chars().count() == 1 || n.bytes().all(|b| b.is_ascii_digit()) || n.chars().all(|c| "ivxlcIVXLC".contains(c))),
+    }
+}
+
 /// Letters of one line still being added to.
 struct Line1 {
     /// Glyph space of the first letter (1000 units to the size, y up) to the page.
@@ -637,10 +646,16 @@ impl Art {
         if !joins {
             self.flush();
         }
-        let l = self.line.get_or_insert_with(|| Line1 { place, face, fill, opacity, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0 });
-        let back = l.place.inverse();
+        let fresh = |place| Line1 { place, face: face.clone(), fill: fill.clone(), opacity, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0 };
         for (g, (o, word)) in run.glyphs().iter().zip(&glyphs) {
-            let x = (back * props.transform * g.transform() * Point::ZERO).x;
+            let place = props.transform * g.transform();
+            // A list's number or bullet stands apart from its text by more than a space: that stays a text of its own.
+            if self.line.as_ref().is_some_and(|l| !word.trim().is_empty() && list_marker(l.words.trim_end()) && (l.place.inverse() * place * Point::ZERO).x - l.end > if l.words.ends_with(' ') { 60.0 } else { 340.0 }) {
+                self.flush();
+            }
+            let l = self.line.get_or_insert_with(|| fresh(place));
+            let back = l.place.inverse();
+            let x = (back * place * Point::ZERO).x;
             if !l.words.is_empty() && !l.words.ends_with(' ') && word != " " {
                 // Words are often set apart by moving on, with no space between them.
                 if x - l.end > 180.0 {
@@ -785,6 +800,26 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_numbers_keep_their_distance() {
+        for (marker, x) in [("10.", 22.0), ("iii.", 20.0)] {
+            let mut doc = curvexa_core::Document::new(300.0, 200.0);
+            for (i, (words, x)) in [(marker, 0.0), ("A short one", x)].into_iter().enumerate() {
+                let mut s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 11.0, spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() }, Affine::translate((50.0 + x, 100.0)));
+                (s.id, s.stroke, s.fill) = (i as u64 + 1, None, Fill::Solid(Color::BLACK));
+                doc.pages[0].layers[0].shapes.push(s);
+            }
+            let want = doc.pages[0].layers[0].shapes[1].bbox();
+            let (back, _) = import(&crate::to_pdf_with(&doc, &crate::press::PressOptions { text_as_fonts: true, ..Default::default() })).unwrap();
+            if !back.shapes().any(|s| matches!(s.geometry, Geometry::Text { .. })) {
+                return; // no such font on this machine
+            }
+            let got = back.shapes().find(|s| matches!(&s.geometry, Geometry::Text { text, .. } if text == "A short one")).unwrap_or_else(|| panic!("{marker} {:?}", back.shapes().map(|s| &s.geometry).collect::<Vec<_>>())).bbox();
+            assert!((got.x0 - want.x0).abs() < 0.1 && (got.x1 - want.x1).abs() < 0.1, "{marker} {got:?} {want:?}");
+        }
+        assert!(list_marker("\u{2022}") && list_marker("b)") && !list_marker("Fig.") && !list_marker("The") && !list_marker("I"));
+    }
 
     #[test]
     fn reads_back_curvexa_pdf_output() {

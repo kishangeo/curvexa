@@ -262,6 +262,10 @@ pub struct Para {
     /// Drop cap: the first letter spans this many lines (0 = none).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub drop_cap: u32,
+    /// Room between the drop cap and the lines beside it (points); the letter itself is then as tall as the
+    /// lines, small letters too. None, in drawings from before 2027: a tenth of the size, letters as tall as capitals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_gap: Option<f64>,
     /// Line spacing as a multiple of the type size (0 = the usual 1.2).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub line_spacing: f64,
@@ -509,7 +513,7 @@ impl Para {
     }
 
     /// The column of each of `lines` lines and how far down it is: rows an object leaves no room on are skipped.
-    fn places(&self, lines: usize, line_h: f64, size: f64) -> Vec<(usize, f64)> {
+    pub fn places(&self, lines: usize, line_h: f64, size: f64) -> Vec<(usize, f64)> {
         self.places_in(self.column_height(lines, line_h, size), lines, line_h, size)
     }
 
@@ -659,7 +663,8 @@ pub const GAP_JUMP: char = '\u{E0A0}';
 /// The drop cap's span: the first character on its own, big enough to reach from the
 /// top of the first line to the baseline of line `n`, its baseline lowered to there.
 /// Returns the spans and, for each, the span it came from.
-fn with_drop_cap(spans: &[TextSpan], size: f64, line_height: f64, n: u32) -> (Vec<TextSpan>, Vec<usize>) {
+fn with_drop_cap(spans: &[TextSpan], font: &str, size: f64, line_height: f64, para: &Para) -> (Vec<TextSpan>, Vec<usize>) {
+    let n = para.drop_cap;
     let first = spans.iter().position(|s| !s.text.is_empty());
     let Some(fi) = first.filter(|&i| n >= 2 && !spans[i].text.starts_with(|c: char| c.is_whitespace())) else {
         return (spans.to_vec(), (0..spans.len()).collect());
@@ -668,8 +673,15 @@ fn with_drop_cap(spans: &[TextSpan], size: f64, line_height: f64, n: u32) -> (Ve
     let base = s.size.unwrap_or(size);
     let drop = (n - 1) as f64 * line_height;
     // Capitals are about 0.72 of the type size.
-    let big = (drop + 0.72 * base) / 0.72;
+    let mut big = (drop + 0.72 * base) / 0.72;
     let ch = s.text.chars().next().unwrap();
+    if para.cap_gap.is_some() {
+        let one = TextSpan { text: ch.to_string(), size: None, shift: 0.0, script: Script::Normal, ..s.clone() };
+        let tall = -layout(&[one], font, 1.0, 1.0, Align::Left)[0].bounding_box().y0;
+        if tall > 0.2 {
+            big = (drop + reach(s.font.as_deref().unwrap_or(font), s.bold, s.italic).0 * base) / tall;
+        }
+    }
     let cap = TextSpan { text: ch.to_string(), size: Some(big), shift: s.shift - drop, ..s.clone() };
     let rest = TextSpan { text: s.text[ch.len_utf8()..].to_string(), ..s.clone() };
     let mut out: Vec<TextSpan> = spans[..fi].to_vec();
@@ -815,7 +827,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     let db = fonts();
     let n_out = spans.len();
     let spans_in = spans;
-    let (spans, origin) = with_drop_cap(spans, size, line_height, para.drop_cap);
+    let (spans, origin) = with_drop_cap(spans, font, size, line_height, para);
     let spans = &spans[..];
     // Lines beside a drop cap start after it (set once the cap is shaped).
     let mut indent: Option<f64> = None;
@@ -997,7 +1009,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
             }
         }
         if Some(si) == cap_si {
-            indent = Some(x + 0.1 * size);
+            indent = Some(x + para.cap_gap.unwrap_or(0.1 * size));
             x = indent.unwrap();
         }
     }
@@ -1283,6 +1295,14 @@ mod tests {
         let para = Para { tabs: vec![50.0, 100.0], ..Default::default() };
         let c = carets_para(&[run("a\tb\tc\td")], "Arial", 10.0, 12.0, Align::Left, &para);
         assert!((c[2].0 - 50.0).abs() < 1e-6 && (c[4].0 - 100.0).abs() < 1e-6 && (c[6].0 - 136.0).abs() < 1e-6, "{c:?}");
+    }
+
+    #[test]
+    fn a_paragraph_below_a_drop_cap_has_the_whole_width() {
+        let para = Para { drop_cap: 2, cap_gap: Some(3.0), ..Default::default() };
+        let spans = [run("one two three four five six seven eight nine ten eleven twelve\nsecond paragraph with some more words in it")];
+        let wrapped = plain(&wrap_para(&spans, "Arial", 11.0, 110.0, &para));
+        assert!(wrapped.contains("\nsecond paragraph"), "{wrapped:?}");
     }
 
     #[test]
@@ -1646,7 +1666,9 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64,
         match ch {
             '\n' => {
                 paragraph += 1;
-                (line_start, last_break, visual, jumped) = (0.0, None, visual + 1, false);
+                // Measured as if beside the drop cap, when the paragraphs before it fill fewer lines than here.
+                let pushed = (paragraph as u32) < para.drop_cap && visual as u32 + 1 >= para.drop_cap;
+                (line_start, last_break, visual, jumped) = (if pushed { indent } else { 0.0 }, None, visual + 1, false);
                 (at_row, room) = room_from((at_row.0, at_row.1 + line_h + frame.step(own[paragraph], true, size)));
             }
             // Break rules: not before a character that may not start a line, nor after one that may not end it.

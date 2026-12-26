@@ -298,6 +298,14 @@ pub(crate) struct RunStyle {
     pub bullet_on: Option<bool>,
     pub bullet_gap: Option<f64>,
     pub bullet_hanging: Option<bool>,
+    /// Curvexa's patch: drop cap on and its lines, the narrowest and widest spaces of justified lines (1 = as in the font).
+    pub drop_cap_on: Option<bool>,
+    pub drop_cap_lines: Option<u32>,
+    pub drop_cap_gap: Option<f64>,
+    /// First line, other lines, right: from the frame's edges, mm.
+    pub indent_mm: [Option<f64>; 3],
+    pub min_word: Option<f64>,
+    pub max_word: Option<f64>,
     pub para_after: Option<f64>,
     pub spacing_method: Option<u32>,
     /// An inline uniform fill colour (version 16 and later style strings
@@ -509,6 +517,12 @@ impl RunStyle {
             bullet_on: self.bullet_on.or(base.bullet_on),
             bullet_gap: self.bullet_gap.or(base.bullet_gap),
             bullet_hanging: self.bullet_hanging.or(base.bullet_hanging),
+            drop_cap_on: self.drop_cap_on.or(base.drop_cap_on),
+            drop_cap_lines: self.drop_cap_lines.or(base.drop_cap_lines),
+            drop_cap_gap: self.drop_cap_gap.or(base.drop_cap_gap),
+            indent_mm: std::array::from_fn(|i| self.indent_mm[i].or(base.indent_mm[i])),
+            min_word: self.min_word.or(base.min_word),
+            max_word: self.max_word.or(base.max_word),
             para_after: self.para_after.or(base.para_after),
             spacing_method: self.spacing_method.or(base.spacing_method),
             fill_color: self.fill_color.or(base.fill_color),
@@ -2495,6 +2509,21 @@ fn apply_paragraph_object(s: &mut RunStyle, items: &[(String, Json)]) {
                 }
             }
             continue;
+        }
+        // Curvexa's patch: spacing between letters and words, and drop caps.
+        let factor = v.num().map(|n| n / 1_000_000.0).filter(|f| f.is_finite() && f.abs() <= 1000.0);
+        match (lk.as_str(), factor, v.num()) {
+            ("intercharspacing", Some(f), _) => s.char_spacing = Some(f),
+            ("interwordspacing", Some(f), _) => s.word_spacing = Some(f),
+            ("mininterwordspacing", Some(f), _) => s.min_word = Some(f),
+            ("maxinterwordspacing", Some(f), _) => s.max_word = Some(f),
+            ("spacingfromtext", _, Some(n)) if n.abs() < 1e9 => s.drop_cap_gap = Some(n / 10_000.0),
+            ("firstlineindent", _, Some(n)) if n.abs() < 1e9 => s.indent_mm[0] = Some(n / 10_000.0),
+            ("restoflinesindent", _, Some(n)) if n.abs() < 1e9 => s.indent_mm[1] = Some(n / 10_000.0),
+            ("rightmargin", _, Some(n)) if n.abs() < 1e9 => s.indent_mm[2] = Some(n / 10_000.0),
+            ("dropcapon", _, Some(n)) => s.drop_cap_on = Some(n != 0.0),
+            ("linestodrop", _, Some(n)) if (1.0..=100.0).contains(&n) => s.drop_cap_lines = Some(n as u32),
+            _ => {}
         }
         if lk.contains("underline")
             || lk.contains("overline")
