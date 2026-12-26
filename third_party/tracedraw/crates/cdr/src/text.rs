@@ -816,7 +816,10 @@ fn read_stlt_set11(
     let ni = (ni as usize).min(r.remaining() / 52);
     let mut intervals: std::collections::HashMap<u32, (f64, Option<f64>, LineSpacing)> =
         std::collections::HashMap::with_capacity(ni);
+    // Curvexa's patch: before and after a paragraph, the narrowest and widest space.
+    let mut apart: std::collections::HashMap<u32, [f64; 4]> = Default::default();
     for _ in 0..ni {
+        let at = r.pos;
         let (Some(id), _, Some(ch), _, Some(word), Some(ln), _, Some(unit)) = (
             r.u32(),
             r.skip(8),
@@ -829,6 +832,10 @@ fn read_stlt_set11(
         ) else {
             return Vec::new();
         };
+        let share = |i: usize| r.b.get(at + 4 * i..at + 4 * i + 4).map_or(-1.0, |b| f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 1e6);
+        if unit == 0 {
+            apart.insert(id, [share(7), share(8), share(10), share(11)]);
+        }
         let line = if unit == 1 {
             LineSpacing::Mm(ln as i32 as f64 * coord_mm)
         } else {
@@ -849,17 +856,27 @@ fn read_stlt_set11(
     let Some(nb) = r.u32() else {
         return Vec::new();
     };
+    let mut bullets: std::collections::HashMap<u32, (bool, bool, f64)> = Default::default();
     for _ in 0..(nb as usize).min(4096) {
         if r.remaining() == 0 {
             break;
         }
+        let at = r.pos;
         r.skip(40);
         if v >= 14 {
             r.skip(4);
         }
         if v >= 13 {
-            let Some(ind) = r.u32() else { break };
-            r.skip(if ind != 0 { 68 } else { 12 });
+            // Curvexa's patch: whether it has a fill and an outline, the letter, the gap, then the fill (with
+            // its matrix) and the outline it has. Taking the outline for granted lost the whole table.
+            let word = |i: usize| r.b.get(at + 4 * i..at + 4 * i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            // 13 has no word for hanging: they all do, and the font is in its place.
+            let (id, on, hangs) = (word(0), word(2), word(4));
+            let (Some(fill), Some(outline), _, Some(gap)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { break };
+            r.skip(if fill != 0 { 52 } else { 0 } + if outline != 0 { 4 } else { 0 });
+            if let (Some(id), Some(on), Some(hangs)) = (id, on, hangs) {
+                bullets.insert(id, (on != 0, hangs != 0, f64::from(gap as i32) / 10_000.0));
+            }
         } else {
             r.skip(20);
             if v >= 10 {
@@ -897,9 +914,19 @@ fn read_stlt_set11(
         );
     }
     if skip_table(&mut r, 32 + if v >= 13 { 4 } else { 0 }).is_none()
-        || skip_table(&mut r, 28).is_none()
     {
         return Vec::new();
+    }
+    // Curvexa's patch: drop caps: id, 0, whether on, 0, the lines, the gap, 0.
+    let mut drops: std::collections::HashMap<u32, (bool, u32, f64)> = Default::default();
+    let Some(nd) = r.u32() else {
+        return Vec::new();
+    };
+    for _ in 0..(nd as usize).min(r.remaining() / 28) {
+        let (Some(id), _, Some(on), _, Some(lines), Some(gap), _) = (r.u32(), r.skip(4), r.u32(), r.skip(4), r.u32(), r.u32(), r.skip(4)) else {
+            return Vec::new();
+        };
+        drops.insert(id, (on != 0, lines.clamp(1, 100), f64::from(gap as i32) / 10_000.0));
     }
     // The set11 table exists from the CDR 8 variant (801) on (the caller
     // says whether to read it).
@@ -930,12 +957,14 @@ fn read_stlt_set11(
             outl_id: outls.get(&outl_ref).copied(),
             ..RunStyle::default()
         };
+        let mut interval = 0;
         if num > 1 {
             let (Some(font_ref), Some(align_ref), Some(interval_ref), Some(_set5)) =
                 (r.u32(), r.u32(), r.u32(), r.u32())
             else {
                 break;
             };
+            interval = interval_ref;
             if let Some((ch, word, ln)) = intervals.get(&interval_ref) {
                 match *ln {
                     LineSpacing::Factor(f) if f > 0.0 && f.is_finite() => {
@@ -979,13 +1008,26 @@ fn read_stlt_set11(
         }
         if num > 2 {
             // tab, bullet, indent, hyphen and drop cap ids.
-            let (Some(tab_ref), Some(_bullet), Some(indent_ref), Some(_hyphen), Some(_drop)) =
+            let (Some(tab_ref), Some(bullet_ref), Some(indent_ref), Some(_hyphen), Some(drop_ref)) =
                 (r.u32(), r.u32(), r.u32(), r.u32(), r.u32())
             else {
                 break;
             };
             if let Some(t) = tab_entries.get(&tab_ref) {
                 style.tabs = Some(t.clone());
+            }
+            // Curvexa's patch: what the paragraphs of frames set besides (tried on version 13 on).
+            if v >= 13 {
+                if let Some((on, hangs, gap)) = bullets.get(&bullet_ref).copied() {
+                    (style.bullet_on, style.bullet_hanging, style.bullet_gap) = (Some(on), Some(hangs), Some(gap.clamp(-1000.0, 1000.0)));
+                }
+                if let Some((on, lines, gap)) = drops.get(&drop_ref).copied() {
+                    (style.drop_cap_on, style.drop_cap_lines, style.drop_cap_gap) = (Some(on), Some(lines), Some(gap));
+                }
+                if let Some([before, after, min, max]) = apart.get(&interval).copied().filter(|a| a.iter().all(|f| (0.0..=1000.0).contains(f))) {
+                    (style.para_before, style.para_after) = (Some(before), Some(after));
+                    (style.min_word, style.max_word) = (Some(min), Some(max));
+                }
             }
             if let Some(ind) = indents.get(&indent_ref) {
                 if ind.0.is_finite() && ind.1.is_finite() && ind.2.is_finite() {
@@ -1534,9 +1576,17 @@ fn read_txsm_7_frames(
             for _ in 0..nc {
                 let first = r.u8()?;
                 r.skip(1);
-                let style = r.u8()?;
+                let mut style = (r.u8()? >> 1) as usize;
                 wide.push(first & 1 != 0);
-                style_of.push((style >> 1) as usize);
+                // Curvexa's patch: a drop cap's own size and place follow from its lines.
+                if first & 4 != 0 && !frame && style_of.is_empty() {
+                    if let Some((n, mut s)) = styles.get(style).cloned() {
+                        (s.size_pt, s.char_shift) = (None, None);
+                        style = styles.len();
+                        styles.push((n, s));
+                    }
+                }
+                style_of.push(style);
                 r.skip(5);
             }
         } else {

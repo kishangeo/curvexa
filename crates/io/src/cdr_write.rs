@@ -474,7 +474,7 @@ fn framed_text(s: &Shape, world: Affine, version: u16) -> Option<(td::ShapeKind,
     let even = k > 1e-6 && (a + d).abs() < 1e-6 * k && (b - c).abs() < 1e-6 * k;
     let bare = !para.wrap_around.is_empty() || para.on_path.is_some() || para.max_lines > 0 || para.continued;
     // Tried in CorelDRAW 2018, whose newest version is 20.
-    if !(16..=20).contains(&version) || !even || bare || !para.features.is_empty() || !para.no_start.is_empty() || !para.no_end.is_empty() {
+    if !(14..=20).contains(&version) || !even || bare || !para.features.is_empty() || !para.no_start.is_empty() || !para.no_end.is_empty() {
         return None;
     }
     let (runs, .., laid_out) = s.geometry.text_runs()?;
@@ -660,7 +660,7 @@ pub(crate) mod tests {
             (Align::Left, 140.0, Para { list: Some(curvexa_core::text::List { bullet: "\u{2022}".into(), indent: 16.0, ..Default::default() }), space_after: 5.0, ..Default::default() }, vec![]),
             (Align::Left, 140.0, Para::default(), vec![run("Heading\n", 18.0), run(words, 10.0)]),
         ];
-        for version in versions().filter(|v| (16..=20).contains(v)) {
+        for version in versions().filter(|v| (14..=20).contains(v)) {
             for (align, wrap, para, spans) in &looks {
                 let mut doc = Document::new(600.0, 400.0);
                 let mut s = Shape::new(Geometry::Text { text: if spans.is_empty() { words.into() } else { curvexa_core::text::plain(spans) }, font: "Arial".into(), size: 10.0, spans: spans.clone(), align: *align, wrap: Some(*wrap), para: para.clone() }, Affine::translate((200.0, 150.0)));

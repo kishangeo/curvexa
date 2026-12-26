@@ -2893,7 +2893,7 @@ struct StyleUses {
 /// The look a paragraph of text takes from its style before version 16,
 /// as files of versions 13 to 15 keep it: the font, size and style flags
 /// in a font entry, the fill and the alignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TextFormat {
     font: u16,
     size: i32,
@@ -2902,6 +2902,23 @@ struct TextFormat {
     align: usize,
     /// Curvexa's patch: the line spacing, in millionths of the character height.
     leading: u32,
+    /// Curvexa's patch: what a paragraph of a frame sets besides.
+    frame: Option<FrameFormat>,
+}
+
+/// Curvexa's patch: the settings of a frame's paragraph, as the style tables of versions 7 to 15 hold them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameFormat {
+    /// Between letters and words, before and after the paragraph, the narrowest and widest space (millionths).
+    spacing: [i32; 6],
+    /// The right margin, the first line's indent and the others', from the frame's edge.
+    indents: [i32; 3],
+    /// Each stop's kind and place; none for the usual ones.
+    tabs: Vec<(u32, i32)>,
+    /// Font, its character set, size, letter, gap, whether it hangs, fill.
+    bullet: Option<(u16, u16, i32, u32, i32, bool, u32)>,
+    /// Lines and gap.
+    drop_cap: Option<(u32, i32)>,
 }
 
 /// Decoration lines of the character settings (`set5`), as files of every
@@ -2952,6 +2969,9 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     let set5 = id();
     let set11 = id();
     let (tab, bullet, indent, hyphen, drop) = (id(), id(), id(), id(), id());
+    let paras: Vec<([u32; 4], &FrameFormat)> =
+        uses.formats.iter().filter_map(|f| f.frame.as_ref()).map(|p| ([id(), id(), id(), id()], p)).collect();
+    let mut own_entries = paras.iter();
     let format_entries: Vec<(u32, u32)> = format_fills.into_iter().zip(format_fonts).collect();
     let mut t = Buf::default();
     let framed = if uses.frames { aligns.len() as u32 } else { 0 };
@@ -3026,12 +3046,17 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     // Curvexa's patch: an entry for each text format, with its line spacing, and the space before
     // a paragraph the same: every line is a paragraph here, and CorelDRAW parts paragraphs by that.
     t.u32(1 + uses.formats.len() as u32);
-    let own = uses.formats.iter().map(|f| f.leading);
-    for (entry, line) in std::iter::once((interval, 1_000_000)).chain(format_intervals.iter().copied().zip(own)) {
+    let own = uses.formats.iter().map(|f| {
+        let line = f.leading as i32;
+        (line, f.frame.as_ref().map_or([0, 1_000_000, line, 0, 600_000, 3_000_000], |p| p.spacing))
+    });
+    let usual = (1_000_000, [0, 1_000_000, 1_000_000, 0, 600_000, 3_000_000]);
+    for (entry, (line, own)) in std::iter::once((interval, usual)).chain(format_intervals.iter().copied().zip(own)) {
+        let [chars, words, before, after, narrowest, widest] = own;
         t.u32(entry).u32(0);
         t.u32(if v.redirects() { 0x3ff } else { 0xffff });
-        t.u32(0).u32(0).u32(1_000_000).u32(line).u32(line);
-        t.u32(0).u32(2_000_000).u32(600_000).u32(3_000_000).u32(0);
+        t.i32(chars).u32(0).i32(words).i32(line).i32(before);
+        t.i32(after).u32(2_000_000).i32(narrowest).i32(widest).u32(0);
     }
     // Character settings: id, 0, then each decoration line as 0,
     // position, thickness.
@@ -3052,9 +3077,43 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
         t.u32(1).u32(indent).u32(0).u32(indent).zeros(16);
         t.u32(1).u32(hyphen).zeros(16).u32(6).u32(3).u32(2).u32(127_000);
         t.u32(1).u32(drop).zeros(12).u32(3).zeros(8);
-    } else {
+    } else if paras.is_empty() {
         for _ in 0..5 {
             t.u32(0);
+        }
+    } else {
+        // Curvexa's patch: as version 14 files CorelDRAW 2018 saved with editable text have them.
+        let count = paras.len() as u32;
+        t.u32(count);
+        for ([tab, ..], p) in &paras {
+            let usual = || (1..=12).map(|k| (0, 127_000 * k)).collect();
+            let stops: Vec<(u32, i32)> = if p.tabs.is_empty() { usual() } else { p.tabs.clone() };
+            t.u32(*tab).u32(0).u32(0x1_0000 | stops.len() as u32).u32(0x2e);
+            for k in 0..64 {
+                let (kind, at) = stops.get(k).copied().unwrap_or((0, 0));
+                t.u32(0).u32(kind).i32(at);
+            }
+        }
+        t.u32(count);
+        for ([_, bullet, ..], p) in &paras {
+            let (face, set, size, letter, gap, hangs, fill) = p.bullet.unwrap_or((uses.font, 0, 42_333, 0x9f, 35_263, true, 0));
+            t.u32(*bullet).u32(0).u32(u32::from(p.bullet.is_some())).u32(0).u32(u32::from(hangs));
+            t.u16(face).u16(set).i32(size).u32(0x40).zeros(12);
+            // Whether it has a fill and an outline, its letter and gap, then the fill.
+            t.u32(u32::from(p.bullet.is_some())).u32(0).u32(letter).i32(gap);
+            if p.bullet.is_some() {
+                t.u32(fill).bytes(&identity_matrix());
+            }
+        }
+        t.u32(count);
+        for ([_, _, indent, _], p) in &paras {
+            t.u32(*indent).u32(0).u32(15).u32(0).i32(p.indents[0]).i32(p.indents[1]).i32(p.indents[2]);
+        }
+        t.u32(1).u32(hyphen).zeros(16).u32(6).u32(3).u32(2).u32(127_000);
+        t.u32(count);
+        for ([.., drop], p) in &paras {
+            let (lines, gap) = p.drop_cap.unwrap_or((3, 0));
+            t.u32(*drop).u32(0).u32(u32::from(p.drop_cap.is_some())).u32(0).u32(lines).i32(gap).u32(0);
         }
     }
     if v.set11() {
@@ -3090,7 +3149,7 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     t.u32(graphic_fill).u32(outline);
     for (i, (f, (fill, font))) in uses.formats.iter().zip(&format_entries).enumerate() {
         let label = format!("Text {}", i + 1);
-        t.u32(2)
+        t.u32(if f.frame.is_some() { 3 } else { 2 })
             .u32(GRAPHIC_STYLE_ID + 1 + i as u32)
             .u32(0)
             .zeros(8);
@@ -3100,6 +3159,9 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
         t.u32(*font).u32(align).u32(format_intervals[i]).u32(set5);
         if v.set11() {
             t.u32(set11);
+        }
+        if let Some(([tab, bullet, indent, drop], _)) = f.frame.as_ref().and_then(|_| own_entries.next()) {
+            t.u32(*tab).u32(*bullet).u32(*indent).u32(hyphen).u32(*drop);
         }
     }
     for (i, align) in aligns.iter().enumerate().take(framed as usize) {
@@ -4144,6 +4206,27 @@ fn frame_members(f: &tracedraw_core::ParagraphFormat, size_pt: f64) -> Vec<(&'st
     out
 }
 
+/// Curvexa's patch: a paragraph's runs with its bullet (code 2) in front, or its drop cap (4) as a run of its own;
+/// the code is its first letter's flag. None without either.
+fn own_first_run(f: &tracedraw_core::ParagraphFormat, runs: &[TextSpan]) -> Option<(Vec<TextSpan>, u8)> {
+    let mut first = runs.first()?.clone();
+    if f.bullets {
+        first.text = f.bullet_char.chars().take(1).collect();
+        if let Some(font) = &f.bullet.font {
+            first.font_family.clone_from(font);
+        }
+        first.size_pt *= f.bullet.size_pct / 100.0;
+        (first.underline, first.strikethrough) = Default::default();
+        return Some((std::iter::once(first).chain(runs.iter().cloned()).collect(), 2));
+    }
+    if f.drop_cap_lines <= 1 {
+        return None;
+    }
+    let mut rest = first.clone();
+    rest.text = first.text.split_off(first.text.chars().next()?.len_utf8());
+    Some(([first, rest].into_iter().chain(runs.iter().skip(1).cloned()).collect(), 4))
+}
+
 /// A text paragraph's whole default style, as files of versions 16 and
 /// later write it: the first run's font, size, weight and colour, the
 /// alignment, and every other member with the values files hold when it
@@ -4304,14 +4387,21 @@ fn paragraph_coords(v: Ver, f: Size) -> Vec<u8> {
 /// in 15, the 12 bytes after it), as the files hold it: 0, 1, (from 8 a
 /// u16 0), the width, 0, the height going down from the frame's top,
 /// then zeros: 36 bytes in 7, 34 from 8 to 13, 36 in 14 and 15.
-fn frame_record_7(n: u16, f: Size) -> Vec<u8> {
+fn frame_record_7(n: u16, f: Size, para: &tracedraw_core::ParagraphStyle) -> Vec<u8> {
     let mut r = Buf::default();
-    r.u32(0).u32(1);
+    let columns = para.columns.clamp(1, 64);
+    r.u32(0).u32(columns);
     if n >= 8 {
         r.u16(0);
     }
-    r.i32(units(f.width)).i32(0).i32(-units(f.height));
-    r.pad_to(if (8..14).contains(&n) { 34 } else { 36 });
+    // Curvexa's patch: each column's width and the gap after it.
+    let gap = if columns > 1 { para.gutter.max(0.0) } else { 0.0 };
+    for k in 1..=columns {
+        r.i32(units((f.width - gap * f64::from(columns - 1)) / f64::from(columns)));
+        r.i32(if k < columns { units(gap) } else { 0 });
+    }
+    r.i32(-units(f.height));
+    r.pad_to(8 * (columns as usize - 1) + if (8..14).contains(&n) { 34 } else { 36 });
     r.done()
 }
 
@@ -7076,7 +7166,7 @@ impl<'a> Writer<'a> {
             && !para.vertical
             && !para.fit_to_frame
             && para.vertical_align == tracedraw_core::VerticalAlign::Top
-            && (para.columns <= 1 || n >= 16)
+            && (para.columns <= 1 || n >= 14)
     }
 
     /// Paragraphs of the text: the runs between line breaks, each run with
@@ -7240,7 +7330,7 @@ impl<'a> Writer<'a> {
             }
         }
         if let Some(f) = frame {
-            t.bytes(&frame_record_7(n, f));
+            t.bytes(&frame_record_7(n, f, para));
         }
         let paragraphs = Self::paragraphs(spans);
         t.u32(paragraphs.len() as u32);
@@ -7249,6 +7339,15 @@ impl<'a> Writer<'a> {
         for (pi, runs) in paragraphs.iter().enumerate() {
             let a = aligns.get(pi).copied().unwrap_or(align);
             let align_index = STYLE_ALIGNS.iter().position(|(x, _)| *x == a).unwrap_or(0);
+            let format = formats.get(pi).filter(|_| frame.is_some());
+            let (plain, own_first, mut role) = (runs, format.and_then(|f| own_first_run(f, runs)), 0);
+            let (runs, lone) = match &own_first {
+                Some((r, code)) => {
+                    role = *code;
+                    (r, true)
+                }
+                None => (runs, false),
+            };
             // The paragraph's look lives in a style of its own (font, size,
             // weight, colour, alignment), as files of versions 13 to 15
             // keep it; the run records then only override what differs.
@@ -7261,13 +7360,33 @@ impl<'a> Writer<'a> {
                 fill: w.fill_id(sp.fill.as_ref().unwrap_or(fill)),
                 align: align_index,
                 leading: (formats.get(pi).map_or(1.0, |f| line_spacing_factor(f, sp.size_pt)) * 1e6).round() as u32,
+                frame: None,
             };
             // An empty line is as tall as the text's first letters.
-            let base = match runs.first().or(spans.first()) {
+            let mut base = match plain.first().or(spans.first()) {
                 Some(sp) => format_of(self, sp),
                 None => format_of(self, &TextSpan::new("", "Arial", 12.0)),
             };
-            let style_id = self.text_style(base);
+            base.frame = format.map(|f| {
+                let share = |pct: f64| (pct * 10_000.0).round() as i32;
+                let line = base.leading as i32;
+                let (narrowest, widest) = f.word_range_pct.map_or((600_000, 3_000_000), |(a, b)| (share(a), share(b)));
+                let bullet = f.bullet_char.chars().next().filter(|_| f.bullets).map(|c| {
+                    let family = f.bullet.font.as_deref().unwrap_or("Arial");
+                    let letter = cp1252(&c.to_string()).filter(|b| b.len() == 1).map_or(c as u32, |b| u32::from(b[0]));
+                    let size = (f64::from(base.size) * f.bullet.size_pct / 100.0).round() as i32;
+                    (self.font_id(family), font_charset(family), size, letter, units(f.bullet_indent), !f.bullet.no_hanging, base.fill)
+                });
+                let first = if bullet.is_some() { f.bullet.offset } else { f.left_indent + f.first_line_indent };
+                FrameFormat {
+                    spacing: [share(f.char_spacing_pct), share(f.word_spacing_pct), f.space_before_pct.map_or(line, share), f.space_after_pct.map_or(0, share), narrowest, widest],
+                    indents: [f.right_indent, first, f.left_indent].map(units),
+                    tabs: tracedraw_core::normalized_tabs(&f.tabs).iter().take(crate::text::TAB_ENTRY_STOPS).map(|t| (crate::text::tab_code(t.kind), units(t.pos))).collect(),
+                    bullet,
+                    drop_cap: (f.drop_cap_lines > 1).then(|| (f.drop_cap_lines, units(f.drop_cap_gap.unwrap_or(0.0)))),
+                }
+            });
+            let style_id = self.text_style(base.clone());
             t.u32(style_id).zeros(1);
             // From 13 artistic text has one more byte; paragraph text
             // not (the files of 13 to 15).
@@ -7292,6 +7411,7 @@ impl<'a> Writer<'a> {
             // Curvexa's patch: so are 14 and 15 when a run has a font, a place or a script of its
             // own; with a record per run CorelDRAW 2018 hung drawing such a text.
             let by_look = n < 14
+                || frame.is_some()
                 || runs.iter().any(|sp| {
                     placement(sp) != [0; 3] || script_code(sp) != 0 || sp.font_family != runs[0].font_family
                 });
@@ -7318,7 +7438,7 @@ impl<'a> Writer<'a> {
                 // The last run counts the paragraph's end too, as files
                 // count it.
                 let end = usize::from(!by_look && ri == last_run);
-                let index = match records.iter().zip(&owns).position(same).filter(|_| by_look) {
+                let index = match records.iter().zip(&owns).enumerate().position(|(i, r)| !(lone && i == 1) && same(r)).filter(|_| by_look && !(lone && ri == 0)) {
                     Some(i) => i,
                     // A letter names its record in 7 bits: the runs past
                     // the 128th record take the first one's look.
@@ -7413,13 +7533,13 @@ impl<'a> Writer<'a> {
                 });
                 for (i, (c, unit)) in units.enumerate() {
                     let number = record_of_letter.get(i).copied().unwrap_or(0);
-                    match text_byte(c) {
+                    match text_byte(c).or_else(|| cp1252(&c.to_string()).filter(|b| role == 2 && b.len() == 1).map(|b| b[0])) {
                         Some(b) => {
-                            descriptions.u8(0).u8(0).u8(number << 1).zeros(5);
+                            descriptions.u8(std::mem::take(&mut role)).u8(0).u8(number << 1).zeros(5);
                             bytes.push(b);
                         }
                         None => {
-                            descriptions.u8(1).u8(0).u8(number << 1).zeros(5);
+                            descriptions.u8(1 | std::mem::take(&mut role)).u8(0).u8(number << 1).zeros(5);
                             bytes.extend_from_slice(&unit.to_le_bytes());
                         }
                     }
@@ -7530,29 +7650,10 @@ impl<'a> Writer<'a> {
         let formats = tracedraw_core::paragraphs::paragraph_formats_of(spans, align, para);
         for (pi, runs) in paragraphs.iter().enumerate() {
             let format = formats.get(pi);
-            // Curvexa's patch: a bullet is its paragraph's first letter, in a look of its own.
-            let marked = format.filter(|f| f.bullets && frame.is_some()).and_then(|f| {
-                let first = runs.first()?;
-                let mut mark = first.clone();
-                mark.text = f.bullet_char.chars().take(1).collect();
-                if let Some(font) = &f.bullet.font {
-                    mark.font_family.clone_from(font);
-                }
-                mark.size_pt *= f.bullet.size_pct / 100.0;
-                (mark.underline, mark.strikethrough) = Default::default();
-                Some(std::iter::once(mark).chain(runs.iter().cloned()).collect::<Vec<_>>())
-            });
-            // A drop cap is a run of its own too, in the looks of the others.
-            let capped = format.filter(|f| f.drop_cap_lines > 1 && frame.is_some() && marked.is_none()).and_then(|_| {
-                let (mut cap, mut rest) = (runs.first()?.clone(), runs.first()?.clone());
-                let n = cap.text.chars().next()?.len_utf8();
-                rest.text = cap.text.split_off(n);
-                Some([cap, rest].into_iter().chain(runs.iter().skip(1).cloned()).collect::<Vec<_>>())
-            });
-            let own_first = capped.is_some() || marked.is_some();
-            // The first letter's flag: a bullet or a drop cap; without it its room beside the text is lost.
-            let mut role = if marked.is_some() { 2 } else if capped.is_some() { 4 } else { 0 };
-            let marked = marked.or(capped);
+            // Curvexa's patch: a bullet or a drop cap is a run of its own; without the first letter's flag its
+            // room beside the text is lost.
+            let (marked, mut role) = format.filter(|_| frame.is_some()).and_then(|f| own_first_run(f, runs)).map_or((None, 0), |(r, code)| (Some(r), u16::from(code)));
+            let own_first = marked.is_some();
             let letters = if marked.is_some() { &runs[..] } else { &[] };
             let runs = marked.as_ref().unwrap_or(runs);
             let align = format.map_or(align, |f| f.align);
