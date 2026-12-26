@@ -15,6 +15,7 @@ pub mod svg_import;
 mod svg_text;
 pub mod text_import;
 pub mod pdf_import;
+mod paragraphs;
 pub mod pdf_secure;
 pub mod hpgl;
 pub mod press;

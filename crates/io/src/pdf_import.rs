@@ -259,7 +259,7 @@ enum Inside {
 }
 
 /// "10.", "iv)", "b." or a bullet, by itself.
-fn list_marker(s: &str) -> bool {
+pub(crate) fn list_marker(s: &str) -> bool {
     let mut letters = s.chars();
     match (letters.next(), letters.as_str()) {
         (Some(c), "") => !c.is_alphanumeric() && !c.is_ascii_punctuation() || matches!(c, '-' | '*'),
@@ -914,11 +914,14 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
         art.report.pages += 1;
         let mut layer = Layer::new("Layer 1");
         layer.shapes = std::mem::take(&mut art.out);
-        art.report.objects += layer.shapes.len();
-        art::number(&mut layer.shapes, &mut doc.next_id);
         doc.pages.push(Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() });
     }
     doc.inks = std::mem::take(&mut art.spots.borrow_mut().used);
+    crate::paragraphs::on_pages(&mut doc.pages);
+    for l in doc.pages.iter_mut().flat_map(|p| &mut p.layers) {
+        art.report.objects += l.shapes.len();
+        art::number(&mut l.shapes, &mut doc.next_id);
+    }
     if doc.pages.is_empty() {
         return Err("the PDF has no pages".into());
     }
