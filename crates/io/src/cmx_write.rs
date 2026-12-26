@@ -1065,6 +1065,18 @@ mod tests {
     }
 
     #[test]
+    fn curves_of_many_nodes_survive() {
+        let mut p = BezPath::new();
+        p.move_to((100.0, 100.0));
+        (1..9000).for_each(|i| p.line_to((100.0 + (i % 90) as f64, 100.0 + (i / 90) as f64)));
+        let mut doc = Document::default();
+        doc.pages[0].layers[0].shapes = vec![Shape::new(Geometry::Path(p), Affine::IDENTITY)];
+        let (back, report) = crate::cdr::import(&export(&doc).0).unwrap();
+        assert!(report.approximations.is_empty(), "{report:?}");
+        assert_eq!(back.pages[0].layers[0].shapes[0].to_path().elements().len(), 9000);
+    }
+
+    #[test]
     fn dashes_survive() {
         let mut e = Engine::new(Document::new(300.0, 300.0));
         let dashes = [vec![], vec![4.0, 2.0], vec![8.0, 2.0, 1.0, 2.0]];

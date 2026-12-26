@@ -111,6 +111,9 @@ pub struct TextSpan {
     pub strike: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overline: bool,
+    /// A paragraph that starts with these characters has no bullet or number (see [`Para::list`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_list: bool,
 }
 
 pub(crate) fn is_zero(v: &f64) -> bool {
@@ -272,6 +275,53 @@ pub struct Para {
     /// Only this many lines are drawn (0: all): the rest flows on into a linked frame.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub max_lines: usize,
+    /// Extra room between paragraphs (points).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub space_after: f64,
+    /// Bullets or numbers in front of the paragraphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<List>,
+    /// The first line carries on a paragraph of the frame before (set for linked frames).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continued: bool,
+    /// The lines that start a paragraph (filled in when laid out).
+    #[serde(skip)]
+    pub starts: Vec<usize>,
+}
+
+/// Bullets or numbers standing out to the left of their paragraphs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct List {
+    /// 0: `bullet`; else numbers, in style `numbers - 1` of [`crate::edit::page_number`].
+    pub numbers: u8,
+    pub bullet: String,
+    /// Written after a number.
+    pub suffix: String,
+    /// The first paragraph's number.
+    pub start: u32,
+    /// How far the text stands in from the bullet (points).
+    pub indent: f64,
+    /// The bullet's font (empty: the text's) and its size, as a multiple of the text's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub font: String,
+    pub scale: f64,
+}
+
+impl Default for List {
+    fn default() -> Self {
+        List { numbers: 0, bullet: "\u{2022}".into(), suffix: ".".into(), start: 1, indent: 14.0, font: String::new(), scale: 1.0 }
+    }
+}
+
+impl List {
+    /// What stands in front of the `n`th paragraph with text in it (from 0).
+    pub fn marker(&self, n: usize) -> String {
+        match self.numbers {
+            0 => self.bullet.clone(),
+            style => format!("{}{}", crate::edit::page_number(self.start.saturating_add(n as u32).min(9999), style - 1), self.suffix),
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -350,51 +400,72 @@ impl Para {
         ((width - self.gutter * (n - 1.0)) / n).max(1.0)
     }
 
-    /// Rows in each column, for `lines` lines in all of type `size`. Even columns grow
-    /// to make up for rows an object takes.
-    pub fn per_column(&self, lines: usize, line_h: f64, size: f64) -> usize {
+    /// Where the text of a paragraph starts: past the left indent and any bullet (`bare`: it has none).
+    fn left(&self, bare: bool) -> f64 {
+        self.indent_left + self.list.as_ref().filter(|_| !bare && self.on_path.is_none()).map_or(0.0, |l| l.indent)
+    }
+
+    /// Fills in which lines of the (wrapped) `spans` start a paragraph.
+    pub fn with_starts(mut self, spans: &[TextSpan]) -> Para {
+        self.starts.clear();
+        if self.space_after != 0.0 {
+            let breaks = spans.iter().flat_map(|s| s.text.chars()).filter(|c| matches!(*c, '\n' | HYPHEN_BREAK | SOFT_BREAK));
+            self.starts = breaks.enumerate().filter(|b| b.1 == '\n').map(|b| b.0 + 1).collect();
+        }
+        self
+    }
+
+    /// How tall the columns are, for `lines` lines in all of type `size`. Even columns grow
+    /// to make up for the room objects and the space between paragraphs take.
+    pub fn column_height(&self, lines: usize, line_h: f64, size: f64) -> f64 {
         let n = self.cols();
         if n == 1 {
-            return usize::MAX;
+            return f64::INFINITY;
         }
         if self.frame_height > 0.0 {
-            return ((self.frame_height / line_h).floor() as usize).max(1);
+            return self.frame_height;
         }
         let mut per = lines.div_ceil(n).max(1);
-        while per < MAX_ROWS && self.free_rows(per, line_h, size) < lines {
+        while per < MAX_ROWS && self.places_in(per as f64 * line_h, lines, line_h, size).last().is_some_and(|p| p.0 >= n) {
             per += 1;
         }
-        per
+        per as f64 * line_h
     }
 
-    /// Lines of type `size` that fit in the frame's columns of `per` rows, beside and
-    /// between the objects text wraps round.
-    pub fn free_rows(&self, per: usize, line_h: f64, size: f64) -> usize {
-        (0..self.cols()).map(|col| (0..per).filter(|&row| self.room_at((col, row), line_h, size).is_some()).count()).sum()
+    /// How many of `lines` lines fit in the frame (at least one).
+    pub fn lines_that_fit(&self, lines: usize, line_h: f64, size: f64) -> usize {
+        self.places_in(self.frame_height, lines, line_h, size).iter().take_while(|p| p.0 < self.cols()).count().max(1)
     }
 
-    /// The first place (column, row) at or after `at` with room for text.
-    fn next_place(&self, mut at: (usize, usize), per: usize, line_h: f64, size: f64) -> (usize, usize) {
+    /// The first place (column, how far down) at or after `at` with room for text, in columns `height` tall.
+    fn next_place(&self, mut at: (usize, f64), height: f64, line_h: f64, size: f64) -> (usize, f64) {
         for _ in 0..MAX_ROWS {
-            if at.1 >= per {
-                at = (at.0 + 1, 0);
+            if at.1 > 0.0 && at.1 + line_h > height + 1e-6 {
+                at = (at.0 + 1, 0.0);
             }
-            if self.room_at(at, line_h, size).is_some() {
+            if self.room_at(at, size).is_some() {
                 break;
             }
-            at.1 += 1;
+            at.1 += line_h;
         }
         at
     }
 
-    /// The column and row of each of `lines` lines: rows an object leaves no room on are skipped.
-    fn places(&self, lines: usize, line_h: f64, size: f64) -> Vec<(usize, usize)> {
-        let per = self.per_column(lines, line_h, size);
-        let mut at = (0, 0);
+    /// The column of each of `lines` lines and how far down it is: rows an object leaves no room on are skipped.
+    fn places(&self, lines: usize, line_h: f64, size: f64) -> Vec<(usize, f64)> {
+        self.places_in(self.column_height(lines, line_h, size), lines, line_h, size)
+    }
+
+    fn places_in(&self, height: f64, lines: usize, line_h: f64, size: f64) -> Vec<(usize, f64)> {
+        let mut at = (0, 0.0);
+        let mut starts = self.starts.iter().peekable();
         (0..lines)
-            .map(|_| {
-                let here = self.next_place(at, per, line_h, size);
-                at = (here.0, here.1 + 1);
+            .map(|line| {
+                if starts.next_if_eq(&&line).is_some() {
+                    at.1 += self.space_after;
+                }
+                let here = self.next_place(at, height, line_h, size);
+                at = (here.0, here.1 + line_h);
                 here
             })
             .collect()
@@ -407,7 +478,7 @@ impl Para {
 
     /// The baseline of each of `lines` lines of type `size`, down from the first row's.
     pub fn baselines(&self, lines: usize, line_h: f64, size: f64) -> Vec<f64> {
-        self.places(lines, line_h, size).iter().map(|p| p.1 as f64 * line_h).collect()
+        self.places(lines, line_h, size).iter().map(|p| p.1).collect()
     }
 
     /// The line at local point (`x`, `y`) (`x` from the frame's left edge, `y` from the first row's top).
@@ -416,23 +487,22 @@ impl Para {
         let step = self.column_x(1);
         let last = places.last().map_or(0, |p| p.0);
         let col = if self.cols() > 1 { ((x / step).floor().max(0.0) as usize).min(last) } else { 0 };
-        let row = (y / line_h).floor().max(0.0) as usize;
         // The last line at or above the point, or its column's first.
-        places.iter().rposition(|p| p.0 == col && p.1 <= row).or_else(|| places.iter().position(|p| p.0 == col)).unwrap_or(0)
+        places.iter().rposition(|p| p.0 == col && p.1 <= y.max(0.0)).or_else(|| places.iter().position(|p| p.0 == col)).unwrap_or(0)
     }
 
-    /// Room on row `row` of column `col`, beside objects text wraps round, from the
+    /// Room for the line `y` down column `col`, beside objects text wraps round, from the
     /// column's left edge: (extra left indent, right end), plus the gap an object in
     /// the middle leaves (text runs on both sides of it, jumping from the gap's start
     /// to its end). An object on the left half pushes the line's start past it; one on
     /// the right half ends the line before it. None: no room worth using.
-    fn room_at(&self, (col, row): (usize, usize), line_h: f64, size: f64) -> Option<Room> {
+    fn room_at(&self, (col, y): (usize, f64), size: f64) -> Option<Room> {
         let width = if self.frame_width > 0.0 { self.column_width(self.frame_width) } else { 0.0 };
         let (mut left, mut right) = (0.0f64, width);
         if self.wrap_around.is_empty() || width <= 0.0 {
             return Some(((left, right), None));
         }
-        let (top, bottom) = (row as f64 * line_h - size, row as f64 * line_h + 0.3 * size);
+        let (top, bottom) = (y - size, y + 0.3 * size);
         let cx = self.column_x(col);
         // Room for a few words.
         let enough = 3.0 * size;
@@ -557,6 +627,86 @@ fn with_drop_cap(spans: &[TextSpan], size: f64, line_height: f64, n: u32) -> (Ve
     (out, origin)
 }
 
+/// Fonts of symbols (Wingdings) keep their glyphs at U+F000 on, by the character's code in
+/// Windows' Western set: the character to look up for `ch`.
+/// Returns it with its glyph.
+fn symbol_char(ch: char, face: &rustybuzz::ttf_parser::Face) -> (char, Option<rustybuzz::ttf_parser::GlyphId>) {
+    // Codes 0x80 to 0x9F; the others are the character's own.
+    const HIGH: &str = "\u{20AC}\u{81}\u{201A}\u{192}\u{201E}\u{2026}\u{2020}\u{2021}\u{2C6}\u{2030}\u{160}\u{2039}\u{152}\u{8D}\u{17D}\u{8F}\u{90}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{2DC}\u{2122}\u{161}\u{203A}\u{153}\u{9D}\u{17E}\u{178}";
+    let gid = face.glyph_index(ch);
+    let tables = face.tables().cmap.map(|c| c.subtables);
+    let Some(symbols) = tables.filter(|_| !ch.is_control() || !ch.is_ascii()).and_then(|t| t.into_iter().find(|s| s.platform_id == rustybuzz::ttf_parser::PlatformId::Windows && s.encoding_id == 0)) else { return (ch, gid) };
+    if gid.is_some() {
+        return (ch, gid);
+    }
+    let code = HIGH.chars().position(|c| c == ch).map_or(ch as u32, |i| 0x80 + i as u32);
+    // Characters already there (U+F0..) are looked up as they are.
+    let code = if code < 0x100 { 0xF000 + code } else { code };
+    match (symbols.glyph_index(code), char::from_u32(code)) {
+        (Some(g), Some(c)) => (c, Some(g)),
+        _ => (ch, None),
+    }
+}
+
+/// Width of `text` set in `family` at `size`.
+pub fn width(text: &str, family: &str, size: f64) -> f64 {
+    let run = TextSpan { text: text.into(), ..Default::default() };
+    carets(&[run], family, size, size, Align::Left).last().map_or(0.0, |c| c.0)
+}
+
+fn span_size(s: &TextSpan, size: f64) -> f64 {
+    s.size.unwrap_or(size)
+}
+
+/// A bullet or number set in one line from the origin: each glyph's outline and what it is.
+/// A font without the bullet borrows Arial's.
+fn marker_glyphs(text: &str, family: &str, bold: bool, italic: bool, size: f64) -> Vec<(BezPath, PlacedGlyph)> {
+    let set = |family: &str, whole: bool| {
+        let (id, slant) = face(family, bold, italic)?;
+        fonts().with_face_data(id, |data, index| {
+            let face = rustybuzz::ttf_parser::Face::parse(data, index).ok()?;
+            let scale = size / face.units_per_em() as f64;
+            let (mut x, mut out) = (0.0, vec![]);
+            for ch in text.chars() {
+                let Some(gid) = symbol_char(ch, &face).1 else {
+                    if whole { return None } else { continue }
+                };
+                let transform = Affine::translate((x, 0.0)) * Affine::scale_non_uniform(scale, -scale) * Affine::new([1.0, 0.0, if slant { SYNTHETIC_SLANT } else { 0.0 }, 1.0, 0.0, 0.0]);
+                let mut b = Builder(BezPath::new());
+                face.outline_glyph(gid, &mut b);
+                out.push((transform * b.0, PlacedGlyph { span: 0, face: id, glyph: gid.0, transform, text: ch.into(), units_per_em: face.units_per_em() }));
+                x += face.glyph_hor_advance(gid).unwrap_or(0) as f64 * scale;
+            }
+            Some(out)
+        })?
+    };
+    set(family, true).or_else(|| set("Arial", false)).unwrap_or_default()
+}
+
+/// For each line, whether its paragraph is kept out of the list.
+fn bare_lines(spans: &[TextSpan]) -> Vec<bool> {
+    let (mut out, mut fresh) = (vec![], true);
+    for (ch, no) in spans.iter().flat_map(|s| s.text.chars().map(|c| (c, s.no_list))) {
+        if fresh {
+            out.push(no);
+        }
+        fresh = ch == '\n';
+        if matches!(ch, HYPHEN_BREAK | SOFT_BREAK) {
+            out.push(out.last().copied().unwrap_or(false));
+        }
+    }
+    if fresh {
+        out.push(false);
+    }
+    out
+}
+
+/// How many paragraphs of `spans` get a bullet or number.
+pub fn listed(spans: &[TextSpan], para: &Para) -> usize {
+    let bare = bare_lines(spans);
+    plain(spans).split('\n').enumerate().filter(|&(i, p)| !p.is_empty() && !bare[i] && (i > 0 || !para.continued)).count()
+}
+
 // Limitation: caret lookup is O(chars x glyphs) per run and ligatures put inner carets after the ligature; fine for artistic text.
 fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
     shape_stretched(spans, font, size, line_height, align, para, None)
@@ -564,6 +714,7 @@ fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, alig
 
 /// `stretch`: extra room after every space of each line, which justified text works out for itself in a first pass.
 fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[f64]>) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+    let para = &para.clone().with_starts(spans);
     let align = if align == Align::Justify && (para.frame_width <= 0.0 || para.on_path.is_some()) { Align::Left } else { align };
     // On a path, centred or right-aligned text is moved along the path by the room left over
     // (measured off the path first: ponytail, shapes twice, fine for path-length text).
@@ -586,15 +737,16 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     let cap_lines = if origin.len() > n_out { para.drop_cap as usize } else { 0 };
     let lines = 1 + spans.iter().flat_map(|s| s.text.chars()).filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
     let places = para.places(lines, line_height, size);
-    let rooms: Vec<Room> = places.iter().map(|&p| para.room_at(p, line_height, size).unwrap_or_default()).collect();
+    let rooms: Vec<Room> = places.iter().map(|&p| para.room_at(p, size).unwrap_or_default()).collect();
     // Where a line starts: past a drop cap beside it, the left indent, and the first-line indent in a new paragraph.
+    let bare = bare_lines(spans);
     let line_x = |line: usize, indent: Option<f64>, new_para: bool| {
-        rooms[line].0.0 + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.indent_left + if new_para { para.indent_first } else { 0.0 }
+        rooms[line].0.0 + if line < cap_lines { indent.unwrap_or(0.0) } else { 0.0 } + para.left(bare[line]) + if new_para { para.indent_first } else { 0.0 }
     };
     let on_path = para.on_path.as_ref().map(|f| (f.samples(), f.offset));
     let features: Vec<rustybuzz::Feature> = para.features.iter().filter_map(|f| f.parse().ok()).collect();
     let mut carets: Vec<(f64, usize)> = vec![];
-    let (mut x, mut line) = (line_x(0, None, true), 0usize);
+    let (mut x, mut line) = (line_x(0, None, !para.continued), 0usize);
     // Glyph runs as (span, line, outline), placed once every line's width is known.
     // The flag: past the object the line jumps over.
     let mut pieces: Vec<(usize, (usize, bool), BezPath)> = vec![];
@@ -603,6 +755,9 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     let mut widths: Vec<f64> = vec![0.0];
     // Where each line that jumps an object leaves off and goes on.
     let mut jumped: std::collections::HashMap<usize, (f64, f64)> = Default::default();
+    // The bullet or number the next letter stands behind, and how many there were.
+    let list = para.list.as_ref().filter(|_| on_path.is_none());
+    let (mut fresh, mut marked) = (list.is_some() && !para.continued, 0usize);
     let cap_si = if cap_lines > 0 { (0..origin.len() - 1).find(|&i| origin[i] == origin[i + 1]) } else { None };
     for (si, span) in spans.iter().enumerate() {
         let full = span.size.unwrap_or(size);
@@ -647,6 +802,19 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                     line += 1;
                     x = line_x(line, indent, seps[i - 1] == '\n');
                     widths.push(0.0);
+                    fresh = list.is_some() && (fresh || seps[i - 1] == '\n');
+                }
+                if let Some(l) = list.filter(|_| fresh && !bare[line] && !piece.is_empty()) {
+                    // In the look of the paragraph's first letter, at that size (a drop cap's is not).
+                    let size = if Some(si) == cap_si { span_size(&spans[si + 1], size) } else { full };
+                    let at = Affine::translate((x - l.indent, line as f64 * line_height));
+                    for (path, mut g) in marker_glyphs(&l.marker(marked), if l.font.is_empty() { family } else { &l.font }, span.bold, span.italic, size * l.scale) {
+                        g.span = origin[si];
+                        g.transform = at * g.transform;
+                        pieces.push((si, (line, false), at * path));
+                        placed.push(((line, false), g));
+                    }
+                    (fresh, marked) = (false, marked + 1);
                 }
                 let start = x;
                 let mut glyph_x: Vec<(usize, f64)> = vec![];
@@ -654,9 +822,9 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                 let mut part = start;
                 let mut path = BezPath::new();
                 let mut buf = rustybuzz::UnicodeBuffer::new();
-                buf.push_str(piece);
+                piece.char_indices().for_each(|(i, ch)| buf.add(symbol_char(ch, &face).0, i as u32));
                 if seps.get(i) == Some(&HYPHEN_BREAK) {
-                    buf.push_str("-");
+                    buf.add('-', piece.len() as u32);
                 }
                 let glyphs = rustybuzz::shape(&face, &features, buf);
                 let baseline = line as f64 * line_height - raise - span.shift;
@@ -783,7 +951,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
         }
     };
     // Columns: each line moved into its column (lines were laid out one under the other).
-    let shift = |l: usize| (para.column_x(places[l].0), (places[l].1 as f64 - l as f64) * line_height);
+    let shift = |l: usize| (para.column_x(places[l].0), places[l].1 - l as f64 * line_height);
     let mut out = vec![BezPath::new(); n_out];
     for (si, at, path) in pieces {
         let line = at.0;
@@ -1107,7 +1275,7 @@ mod tests {
         let lines = c.last().unwrap().1 + 1;
         assert!(lines >= 2, "{w:?}");
         // Lines past the first column's share start at the second column (90 pt + 20 pt gutter in).
-        let per = para.per_column(lines, 12.0, 10.0);
+        let per = (para.column_height(lines, 12.0, 10.0) / 12.0) as usize;
         let second = c.iter().find(|q| q.1 == per).unwrap();
         assert!((second.0 - 110.0).abs() < 1e-6, "{second:?}");
         // The second column's first line sits at the top again.
@@ -1115,7 +1283,7 @@ mod tests {
         assert_eq!(para.line_at(115.0, 1.0, lines, 12.0, 10.0), per);
         // A frame height sets how many lines a column holds.
         let tall = Para { frame_height: 24.0, ..para.clone() };
-        assert_eq!(tall.per_column(10, 12.0, 10.0), 2);
+        assert_eq!((tall.lines_that_fit(10, 12.0, 10.0), tall.baselines(3, 12.0, 10.0)), (4, vec![0.0, 12.0, 0.0]));
         // Centred and right-aligned lines stay in their own column.
         for (align, origin) in [(Align::Center, 100.0), (Align::Right, 200.0)] {
             for c in carets_para(&w, "Arial", 10.0, 12.0, align, &para) {
@@ -1123,6 +1291,24 @@ mod tests {
                 assert!((-0.01..=90.01).contains(&x), "{align:?} {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn lists_hang_and_paragraphs_part() {
+        let para = Para { frame_width: 100.0, space_after: 6.0, list: Some(List { numbers: 1, start: 9, indent: 20.0, ..Default::default() }), ..Default::default() };
+        let w = wrap_para(&[run("one two three four five six seven\n\nlast")], "Arial", 10.0, 100.0, &para);
+        let para = para.with_starts(&w);
+        let c = carets_para(&w, "Arial", 10.0, 12.0, Align::Left, &para);
+        let lines = c.last().unwrap().1 + 1;
+        // Every line starts past the number, and no line runs out of the frame.
+        assert!(lines > 3 && (0..lines).all(|l| c.iter().find(|q| q.1 == l).unwrap().0 == 20.0) && c.iter().all(|q| q.0 < 104.0), "{c:?}");
+        let y = para.baselines(lines, 12.0, 10.0);
+        assert_eq!((y[1], y[lines - 1]), (12.0, (lines - 1) as f64 * 12.0 + 12.0), "two gaps of 6");
+        let said: String = glyphs_para(&w, "Arial", 10.0, 12.0, Align::Left, &para).iter().filter(|g| g.transform.translation().x < 19.9).map(|g| g.text.as_str()).collect();
+        assert_eq!(said, "9.10.", "the empty paragraph has no number");
+        // A frame that carries a paragraph on starts without one.
+        let on = Para { continued: true, ..para };
+        assert!(glyphs_para(&w, "Arial", 10.0, 12.0, Align::Left, &on).iter().filter(|g| g.transform.translation().x < 19.9).map(|g| g.text.as_str()).collect::<String>() == "9.");
     }
 
     /// Where the ink of `out` is, from the frame's left edge, must miss `hole`.
@@ -1205,30 +1391,30 @@ pub fn wrap_para(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &P
     // how many lines that makes decides how tall they are.
     // ponytail: settles in a few rounds in practice; gives up after 20, when a line may sit a row out.
     let even = frame.cols() > 1 && para.frame_height <= 0.0 && !para.wrap_around.is_empty();
-    let mut per = if even { 1 } else { frame.per_column(1, line_h, size) };
+    let mut tall = if even { line_h } else { frame.column_height(1, line_h, size) };
     for _ in 0..20 {
-        let out = wrap_rows(spans, font, size, &frame, per);
+        let out = wrap_rows(spans, font, size, &frame, tall);
         let lines = 1 + plain(&out).chars().filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
-        let want = if even { frame.per_column(lines, line_h, size) } else { per };
-        if want == per {
+        let want = if even { frame.clone().with_starts(&out).column_height(lines, line_h, size) } else { tall };
+        if want == tall {
             return out;
         }
-        per = want;
+        tall = want;
     }
-    wrap_rows(spans, font, size, &frame, per)
+    wrap_rows(spans, font, size, &frame, tall)
 }
 
-/// [`wrap_para`] for columns of `per` rows (`frame` has its width set).
-fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, per: usize) -> Vec<TextSpan> {
+/// [`wrap_para`] for columns `tall` points tall (`frame` has its width set).
+fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64) -> Vec<TextSpan> {
     let line_h = frame.line_height(size);
     // In columns, lines are as wide as a column.
     let width = frame.column_width(frame.frame_width);
     // The line's place and the room there.
-    let room_from = |at: (usize, usize)| {
-        let at = frame.next_place(at, per, line_h, size);
-        (at, frame.room_at(at, line_h, size).unwrap_or(((0.0, width), None)))
+    let room_from = |at: (usize, f64)| {
+        let at = frame.next_place(at, tall, line_h, size);
+        (at, frame.room_at(at, size).unwrap_or(((0.0, width), None)))
     };
-    let (mut at_row, mut room) = room_from((0, 0));
+    let (mut at_row, mut room) = room_from((0, 0.0));
     // Whether the current line has already jumped its gap.
     let mut jumped = false;
     let para = &Para { frame_width: 0.0, wrap_around: vec![], ..frame.clone() };
@@ -1236,13 +1422,15 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, per: usize
     let chars: Vec<char> = plain(spans).chars().collect();
     // How far the lines beside a drop cap are pushed in (where line 0's text starts).
     let indent = if para.drop_cap >= 2 { carets.get(1).map_or(0.0, |c| c.0) } else { 0.0 };
+    let (bare, mut paragraph) = (bare_lines(spans), 0);
     let mut breaks: Vec<(usize, &str)> = vec![];
     let (mut line_start, mut last_break, mut visual) = (0.0, None::<(usize, &str)>, 0usize);
     for (i, ch) in chars.iter().enumerate() {
         match ch {
             '\n' => {
+                paragraph += 1;
                 (line_start, last_break, visual, jumped) = (0.0, None, visual + 1, false);
-                (at_row, room) = room_from((at_row.0, at_row.1 + 1));
+                (at_row, room) = room_from((at_row.0, at_row.1 + line_h + frame.space_after));
             }
             // Break rules: not before a character that may not start a line, nor after one that may not end it.
             ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
@@ -1269,10 +1457,10 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, per: usize
                         jumped = false;
                         breaks.push((at, with));
                         visual += 1;
-                        (at_row, room) = room_from((at_row.0, at_row.1 + 1));
+                        (at_row, room) = room_from((at_row.0, at_row.1 + line_h));
                         let beside_cap = (visual as u32) < para.drop_cap;
                         // The next line starts at the left indent (no first-line indent: same paragraph).
-                        line_start = carets[at + 1].0 - para.indent_left - if beside_cap { indent } else { 0.0 };
+                        line_start = carets[at + 1].0 - para.left(bare[paragraph]) - if beside_cap { indent } else { 0.0 };
                     }
                 }
             }

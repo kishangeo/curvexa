@@ -1,11 +1,11 @@
-//! Text tools: Paragraph Formatting (spacing, indents, OpenType features),
+//! Text tools: Paragraph Formatting (spacing, lists, indents, OpenType features),
 //! Insert Character (every glyph of a font), QuickCorrect settings, and Fit
 //! Text to Path.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::{App, MM};
 use curvexa_core::edit::QUICK_CORRECT;
-use curvexa_core::text::Para;
+use curvexa_core::text::{List, Para};
 use curvexa_core::{Command, Geometry, ShapeId};
 use eframe::egui::{self};
 use crate::ui_style::DragValue;
@@ -47,17 +47,67 @@ impl Default for TextTools {
     }
 }
 
+/// The bullets and numbers offered: name, numbering (see [`List`]), bullet.
+const LISTS: [(&str, u8, &str); 9] = [
+    ("Bullets \u{2022}", 0, "\u{2022}"),
+    ("Dashes \u{2013}", 0, "\u{2013}"),
+    ("Squares \u{25AA}", 0, "\u{25AA}"),
+    ("Circles \u{25CB}", 0, "\u{25CB}"),
+    ("1. 2. 3.", 1, ""),
+    ("a. b. c.", 4, ""),
+    ("A. B. C.", 5, ""),
+    ("i. ii. iii.", 2, ""),
+    ("I. II. III.", 3, ""),
+];
+
+/// Bullets and numbers, in rows of the Paragraph Formatting window's grid.
+fn list_rows(ui: &mut egui::Ui, p: &mut Para, size: f64) {
+    ui.label("List");
+    let is = |l: &List, (_, numbers, bullet): (&str, u8, &str)| l.numbers == numbers && (numbers > 0 || (l.bullet == bullet && l.font.is_empty()));
+    let now = p.list.as_ref().map_or("None", |l| LISTS.iter().find(|&&k| is(l, k)).map_or("Own bullet", |k| k.0));
+    egui::ComboBox::from_id_salt("list").selected_text(now).height(300.0).show_ui(ui, |ui| {
+        if ui.selectable_label(p.list.is_none(), "None").clicked() {
+            p.list = None;
+        }
+        for k in LISTS {
+            if ui.selectable_label(p.list.as_ref().is_some_and(|l| is(l, k)), k.0).clicked() {
+                let old = p.list.take().unwrap_or(List { indent: 1.5 * size, ..Default::default() });
+                p.list = Some(List { numbers: k.1, bullet: k.2.into(), font: String::new(), scale: 1.0, ..old });
+            }
+        }
+    });
+    ui.end_row();
+    let Some(l) = &mut p.list else { return };
+    if l.numbers == 0 {
+        ui.label("Bullet");
+        ui.add(egui::TextEdit::singleline(&mut l.bullet).desired_width(40.0)).on_hover_text("Any character of the text's font");
+    } else {
+        ui.label("Start at, and after it");
+        ui.horizontal(|ui| {
+            ui.add(DragValue::new(&mut l.start).range(1..=9999));
+            ui.add(egui::TextEdit::singleline(&mut l.suffix).desired_width(30.0)).on_hover_text("Written after the number");
+        });
+    }
+    ui.end_row();
+    ui.label("Text stands in by");
+    let mut m = l.indent / MM;
+    if ui.add(DragValue::new(&mut m).range(0.0..=100.0).speed(0.1).suffix(" mm")).changed() {
+        l.indent = m * MM;
+    }
+    ui.end_row();
+}
+
 impl App {
-    fn selected_texts(&self) -> Vec<(ShapeId, Para)> {
+    fn selected_texts(&self) -> Vec<(ShapeId, Para, f64)> {
         let doc = &self.engine.doc;
         self.sel.iter().filter_map(|&id| match &doc.find(id)?.geometry {
-            Geometry::Text { para, .. } => Some((id, para.clone())),
+            Geometry::Text { para, size, .. } => Some((id, para.clone(), *size)),
             _ => None,
         }).collect()
     }
 
     pub fn text_menu_more(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Paragraph Formatting...").on_hover_text("Line, character and word spacing, indents, OpenType features").clicked() {
+        if ui.button("Paragraph Formatting...").on_hover_text("Line, paragraph, character and word spacing, bullets and numbers, indents, OpenType features").clicked() {
             self.text_tools.para_window = true;
         }
         if ui.button("Insert Character...").on_hover_text("Every character the font has").clicked() {
@@ -256,7 +306,7 @@ impl App {
         let texts = self.selected_texts();
         let mut new: Option<Para> = None;
         crate::ui_style::window("Paragraph Formatting").open(&mut open).resizable(false).show(ctx, |ui| {
-            let Some((_, first)) = texts.first() else {
+            let Some((_, first, size)) = texts.first() else {
                 ui.weak("Select text objects.");
                 return;
             };
@@ -276,11 +326,13 @@ impl App {
                     }
                     ui.end_row();
                 };
+                mm(ui, "Space between paragraphs", &mut p.space_after);
                 mm(ui, "Character spacing", &mut p.char_spacing);
                 mm(ui, "Word spacing", &mut p.word_spacing);
                 mm(ui, "Left indent", &mut p.indent_left);
                 mm(ui, "First-line indent", &mut p.indent_first);
                 mm(ui, "Right indent", &mut p.indent_right);
+                list_rows(ui, &mut p, *size);
                 ui.label("Columns");
                 let mut cols = p.columns.max(1);
                 if ui.add(DragValue::new(&mut cols).range(1..=12)).on_hover_text("Paragraph text (with a wrap width) in columns").changed() {
@@ -291,25 +343,28 @@ impl App {
                 mm(ui, "Frame height (0 = even columns)", &mut p.frame_height);
             });
             ui.separator();
-            ui.label("OpenType features (when the font has them):");
-            for (name, tag) in FEATURES {
-                // Ligatures are on unless turned off; the rest are off unless turned on.
-                let default_on = tag == "liga";
-                let mut on = if default_on { !p.features.iter().any(|f| f == &format!("-{tag}")) } else { p.features.iter().any(|f| f == tag) };
-                if ui.checkbox(&mut on, name).changed() {
-                    p.features.retain(|f| f.trim_start_matches(['-', '+']) != tag);
-                    if on != default_on {
-                        p.features.push(if on { tag.to_string() } else { format!("-{tag}") });
+            egui::CollapsingHeader::new("OpenType features").show(ui, |ui| {
+                for (name, tag) in FEATURES {
+                    // Ligatures are on unless turned off; the rest are off unless turned on.
+                    let default_on = tag == "liga";
+                    let mut on = if default_on { !p.features.iter().any(|f| f == &format!("-{tag}")) } else { p.features.iter().any(|f| f == tag) };
+                    if ui.checkbox(&mut on, name).changed() {
+                        p.features.retain(|f| f.trim_start_matches(['-', '+']) != tag);
+                        if on != default_on {
+                            p.features.push(if on { tag.to_string() } else { format!("-{tag}") });
+                        }
                     }
                 }
-            }
+            })
+            .header_response
+            .on_hover_text("They show when the font has them");
             if p != *first {
                 new = Some(p);
             }
         });
         if let Some(p) = new {
             let doc = &self.engine.doc;
-            let cmds = texts.iter().filter_map(|(id, _)| match &doc.find(*id)?.geometry {
+            let cmds = texts.iter().filter_map(|(id, ..)| match &doc.find(*id)?.geometry {
                 Geometry::Text { text, font, size, spans, align, wrap, .. } => Some(Command::SetGeometry { id: *id, geometry: Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: *wrap, para: p.clone() } }),
                 _ => None,
             }).collect();

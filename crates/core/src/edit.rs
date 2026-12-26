@@ -751,11 +751,38 @@ pub fn quick_correct(before: &str, rules: &[(String, String)]) -> Option<(usize,
     None
 }
 
-/// Adds "• " in front of every line, or takes it away if every line has it.
-pub fn toggle_bullets(s: &str) -> String {
-    const B: &str = "• ";
-    let all = s.lines().all(|l| l.starts_with(B));
-    s.split('\n').map(|l| if all { l.strip_prefix(B).unwrap_or(l).to_string() } else { format!("{B}{l}") }).collect::<Vec<_>>().join("\n")
+/// Text > Bullets: the text with a list, or without the one it has. With characters `range`
+/// picked, only their paragraphs join or leave it.
+pub fn toggle_list(g: &Geometry, range: Option<std::ops::Range<usize>>) -> Option<Geometry> {
+    use crate::text::{self, List};
+    let mut g = g.clone();
+    let Geometry::Text { text: plain, size, spans, para, .. } = &mut g else { return None };
+    let mut runs = text::runs(plain, spans);
+    let all = text::char_count(&runs);
+    let add = List { indent: 1.5 * *size, ..Default::default() };
+    match range {
+        None => {
+            para.list = if para.list.is_some() { None } else { Some(add) };
+            runs = text::restyle(&runs, 0..all, |s| s.no_list = false);
+        }
+        Some(r) => {
+            let chars: Vec<char> = text::plain(&runs).chars().collect();
+            let a = chars[..r.start.min(all)].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+            let b = chars[r.end.min(all)..].iter().position(|&c| c == '\n').map_or(all, |i| r.end + i + 1);
+            let join = para.list.is_none() || text::slice(&runs, a..b).iter().any(|s| s.no_list);
+            if para.list.is_none() {
+                para.list = Some(add);
+                runs = text::restyle(&runs, 0..all, |s| s.no_list = true);
+            }
+            runs = text::restyle(&runs, a..b, |s| s.no_list = !join);
+            if runs.iter().all(|s| s.no_list) {
+                para.list = None;
+                runs = text::restyle(&runs, 0..all, |s| s.no_list = false);
+            }
+        }
+    }
+    *spans = if runs.iter().all(text::is_unstyled) { vec![] } else { runs };
+    Some(g)
 }
 
 /// Word, character and line counts of some text (Text > Text Statistics).
@@ -1165,12 +1192,26 @@ mod tests {
     }
 
     #[test]
-    fn cases_and_bullets() {
+    fn bullets_for_some_paragraphs() {
+        let g = Geometry::Text { text: "Head\none\ntwo".into(), font: "Arial".into(), size: 10.0, spans: vec![], align: Default::default(), wrap: None, para: Default::default() };
+        let some = toggle_list(&g, Some(6..10)).unwrap();
+        let (runs, .., para) = some.text_runs().unwrap();
+        assert_eq!((text::listed(&runs, &para), runs.len()), (2, 2), "{runs:?}");
+        // The heading stays at the left edge, the others stand in.
+        let c = text::carets_para(&runs, "Arial", 10.0, 12.0, text::Align::Left, &para);
+        assert_eq!([0, 5, 9].map(|i| c[i].0), [0.0, 15.0, 15.0]);
+        // Out again one by one: the list goes with the last.
+        let one = toggle_list(&some, Some(5..5)).unwrap();
+        assert_eq!(text::listed(&one.text_runs().unwrap().0, &para), 1);
+        assert_eq!(toggle_list(&one, Some(9..9)).unwrap(), g);
+        assert_eq!(toggle_list(&toggle_list(&g, None).unwrap(), None).unwrap(), g);
+    }
+
+    #[test]
+    fn cases_of_text() {
         assert_eq!(change_case("hello world. bye now", Case::Sentence), "Hello world. Bye now");
         assert_eq!(change_case("hello big-world", Case::Title), "Hello Big-World");
         assert_eq!(change_case("AbC", Case::Toggle), "aBc");
-        assert_eq!(toggle_bullets("a\nb"), "• a\n• b");
-        assert_eq!(toggle_bullets("• a\n• b"), "a\nb");
         assert_eq!(text_stats("two words\nhere"), (3, 12, 2));
         // Styled runs keep their length.
         let spans = vec![text::TextSpan { text: "ab".into(), ..Default::default() }, text::TextSpan { text: "cd".into(), bold: true, ..Default::default() }];

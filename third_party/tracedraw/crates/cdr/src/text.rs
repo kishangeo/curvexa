@@ -292,6 +292,12 @@ pub(crate) struct RunStyle {
     /// the line spacing are given in (`spacingMethod`: 0 the character
     /// height, 1 points, 2 the point size; read in `paragraph_spacing`).
     pub para_before: Option<f64>,
+    /// Version 16+ style strings: whether the paragraph has a bullet (the
+    /// first character of its text, in the bullet's font), the room between
+    /// it and the text (mm) and whether the other lines hang under the text.
+    pub bullet_on: Option<bool>,
+    pub bullet_gap: Option<f64>,
+    pub bullet_hanging: Option<bool>,
     pub para_after: Option<f64>,
     pub spacing_method: Option<u32>,
     /// An inline uniform fill colour (version 16 and later style strings
@@ -500,6 +506,9 @@ impl RunStyle {
             indent_pt: self.indent_pt.or(base.indent_pt),
             tabs: self.tabs.clone().or_else(|| base.tabs.clone()),
             para_before: self.para_before.or(base.para_before),
+            bullet_on: self.bullet_on.or(base.bullet_on),
+            bullet_gap: self.bullet_gap.or(base.bullet_gap),
+            bullet_hanging: self.bullet_hanging.or(base.bullet_hanging),
             para_after: self.para_after.or(base.para_after),
             spacing_method: self.spacing_method.or(base.spacing_method),
             fill_color: self.fill_color.or(base.fill_color),
@@ -2439,6 +2448,18 @@ fn apply_paragraph_object(s: &mut RunStyle, items: &[(String, Json)]) {
                 if let Some(tabs) = parse_tabs_member(t) {
                     s.tabs = Some(tabs);
                 }
+            }
+            continue;
+        }
+        if lk.starts_with("bullet") {
+            match (lk.as_str(), v.num()) {
+                ("bulleton", Some(n)) => s.bullet_on = Some(n != 0.0),
+                ("bullethanging", Some(n)) => s.bullet_hanging = Some(n != 0.0),
+                // In tenths of a micron, from the bullet's own width on.
+                ("bulletfirstcharindent", Some(n)) if n.is_finite() => {
+                    s.bullet_gap = Some((n / 10_000.0).clamp(-1000.0, 1000.0));
+                }
+                _ => {}
             }
             continue;
         }

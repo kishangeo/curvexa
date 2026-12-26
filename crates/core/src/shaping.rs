@@ -451,6 +451,8 @@ pub fn update_text_links(doc: &mut crate::Document) {
         let Some(Geometry::Text { text, spans, .. }) = doc.find(head).map(|s| &s.geometry) else { continue };
         let mut rest = text::runs(text, spans);
         let (mut cur, mut seen) = (head, vec![head]);
+        // Whether the frame starts inside a paragraph, and how many numbered ones came before it.
+        let (mut continued, mut number) = (false, None::<u32>);
         loop {
             let next = links.iter().find(|l| l.0 == cur).map(|l| l.1).filter(|n| !seen.contains(n));
             let Ok(s) = doc.find_mut(cur) else { break };
@@ -461,6 +463,10 @@ pub fn update_text_links(doc: &mut crate::Document) {
                 if *t != plain || *sp != styled {
                     (*t, *sp) = (plain, styled);
                 }
+                para.continued = continued;
+                if let (Some(l), Some(n)) = (&mut para.list, number) {
+                    l.start = n;
+                }
             }
             let Some(n) = next else {
                 para.max_lines = 0;
@@ -468,13 +474,17 @@ pub fn update_text_links(doc: &mut crate::Document) {
             };
             let lh = para.line_height(*size);
             let height = if para.frame_height > 0.0 { para.frame_height } else { 10.0 * lh };
-            let framed = text::Para { frame_width: *w, frame_height: height, ..para.clone() };
-            let cap = framed.free_rows((height / lh).floor().max(1.0) as usize, lh, *size).max(1);
             let wrapped = text::wrap_para(&rest, font, *size, *w, para);
             let carets = text::carets_para(&wrapped, font, *size, lh, text::Align::Left, &text::Para { frame_width: *w, ..para.clone() });
+            let framed = text::Para { frame_width: *w, frame_height: height, ..para.clone() }.with_starts(&wrapped);
+            let cap = framed.lines_that_fit(carets.last().map_or(1, |c| c.1 + 1), lh, *size);
             let total = text::char_count(&rest);
             let cut = carets.iter().position(|c| c.1 >= cap).unwrap_or(total).min(total);
             para.max_lines = cap;
+            let shown = text::slice(&rest, 0..cut);
+            number = para.list.as_ref().map(|l| l.start.saturating_add(text::listed(&shown, para) as u32));
+            let shown = text::plain(&shown);
+            continued = !shown.is_empty() && !shown.ends_with('\n');
             rest = text::slice(&rest, cut..total);
             seen.push(n);
             cur = n;
@@ -794,6 +804,18 @@ mod tests {
         assert_eq!(format!("{} {}", shown.join(" "), text_of(&e, b)), words.trim_end());
         e.apply(crate::Command::SetTextWrap { id: hole, gap: None }).unwrap();
         assert_eq!(text_of(&e, b), tb);
+        // A numbered paragraph running into the next frame has its number once, and counting goes on there.
+        let mut listed = e.doc.find(a).unwrap().geometry.clone();
+        let Geometry::Text { text, para, .. } = &mut listed else { panic!() };
+        *text = format!("first\n{words}\nlast");
+        para.list = Some(Default::default());
+        let mut next = e.doc.find(b).unwrap().geometry.clone();
+        let Geometry::Text { para, .. } = &mut next else { panic!() };
+        para.list = Some(crate::text::List { numbers: 1, ..Default::default() });
+        e.apply(crate::Command::SetGeometry { id: a, geometry: listed }).unwrap();
+        e.apply(crate::Command::SetGeometry { id: b, geometry: next }).unwrap();
+        let Geometry::Text { para, .. } = &e.doc.find(b).unwrap().geometry else { panic!() };
+        assert_eq!((para.continued, para.list.as_ref().unwrap().start), (true, 3));
         // Editing the first frame's text flows on.
         e.apply(crate::Command::SetGeometry { id: a, geometry: Geometry::Text { text: "short".into(), font: "Arial".into(), size: 10.0, spans: vec![], align: crate::text::Align::Left, wrap: Some(100.0), para: crate::text::Para { frame_height: 36.0, ..Default::default() } } }).unwrap();
         assert_eq!((text_of(&e, b), text_of(&e, c)), (String::new(), String::new()));

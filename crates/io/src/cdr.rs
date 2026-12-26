@@ -213,14 +213,7 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
     use curvexa_core::text;
     use td::document::LeadingUnit;
     let (up, down) = text::reach(&first.font_family, first.bold, first.italic);
-    let blank = TextSpan { text: " ".into(), ..Default::default() };
-    let space = text::carets(&[blank], &first.font_family, size, size, Align::Left).last().map_or(0.0, |c| c.0);
-    if p.bullets {
-        report.note("bullets left out");
-    }
-    if frame.is_some() && (p.space_before.abs() > 1e-6 || p.space_after.abs() > 1e-6) {
-        report.note("texts without their space between paragraphs");
-    }
+    let space = text::width(" ", &first.font_family, size);
     let mut out = text::Para {
         line_spacing: match p.leading_unit {
             LeadingUnit::PercentCharHeight => p.leading_pct / 100.0 * (up + down),
@@ -240,6 +233,17 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
         if out.columns == 0 {
             out.gutter = 0.0;
         }
+        // In the character height, the larger of the two parts paragraphs (see TraceDraw's `paragraph_spacing`).
+        let line = (up + down) * size;
+        out.space_after = match (p.space_before_pct, p.space_after_pct) {
+            (None, None) => p.space_before + p.space_after,
+            (before, after) => (before.unwrap_or(100.0).max(after.unwrap_or(0.0)).max(100.0) / 100.0 - 1.0) * line,
+        };
+        if p.bullets {
+            let (l, offset) = list(&p.bullet_char, &p.bullet, p.bullet_indent, &first.font_family, size);
+            out.list = Some(l);
+            out.indent_left += offset;
+        }
     }
     if let Some(f) = on_path {
         // Centred text here shares the room after the offset out on both sides: the offset counts half.
@@ -251,6 +255,15 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
         (out.path_mirror_h, out.path_mirror_v) = (f.mirror != f.mirror_h, f.mirror != f.mirror_v);
     }
     out
+}
+
+/// A bullet's setting, and how far it stands from the frame's edge.
+fn list(ch: &str, look: &td::document::BulletStyle, gap: f64, font: &str, size: f64) -> (curvexa_core::text::List, f64) {
+    let font = look.font.clone().unwrap_or_else(|| font.into());
+    let scale = look.size_pct / 100.0;
+    // The room counts from the bullet's right edge.
+    let indent = curvexa_core::text::width(ch, &font, size * scale) + gap;
+    (curvexa_core::text::List { bullet: ch.into(), indent, scale, font, ..Default::default() }, look.offset)
 }
 
 fn text_span(sp: &td::TextSpan, first: &td::TextSpan, report: &mut Report) -> TextSpan {
@@ -284,6 +297,7 @@ fn text_span(sp: &td::TextSpan, first: &td::TextSpan, report: &mut Report) -> Te
         underline: sp.underline != LineStyle::None,
         strike: sp.strikethrough != LineStyle::None,
         overline: false,
+        no_list: false,
     }
 }
 
@@ -420,8 +434,8 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
         }
         td::ShapeKind::Text { spans, origin, frame, align, para, on_path } => {
             let first = spans.first()?;
-            let out: Vec<TextSpan> = spans.iter().map(|sp| text_span(sp, first, report)).collect();
-            let text: String = out.iter().map(|sp| sp.text.as_str()).collect();
+            let whole = td::paragraphs::ParagraphFormat::of(*align, para);
+            let mut out: Vec<TextSpan> = spans.iter().map(|sp| text_span(sp, first, report)).collect();
             even_odd = false;
             // Text outlines are Y down; this local space is Y up, so flip them back.
             // Sizes are in this local space's units: millimetres.
@@ -433,7 +447,24 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             };
             let (font, size) = (first.font_family.clone(), first.size_pt / MM);
             let wrap = frame.map(|f| f.width);
-            let para = paragraph(para, on_path.as_ref(), *frame, first, size, align, report);
+            let mut para = paragraph(para, on_path.as_ref(), *frame, first, size, align, report);
+            if spans.iter().any(|sp| sp.paragraph.is_some()) {
+                let look = |sp: &td::TextSpan| td::paragraphs::ParagraphFormat { bullets: false, bullet_char: String::new(), bullet_indent: 0.0, bullet: Default::default(), ..sp.paragraph.as_deref().unwrap_or(&whole).clone() };
+                if spans.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
+                    report.note("texts whose paragraphs are set apart, all in the first one's settings");
+                }
+                // Paragraphs without a bullet stay out of the list.
+                let all = para.list.is_some();
+                let any = all || spans.iter().any(|sp| sp.paragraph.as_ref().is_some_and(|f| f.bullets));
+                for (sp, o) in spans.iter().zip(&mut out).filter(|_| any) {
+                    let own = sp.paragraph.as_ref();
+                    o.no_list = !own.map_or(all, |f| f.bullets);
+                    if let (None, Some(f)) = (&para.list, own.filter(|f| f.bullets)) {
+                        para.list = Some(list(&f.bullet_char, &f.bullet, f.bullet_indent, &font, size).0);
+                    }
+                }
+            }
+            let text: String = out.iter().map(|sp| sp.text.as_str()).collect();
             // A frame hangs from its top left corner, its first baseline one letter height down.
             let at = match frame {
                 Some(f) => {
@@ -577,6 +608,31 @@ fn take_id(next: &mut u64) -> u64 {
 mod tests {
     use super::*;
     use kurbo::Shape as _;
+
+    /// Bullets hang by their own width and the room after them; paragraphs without one keep to the edge.
+    #[test]
+    fn bullets_and_paragraph_spacing() {
+        use td::paragraphs::ParagraphFormat;
+        let bulleted = td::ParagraphStyle { bullets: true, bullet_char: "\u{2022}".into(), bullet_indent: 3.5, space_before_pct: Some(150.0), space_after_pct: Some(50.0), ..Default::default() };
+        let read = |head: bool| {
+            let mut spans = vec![td::TextSpan::new("one\n", "Arial", 12.0), td::TextSpan::new("two", "Arial", 12.0)];
+            if head {
+                spans[0].paragraph = Some(Box::new(ParagraphFormat { bullets: false, ..ParagraphFormat::of(td::document::TextAlign::Left, &bulleted) }));
+            }
+            let kind = td::ShapeKind::Text { spans, origin: td::Point::new(10.0, 10.0), frame: Some(td::Size::new(80.0, 40.0)), align: Default::default(), para: bulleted.clone(), on_path: None };
+            let mut report = Report::default();
+            let s = convert(&td::Shape::new(td::ShapeId(1), kind), Affine::IDENTITY, Affine::IDENTITY, &mut 1, &mut report).unwrap();
+            assert!(report.approximations.is_empty(), "{report:?}");
+            let (runs, font, size, align, para) = s.geometry.text_runs().unwrap();
+            let c = curvexa_core::text::carets_para(&runs, font, size, para.line_height(size), align, &para);
+            (curvexa_core::text::listed(&runs, &para), c[0].0, c[4].0, para.space_after / para.line_height(size))
+        };
+        let stop = curvexa_core::text::width("\u{2022}", "Arial", 12.0 / MM) + 3.5;
+        let (n, a, b, gap) = read(false);
+        assert!(n == 2 && (a - stop).abs() < 1e-9 && a == b && (gap - 0.5).abs() < 1e-9, "{n} {a} {b} {gap}");
+        let (n, a, b, _) = read(true);
+        assert!(n == 1 && a == 0.0 && (b - stop).abs() < 1e-9, "{n} {a} {b}");
+    }
 
     /// Builds a drawing in TraceDraw's model, writes it as a real .cdr of
     /// several CorelDRAW versions with TraceDraw's writer, and imports it back.

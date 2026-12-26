@@ -2814,6 +2814,29 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
+            // A bullet is the first character of its paragraph (version
+            // 16+), in a run of its own.
+            let bullet = (kind_code == OBJ_PARAGRAPH_TEXT && base.bullet_on == Some(true))
+                .then(|| para.runs.first())
+                .flatten()
+                .and_then(|run| {
+                    let style = run.style.over(&base);
+                    let ch = self.run_text(run, &style).chars().next()?;
+                    Some((ch, self.make_span(ch.to_string(), &style, object_fill)))
+                });
+            if let Some((ch, span)) = &bullet {
+                fmt.bullets = true;
+                fmt.bullet_char = ch.to_string();
+                fmt.bullet.font = Some(span.font_family.clone());
+                fmt.bullet.offset = fmt.first_line_indent;
+                fmt.first_line_indent = 0.0;
+                fmt.bullet_indent = base.bullet_gap.unwrap_or(0.0);
+                fmt.bullet.no_hanging = base.bullet_hanging == Some(false);
+                let size = para.runs.get(1).and_then(|r| r.style.over(&base).size_pt);
+                if let Some(size) = size.filter(|s| *s > 0.0) {
+                    fmt.bullet.size_pct = (span.size_pt / size * 100.0).clamp(1.0, 1000.0);
+                }
+            }
             if i == 0 {
                 // The first paragraph sets the object's formatting.
                 para_fmt = fmt.clone();
@@ -2833,8 +2856,14 @@ impl<'a> Ctx<'a> {
                     raw
                 };
                 let mut text = text::line_breaks(&raw);
+                if let (0, Some((ch, _))) = (k, &bullet) {
+                    text.drain(..ch.len_utf8().min(text.len()));
+                }
                 if i + 1 < n && k + 1 == para.runs.len() {
                     text.push('\n');
+                }
+                if text.is_empty() {
+                    continue;
                 }
                 chars += text.chars().count();
                 // East Asian letters take the style's East Asian font

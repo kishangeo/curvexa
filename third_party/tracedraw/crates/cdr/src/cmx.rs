@@ -981,7 +981,12 @@ impl Ctx {
     fn shape(&mut self, code: i32, body: &[u8], page: Size, doc: &mut Document) -> Option<Shape> {
         let f = fields(body, 0).0;
         let (fill, stroke) = field(&f, 1).map_or((Fill::None, None), |a| self.attributes(a));
-        let geometry = field(&f, 2)?;
+        // Curvexa's patch: a field's size is 16 bits, so that of a curve of more than
+        // 7281 nodes is cut short; the count in it says how long it is.
+        let geometry = match f.first() {
+            Some((1, a)) if code == POLY_CURVE && body.len() > 0xffff => body.get(a.len() + 6..)?,
+            _ => field(&f, 2)?,
+        };
         let u = self.unit_mm;
         let centre = Affine::translate((page.width / 2.0, page.height / 2.0));
         let mut c = Cur::at(geometry, 0);

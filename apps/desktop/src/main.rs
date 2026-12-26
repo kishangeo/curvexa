@@ -3799,7 +3799,7 @@ impl eframe::App for App {
             if let Some(id) = std::env::var("CURVEXA_SHOT_SELECT").ok().and_then(|v| v.parse().ok()) {
                 self.sel = vec![id];
             }
-            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates|export|new opens that window.
+            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates|export|new|para opens that window.
             if let Some(t) = std::env::var("CURVEXA_SHOT_TOOL").ok().and_then(|v| TOOLS.iter().find(|t| t.1.eq_ignore_ascii_case(&v))) {
                 self.set_tool(t.0);
             }
@@ -3809,6 +3809,7 @@ impl eframe::App for App {
                 Ok("updates") => self.check_for_updates(),
                 Ok("export") => self.export_any(),
                 Ok("new") => self.new_document(),
+                Ok("para") => self.text_tools.para_window = true,
                 _ => {}
             }
         }

@@ -400,7 +400,7 @@ impl Geometry {
             Some(w) => text::wrap_para(&runs, font, *size, *w, para),
             None => runs,
         };
-        let para = text::Para { frame_width: wrap.unwrap_or(0.0), ..para.clone() };
+        let para = text::Para { frame_width: wrap.unwrap_or(0.0), ..para.clone() }.with_starts(&runs);
         Some((runs, font, *size, *align, para))
     }
 

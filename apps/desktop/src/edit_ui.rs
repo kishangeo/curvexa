@@ -292,20 +292,14 @@ impl App {
                 }
             }
         });
-        if ui.add_enabled(!texts.is_empty(), egui::Button::new("Bullets")).on_hover_text("Puts a bullet in front of every line, or takes them away").clicked() {
+        if ui.add_enabled(!texts.is_empty(), egui::Button::new("Bullets")).on_hover_text("Puts a bullet in front of every paragraph (or, while typing, of the ones picked), or takes them away (other bullets and numbers: Paragraph Formatting)").clicked() {
             let doc = &self.engine.doc;
-            let cmds = texts
-                .iter()
-                .filter_map(|&id| {
-                    let s = doc.find(id)?;
-                    let Geometry::Text { text, font, size, align, wrap, para, spans } = &s.geometry else { return None };
-                    // The stored text, not the wrapped lines (wrapping must not turn into real line breaks).
-                    let plain = curvexa_core::text::plain(&curvexa_core::text::runs(text, spans));
-                    // Limitation: bullets reset per-character styling; keep spans when that matters.
-                    let geometry = Geometry::Text { text: edit::toggle_bullets(&plain), font: font.clone(), size: *size, spans: vec![], align: *align, wrap: *wrap, para: para.clone() };
-                    Some(Command::SetGeometry { id, geometry })
-                })
-                .collect();
+            // While typing: the paragraphs picked, or the one the caret is in.
+            let picked = self.text_edit.as_ref().map(|e| (e.id, e.range()));
+            let cmds = texts.iter().filter_map(|&id| {
+                let range = picked.as_ref().filter(|p| p.0 == id).map(|p| p.1.clone());
+                Some(Command::SetGeometry { id, geometry: edit::toggle_list(&doc.find(id)?.geometry, range)? })
+            }).collect();
             self.apply(Command::Batch(cmds));
         }
         ui.menu_button("Insert Formatting Code", |ui| {
