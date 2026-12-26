@@ -4,11 +4,15 @@
 //! invisible layer over the outlines (the default) or the visible text itself.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use curvexa_core::text::{fontdb, ttf_parser};
-use curvexa_core::{Fill, Shape};
+use curvexa_core::text::{TextSpan, fontdb, ttf_parser};
+use curvexa_core::{Color, Fill, Shape};
+use kurbo::BezPath;
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Ref, Str};
 use std::collections::{BTreeMap, HashMap};
+
+/// Sets the fill colour for letters with a colour of their own, or for the others.
+pub type Paint<'a> = &'a mut dyn FnMut(&mut Content, Option<Color>);
 
 struct FontUse {
     face: fontdb::ID,
@@ -39,18 +43,12 @@ fn embeddable(face: fontdb::ID) -> bool {
         .unwrap_or(false)
 }
 
-/// Text objects whose visible text can be real PDF text: solid fill, no outline, no effects.
+/// Text objects whose visible text can be real PDF text: solid fills, no outline.
 pub fn plain_text(s: &Shape) -> bool {
-    let Some((runs, ..)) = s.geometry.text_runs() else { return false };
     matches!(s.fill, Fill::Solid(_))
         && s.stroke.is_none()
-        && s.opacity >= 1.0
-        && s.fade.is_none()
-        && s.mask.is_none()
         && s.shadow.is_none()
         && s.lens.is_none()
-        && s.blend.is_normal()
-        && runs.iter().all(|r| !r.underline && !r.strike && r.color.is_none())
         && {
             // Every glyph's font must be embeddable, or letters would go missing.
             let Some((runs, font, size, align, para)) = s.geometry.text_runs() else { return false };
@@ -81,22 +79,24 @@ impl PdfFonts {
     }
 
     /// Writes text object `s` (page space) as PDF text into `c`: invisible over its outlines,
-    /// or, when `visible`, drawn in its fill colour (already set by the caller). Returns the
-    /// font resources used, and false when some glyph's font could not be embedded.
-    pub fn write_text(&mut self, c: &mut Content, s: &Shape, visible: bool, alloc: &mut dyn FnMut() -> Ref) -> (Vec<(String, Ref)>, bool) {
-        let Some((runs, font, size, align, para)) = s.geometry.text_runs() else { return (vec![], true) };
+    /// or drawn, when `paint` sets the colour for letters of their own colour (`None`: the text's).
+    /// Returns the font resources used.
+    pub fn write_text(&mut self, c: &mut Content, s: &Shape, mut paint: Option<Paint>, alloc: &mut dyn FnMut() -> Ref) -> Vec<(String, Ref)> {
+        let Some((runs, font, size, align, para)) = s.geometry.text_runs() else { return vec![] };
         let glyphs = curvexa_core::text::glyphs_para(&runs, font, size, para.line_height(size), align, &para);
         let mut used: Vec<(String, Ref)> = vec![];
-        let mut complete = true;
         c.save_state();
         c.begin_text();
-        c.set_text_rendering_mode(if visible { TextRenderingMode::Fill } else { TextRenderingMode::Invisible });
+        c.set_text_rendering_mode(if paint.is_some() { TextRenderingMode::Fill } else { TextRenderingMode::Invisible });
         let mut current: Option<usize> = None;
+        let mut colour = None;
         for g in &glyphs {
-            let Some(i) = self.font(g.face, alloc) else {
-                complete = false;
-                continue;
-            };
+            let Some(i) = self.font(g.face, alloc) else { continue };
+            let own = runs[g.span].color;
+            if let Some(p) = paint.as_mut().filter(|_| colour != Some(own)) {
+                p(c, own);
+                colour = Some(own);
+            }
             let f = &mut self.fonts[i];
             if current != Some(i) {
                 c.set_font(Name(f.resource.as_bytes()), 1.0);
@@ -115,8 +115,22 @@ impl PdfFonts {
             c.show(Str(&cid.to_be_bytes()));
         }
         c.end_text();
+        if let Some(p) = paint.as_mut().filter(|_| runs.iter().any(|r| r.underline || r.strike || r.overline)) {
+            // The lines under, through and over letters: what goes when they are taken off.
+            let bare: Vec<_> = runs.iter().map(|r| TextSpan { underline: false, strike: false, overline: false, ..r.clone() }).collect();
+            let set = |runs: &[TextSpan]| curvexa_core::text::layout_para(runs, font, size, para.line_height(size), align, &para);
+            for ((run, with), without) in runs.iter().zip(set(&runs)).zip(set(&bare)) {
+                let mut letters = without.subpaths().peekable();
+                let lines: BezPath = with.subpaths().filter(|l| letters.next_if(|m| m == l).is_none()).flatten().copied().collect();
+                if !lines.elements().is_empty() {
+                    p(c, run.color);
+                    crate::write_path(c, &(s.transform * lines));
+                    c.fill_nonzero();
+                }
+            }
+        }
         c.restore_state();
-        (used, complete)
+        used
     }
 
     /// Writes every font used: subset, embedded, with widths and a Unicode map.

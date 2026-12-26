@@ -369,7 +369,9 @@ pub fn trap(pieces: &mut Vec<(usize, Shape)>, w: f64) {
             continue;
         }
         // The trap: the top object's outline, overprinting, inside the object beneath.
+        // As curves: a text would be found twice.
         let mut t = top.clone();
+        (t.geometry, t.transform) = (curvexa_core::Geometry::Path(top.to_path()), kurbo::Affine::IDENTITY);
         let ink = if lum(tc) > lum(bc) { tc } else { bc };
         (t.fill, t.stroke, t.overprint_line, t.lens) = (Fill::None, Some(curvexa_core::Stroke::solid(ink, 2.0 * w)), true, None);
         t.clip.push((curvexa_core::outline::closed_only(&bg.to_path()), bg.even_odd));

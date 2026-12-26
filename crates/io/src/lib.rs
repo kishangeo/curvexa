@@ -306,19 +306,13 @@ fn mask_area(b: kurbo::Rect) -> String {
 /// One drawn piece as SVG. `n` numbers the definitions; `id_attr` is its id attribute, if any.
 /// `live`: text stays text, in the colours its letters have (taken off the drawing, see [`text_colours`]).
 fn svg_piece(s: &mut String, shape: &curvexa_core::Shape, n: &mut usize, id_attr: &str, live: Option<&TextColours>) {
-    if let (Some(all), curvexa_core::Geometry::Text { text, .. }) = (live, &shape.geometry) {
-        if let Some(own) = all.get(&(shape.id, text.clone())) {
-            let mut whole = shape.clone();
-            if let curvexa_core::Geometry::Text { spans, .. } = &mut whole.geometry {
-                spans.clone_from(own);
-            }
-            if svg_text::element(&whole, "").is_some() {
-                svg_piece(s, &whole, n, id_attr, Some(&TextColours::new()));
-            } else {
-                whole.leaves().iter().enumerate().for_each(|(i, p)| svg_piece(s, p, n, if i == 0 { id_attr } else { "" }, None));
-            }
-            return;
+    if let Some(whole) = live.and_then(|all| recoloured(shape, all)) {
+        if svg_text::element(&whole, "").is_some() {
+            svg_piece(s, &whole, n, id_attr, live);
+        } else {
+            whole.leaves().iter().enumerate().for_each(|(i, p)| svg_piece(s, p, n, if i == 0 { id_attr } else { "" }, None));
         }
+        return;
     }
     let seen = curvexa_render::marked(shape).inflate(1.0, 1.0);
     // PowerClip contents: one nested clip group per frame they sit inside.
@@ -454,12 +448,37 @@ fn text_colours(shapes: &mut [curvexa_core::Shape], out: &mut TextColours) {
             Geometry::Group(v) => text_colours(v, out),
             Geometry::Clip { contents, .. } => text_colours(contents, out),
             Geometry::Text { text, spans, .. } if spans.iter().any(|s| s.color.is_some()) => {
-                out.insert((id, text.clone()), spans.clone());
-                spans.iter_mut().for_each(|s| s.color = None);
+                // Another of the same name in other colours comes in pieces.
+                if out.entry((id, text.clone())).or_insert_with(|| spans.clone()) == spans {
+                    spans.iter_mut().for_each(|s| s.color = None);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// [`text_colours`] of a page; none where a lens may change them.
+fn take_colours(page: &mut curvexa_core::Page) -> TextColours {
+    let mut out = TextColours::new();
+    if !page.layers.iter().flat_map(|l| &l.shapes).any(curvexa_core::Shape::has_lens) {
+        page.layers.iter_mut().for_each(|l| text_colours(&mut l.shapes, &mut out));
+    }
+    out
+}
+
+/// The text `shape` with its letters' own colours back, if it had any.
+fn recoloured(shape: &curvexa_core::Shape, colours: &TextColours) -> Option<curvexa_core::Shape> {
+    let curvexa_core::Geometry::Text { text, .. } = &shape.geometry else { return None };
+    let own = colours.get(&(shape.id, text.clone()))?;
+    let mut whole = shape.clone();
+    if let curvexa_core::Geometry::Text { spans, .. } = &mut whole.geometry {
+        if spans.iter().any(|s| s.color.is_some()) {
+            return None;
+        }
+        spans.clone_from(own);
+    }
+    Some(whole)
 }
 
 /// SVG for one page. Colours are written as sRGB (SVG has no CMYK).
@@ -471,10 +490,7 @@ pub fn to_svg(doc: &Document, page: usize) -> Result<String, String> {
 /// letters where its fonts are.
 pub fn to_svg_with(doc: &Document, page: usize, live_text: bool) -> Result<String, String> {
     let mut composed = (page < doc.pages.len()).then(|| curvexa_core::library::composed(doc, page)).ok_or(format!("no page {page}"))?;
-    let mut colours = TextColours::new();
-    if live_text {
-        composed.layers.iter_mut().for_each(|l| text_colours(&mut l.shapes, &mut colours));
-    }
+    let colours = if live_text { take_colours(&mut composed) } else { Default::default() };
     let live = live_text.then_some(&colours);
     let pg = &composed;
     let (w, h) = (pg.width, pg.height);
@@ -928,8 +944,15 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
     let mut fonts = pdf_fonts::PdfFonts::default();
 
     // Pages as drawn: with the master layers.
-    let composed: Vec<curvexa_core::Page> = (0..doc.pages.len()).map(|i| curvexa_core::library::composed(doc, i)).collect();
-    for (page_no, (pg, &page_id)) in composed.iter().zip(&page_ids).enumerate() {
+    // Texts with letters in other colours stay whole, so their words are found.
+    let composed: Vec<_> = (0..doc.pages.len())
+        .map(|i| {
+            let mut pg = curvexa_core::library::composed(doc, i);
+            let colours = take_colours(&mut pg);
+            (pg, colours)
+        })
+        .collect();
+    for (page_no, ((pg, colours), &page_id)) in composed.iter().zip(&page_ids).enumerate() {
         let (content_id, resources) = (alloc(), alloc());
         let mut c = Content::new();
         let (mut shadings, mut states, mut images) = (vec![], vec![], vec![]);
@@ -946,12 +969,24 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
         let mut op_states: std::collections::BTreeMap<(bool, bool), String> = Default::default();
         // Top-level text objects, and which of them go in as visible real text.
         let mut pieces = export_groups(pg, opts.bleed.max(0.0));
-        if opts.trap > 0.0 {
-            press::trap(&mut pieces, opts.trap);
-        }
         // Every text object as drawn, at any depth (inside groups and PowerClips too, already
         // placed on the page and carrying their PowerClip's clip path).
         let mut texts: Vec<curvexa_core::Shape> = vec![];
+        if opts.trap > 0.0 {
+            // Every colour traps on its own.
+            let mut apart = vec![];
+            for (l, s) in pieces {
+                match recoloured(&s, colours) {
+                    Some(whole) => {
+                        apart.extend(whole.leaves().into_iter().map(|p| (l, p)));
+                        texts.push(whole);
+                    }
+                    None => apart.push((l, s)),
+                }
+            }
+            pieces = apart;
+            press::trap(&mut pieces, opts.trap);
+        }
         let mut page_fonts: Vec<(String, Ref)> = vec![];
         // Groups being drawn: the content each stands in, its own drawing and its area.
         let mut open: Vec<(Content, Ref, pdf_writer::Rect)> = vec![];
@@ -972,6 +1007,18 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                 images.push((name, form));
                 continue;
             };
+            let shape = recoloured(&shape, colours).unwrap_or(shape);
+            // Plain text, with "text as fonts", is drawn as real text, in its place in the stacking
+            // order and inside its clip; other text is drawn as outlines and gets an invisible copy
+            // over it at the end.
+            let as_text = opts.text_as_fonts && pdf_fonts::plain_text(&shape);
+            if let (false, curvexa_core::Geometry::Text { spans, .. }) = (as_text, &shape.geometry) {
+                texts.push(shape.clone());
+                if spans.iter().any(|s| s.color.is_some()) {
+                    todo.extend(shape.leaves().into_iter().rev().map(Some));
+                    continue;
+                }
+            }
             let path = shape.to_path();
             let area = curvexa_core::outline::closed_only(&path);
             // Limitation: alpha is applied to fill and outline separately; a transparency group would composite them together.
@@ -980,25 +1027,6 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                 write_path(&mut c, clip);
                 if *even_odd { c.clip_even_odd() } else { c.clip_nonzero() };
                 c.end_path();
-            }
-            if shape.geometry.text_runs().is_some() {
-                // Plain text, with "text as fonts", is drawn as real text here, in its place in
-                // the stacking order and inside its clip; other text is drawn as outlines below
-                // and gets an invisible copy over it at the end.
-                if opts.text_as_fonts && pdf_fonts::plain_text(&shape) {
-                    if let Fill::Solid(col) = &shape.fill {
-                        set_color(&mut c, *col, true, &mut spots);
-                    }
-                    let (used, _) = fonts.write_text(&mut c, &shape, true, &mut alloc);
-                    for u in used {
-                        if !page_fonts.contains(&u) {
-                            page_fonts.push(u);
-                        }
-                    }
-                    c.restore_state();
-                    continue;
-                }
-                texts.push(shape.clone());
             }
             let alpha = shape.opacity;
             let mask = soft_mask(&mut pdf, &mut alloc, &mut embedded, &shape, opts, srgb_icc);
@@ -1036,6 +1064,20 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
                     states.push((name.clone(), gs));
                 }
                 c.set_parameters(Name(name.as_bytes()));
+            }
+            if as_text {
+                let mut colour = |c: &mut Content, own: Option<Color>| {
+                    if let (Some(col), _) | (None, Fill::Solid(col)) = (&own, &shape.fill) {
+                        set_color(c, *col, true, &mut spots);
+                    }
+                };
+                for u in fonts.write_text(&mut c, &shape, Some(&mut colour), &mut alloc) {
+                    if !page_fonts.contains(&u) {
+                        page_fonts.push(u);
+                    }
+                }
+                c.restore_state();
+                continue;
             }
             if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
                 let made = embed_image(&mut pdf, &mut alloc, &mut embedded, png, *w * shape.transform.determinant().abs().sqrt(), opts, srgb_icc);
@@ -1244,7 +1286,7 @@ pub fn to_pdf_with(doc: &Document, opts: &press::PressOptions) -> Vec<u8> {
         // it, so the PDF can be searched and copied from.
         for s in &texts {
             c.save_state();
-            let (used, _) = fonts.write_text(&mut c, s, false, &mut alloc);
+            let used = fonts.write_text(&mut c, s, None, &mut alloc);
             c.restore_state();
             for u in used {
                 if !page_fonts.contains(&u) {
@@ -1557,6 +1599,32 @@ fn cvx(bytes: &[u8]) -> Result<Document, String> {
 #[cfg(test)]
 mod font_tests {
     use curvexa_core::{Color, Command, Document, Engine, Fill, Geometry, Shape};
+
+    /// Words with letters in other colours or lines under them are found, once, in every kind of PDF.
+    #[test]
+    fn coloured_and_lined_text_stays_text() {
+        use curvexa_core::text::{Align, TextSpan};
+        let red = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+        let run = |t: &str| TextSpan { text: t.into(), ..Default::default() };
+        let spans = vec![run("Iron "), TextSpan { color: Some(red), underline: true, ..run("red") }, run(" dust")];
+        let mut s = Shape::new(Geometry::Text { text: "Iron red dust".into(), font: "Arial".into(), size: 24.0, spans, align: Align::Left, wrap: None, para: Default::default() }, kurbo::Affine::translate((20.0, 60.0)));
+        (s.fill, s.stroke, s.opacity) = (Fill::Solid(Color::BLACK), None, 0.5);
+        if s.to_path().elements().is_empty() {
+            return; // no fonts on this machine
+        }
+        let mut doc = Document::new(300.0, 200.0);
+        doc.pages[0].layers[0].shapes = vec![s];
+        for (text_as_fonts, trap) in [(false, 0.0), (true, 0.0), (false, 0.5)] {
+            let pdf = super::to_pdf_with(&doc, &super::press::PressOptions { text_as_fonts, trap, ..Default::default() });
+            let read = lopdf::Document::load_mem(&pdf).unwrap();
+            let words = read.extract_text(&[1]).unwrap().replace('\n', "");
+            assert_eq!(words.matches("Iron red dust").count(), 1, "{text_as_fonts} {trap}: {words:?}");
+            let page = String::from_utf8_lossy(&read.get_page_content(read.get_pages()[&1])).into_owned();
+            assert!(page.contains("1 0 0 rg"), "the red is there: {page}");
+            // Only the line is drawn when the letters are text.
+            assert_eq!(page.contains(" c\n"), !text_as_fonts, "{page}");
+        }
+    }
 
     #[test]
     fn text_goes_in_as_an_embedded_subset_font() {
