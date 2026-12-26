@@ -187,6 +187,18 @@ impl OutlineBuilder for Builder {
 /// Font face for a family and style, falling back to the default sans-serif.
 /// The flag is true when italic was asked for but the face is upright.
 fn face(family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, bool)> {
+    type Known = std::collections::HashMap<String, [Option<Option<(fontdb::ID, bool)>>; 4]>;
+    static KNOWN: std::sync::LazyLock<std::sync::RwLock<Known>> = std::sync::LazyLock::new(Default::default);
+    let look = usize::from(bold) + 2 * usize::from(italic);
+    if let Some(f) = KNOWN.read().unwrap().get(family).and_then(|k| k[look]) {
+        return f;
+    }
+    let found = find_face(family, bold, italic);
+    KNOWN.write().unwrap().entry(family.to_string()).or_default()[look] = Some(found);
+    found
+}
+
+fn find_face(family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, bool)> {
     let db = fonts();
     let query = fontdb::Query {
         families: &[fontdb::Family::Name(family), fontdb::Family::SansSerif],
@@ -199,12 +211,44 @@ fn face(family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, bool)> {
     Some((id, italic && upright))
 }
 
+/// Works with a font. One in use stays ready: opening and reading its file for each line took
+/// most of the time of setting text. One only looked at (in a list of fonts) does not.
+// Limitation: fonts kept ready stay in memory until the program ends.
+fn with_font<T>(id: fontdb::ID, work: impl FnOnce(&rustybuzz::Face) -> T) -> Option<T> {
+    enum Font {
+        Seen(u8),
+        Ready(&'static rustybuzz::Face<'static>),
+    }
+    static FONTS: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<fontdb::ID, Font>>> = std::sync::LazyLock::new(Default::default);
+    let ready = |f: Option<&Font>| if let Some(Font::Ready(f)) = f { Some(*f) } else { None };
+    let mut found = ready(FONTS.read().unwrap().get(&id));
+    if found.is_none() {
+        let mut all = FONTS.write().unwrap();
+        let entry = all.entry(id).or_insert(Font::Seen(0));
+        match entry {
+            Font::Seen(n) if *n < 2 => *n += 1,
+            Font::Seen(_) => {
+                // Held while reading, so that two threads do not both keep it.
+                let (data, index) = fonts().with_face_data(id, |data, index| (data.to_vec(), index))?;
+                // Damaged ones are not kept.
+                rustybuzz::Face::from_slice(&data, index)?;
+                *entry = Font::Ready(Box::leak(Box::new(rustybuzz::Face::from_slice(Vec::leak(data), index)?)));
+            }
+            Font::Ready(_) => {}
+        }
+        found = ready(Some(entry));
+    }
+    match found {
+        Some(f) => Some(work(f)),
+        None => fonts().with_face_data(id, |data, index| rustybuzz::Face::from_slice(data, index).map(|f| work(&f)))?,
+    }
+}
+
 /// How far the font's letters reach above and below the baseline, as parts of the type size.
 pub fn reach(family: &str, bold: bool, italic: bool) -> (f64, f64) {
     face(family, bold, italic)
         .and_then(|(id, _)| {
-            fonts().with_face_data(id, |data, index| {
-                let f = rustybuzz::ttf_parser::Face::parse(data, index).ok()?;
+            with_font(id, |f| {
                 // Windows' own measures where the font has them: CorelDRAW spaces its lines by those.
                 let (up, down) = f.tables().os2.map_or((f.ascender(), f.descender()), |o| (o.windows_ascender(), o.windows_descender()));
                 let em = f.units_per_em() as f64;
@@ -610,7 +654,7 @@ pub const TAB_STOP: f64 = 36.0;
 // Limitation: each span is shaped on its own (no kerning across span joins) and reshaped on every call;
 // cache by content if text-heavy pages get slow.
 pub fn layout(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align) -> Vec<BezPath> {
-    shape_spans(spans, font, size, line_height, align, &Para::default()).0
+    shape_spans(spans, font, size, line_height, align, &Para::default(), true).0
 }
 
 /// One glyph as laid out: which font face and glyph, where it goes, and the text it stands for.
@@ -629,23 +673,23 @@ pub struct PlacedGlyph {
 
 /// Every glyph of the text, placed exactly as [`layout_para`] draws it (for PDF text).
 pub fn glyphs_para(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> Vec<PlacedGlyph> {
-    shape_spans(spans, font, size, line_height, align, para).2
+    shape_spans(spans, font, size, line_height, align, para, false).2
 }
 
 /// As [`layout`], with tab stops and a drop cap.
 pub fn layout_para(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> Vec<BezPath> {
-    shape_spans(spans, font, size, line_height, align, para).0
+    shape_spans(spans, font, size, line_height, align, para, true).0
 }
 
 /// Caret positions as (x, line) for every character boundary: entry `i` is just
 /// before character `i`, and there is one more after the last. Same placement as [`layout`].
 pub fn carets(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align) -> Vec<(f64, usize)> {
-    shape_spans(spans, font, size, line_height, align, &Para::default()).1
+    shape_spans(spans, font, size, line_height, align, &Para::default(), false).1
 }
 
 /// As [`carets`], with tab stops and a drop cap.
 pub fn carets_para(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> Vec<(f64, usize)> {
-    shape_spans(spans, font, size, line_height, align, para).1
+    shape_spans(spans, font, size, line_height, align, para, false).1
 }
 
 /// A line break that shows a hyphen at the end of its line: what an optional
@@ -804,9 +848,10 @@ pub fn listed(spans: &[TextSpan], para: &Para) -> usize {
 }
 
 // Limitation: caret lookup is O(chars x glyphs) per run and ligatures put inner carets after the ligature; fine for artistic text.
-fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
-    let Some((split, from)) = with_borrowed(spans, font) else { return shape_stretched(spans, font, size, line_height, align, para, None) };
-    let (parts, carets, mut glyphs) = shape_stretched(&split, font, size, line_height, align, para, None);
+/// `draw`: with the outlines, which take most of the time; else the paths stay empty but for lines under letters.
+fn shape_spans(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, draw: bool) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+    let Some((split, from)) = with_borrowed(spans, font) else { return shape_stretched(spans, font, size, line_height, align, para, None, draw) };
+    let (parts, carets, mut glyphs) = shape_stretched(&split, font, size, line_height, align, para, None, draw);
     let mut paths = vec![BezPath::new(); spans.len()];
     for (p, &i) in parts.iter().zip(&from) {
         paths[i].extend(p.iter());
@@ -889,7 +934,7 @@ fn borrowed(family: &str, bold: bool, italic: bool, c: char) -> Option<String> {
 }
 
 /// `stretch`: extra room after every space of each line, which justified text works out for itself in a first pass.
-fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[(f64, f64)]>) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
+fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align: Align, para: &Para, stretch: Option<&[(f64, f64)]>, draw: bool) -> (Vec<BezPath>, Vec<(f64, usize)>, Vec<PlacedGlyph>) {
     let para = &para.clone().with_steps(spans, size);
     let fits = |align: Align| if align == Align::Justify && (para.frame_width <= 0.0 || para.on_path.is_some()) { Align::Left } else { align };
     let align = fits(align);
@@ -897,14 +942,13 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     // (measured off the path first: ponytail, shapes twice, fine for path-length text).
     if let Some(f) = para.on_path.as_ref().filter(|_| align != Align::Left) {
         let flat = Para { on_path: None, ..para.clone() };
-        let w = shape_spans(spans, font, size, line_height, Align::Left, &flat).1.iter().filter(|c| c.1 == 0).map(|c| c.0).fold(0.0, f64::max);
+        let w = shape_spans(spans, font, size, line_height, Align::Left, &flat, false).1.iter().filter(|c| c.1 == 0).map(|c| c.0).fold(0.0, f64::max);
         let len = f.samples().last().map_or(0.0, |s| s.1);
         let spare = len - f.offset - w;
         let offset = f.offset + if align == Align::Center { spare / 2.0 } else { spare };
         let moved = Para { on_path: Some(OnPath { path: f.path.clone(), offset }), ..para.clone() };
-        return shape_spans(spans, font, size, line_height, Align::Left, &moved);
+        return shape_spans(spans, font, size, line_height, Align::Left, &moved, draw);
     }
-    let db = fonts();
     let n_out = spans.len();
     let spans_in = spans;
     let (spans, origin) = with_drop_cap(spans, font, size, line_height, para);
@@ -948,8 +992,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
         let family = span.font.as_deref().unwrap_or(font);
         let shaped = face(family, span.bold, span.italic).and_then(|(face_id, slant)| {
             let id = face_id;
-            db.with_face_data(id, |data, index| {
-            let Some(face) = rustybuzz::Face::from_slice(data, index) else { return false };
+            with_font(id, |face| {
             let scale = glyph_size / face.units_per_em() as f64;
             // Underline, strikethrough and overline: bars along the run from `start` to `x`.
             let bars = |path: &mut BezPath, start: f64, x: f64, baseline: f64| {
@@ -1001,14 +1044,15 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                 let mut part = start;
                 let mut path = BezPath::new();
                 let mut buf = rustybuzz::UnicodeBuffer::new();
-                piece.char_indices().for_each(|(i, ch)| buf.add(symbol_char(ch, &face).0, i as u32));
+                piece.char_indices().for_each(|(i, ch)| buf.add(symbol_char(ch, face).0, i as u32));
                 if seps.get(i) == Some(&HYPHEN_BREAK) {
                     buf.add('-', piece.len() as u32);
                 }
-                let glyphs = rustybuzz::shape(&face, &features, buf);
+                let glyphs = rustybuzz::shape(face, &features, buf);
                 let baseline = line as f64 * line_height - raise - span.shift;
                 // The characters each glyph stands for: its cluster up to the next one.
-                let clusters: Vec<usize> = glyphs.glyph_infos().iter().map(|g| g.cluster as usize).collect();
+                let mut clusters: Vec<usize> = glyphs.glyph_infos().iter().map(|g| g.cluster as usize).collect();
+                clusters.sort_unstable();
                 let mut said: std::collections::HashSet<usize> = Default::default();
                 let mut shown = piece.to_string();
                 if seps.get(i) == Some(&HYPHEN_BREAK) {
@@ -1047,12 +1091,12 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                         None => t,
                     };
                     let mut b = Builder(BezPath::new());
-                    if face.outline_glyph(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16), &mut b).is_some() {
+                    if draw && face.outline_glyph(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16), &mut b).is_some() {
                         path.extend((t * b.0).iter());
                     }
                     let c = info.cluster as usize;
                     let text = if said.insert(c) {
-                        let end = clusters.iter().copied().filter(|&k| k > c).min().unwrap_or(shown.len());
+                        let end = clusters.get(clusters.partition_point(|&k| k <= c)).copied().unwrap_or(shown.len());
                         shown.get(c..end).unwrap_or("").to_string()
                     } else {
                         String::new()
@@ -1067,8 +1111,13 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                     }
                 }
                 bars(&mut path, part, x, baseline);
+                // For each glyph, by character: the leftmost of it and those after.
+                glyph_x.sort_by_key(|g| g.0);
+                for i in (1..glyph_x.len()).rev() {
+                    glyph_x[i - 1].1 = glyph_x[i - 1].1.min(glyph_x[i].1);
+                }
                 for (b, _) in piece.char_indices() {
-                    let cx = glyph_x.iter().filter(|g| g.0 >= b).map(|g| g.1).fold(f64::INFINITY, f64::min);
+                    let cx = glyph_x.get(glyph_x.partition_point(|g| g.0 < b)).map_or(f64::INFINITY, |g| g.1);
                     carets.push((if cx.is_finite() { cx.max(start) } else { x }, line));
                 }
                 widths[line] = x;
@@ -1128,7 +1177,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
             // How much a line grows for each point between its letters.
             let ends = |extra: &[(f64, f64)]| {
                 let mut out = vec![0.0f64; lines];
-                for (x, l) in shape_stretched(spans_in, font, size, line_height, Align::Left, &Para { min_space: 0.0, ..para.clone() }, Some(extra)).1 {
+                for (x, l) in shape_stretched(spans_in, font, size, line_height, Align::Left, &Para { min_space: 0.0, ..para.clone() }, Some(extra), false).1 {
                     out[l] = out[l].max(x);
                 }
                 out
@@ -1144,7 +1193,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
             }
         }
         // The spans went in with any drop cap split off already; start again from the ones given.
-        return shape_stretched(spans_in, font, size, line_height, align, para, Some(&extra));
+        return shape_stretched(spans_in, font, size, line_height, align, para, Some(&extra), draw);
     }
     let dx = |(line, past): (usize, bool)| {
         let (text, align) = if on_path.is_some() { (Align::Left, Align::Left) } else { (align, aligns[line]) };
