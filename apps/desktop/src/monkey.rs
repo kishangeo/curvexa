@@ -269,6 +269,8 @@ impl Monkey {
 #[test]
 #[ignore = "long; see the top of the file"]
 fn a_monkey_cannot_crash_it() {
+    // As at the start of the program: otherwise the first menu with fonts in it looks slow.
+    curvexa_core::text::fonts();
     assert!(curvexa_core::dirs::fenced(), "set CURVEXA_FENCED and point the settings folder somewhere empty");
     let var = |n: &str| std::env::var(n).unwrap_or_default();
     let (first, last) = var("CURVEXA_MONKEY").split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((1u64, 3));

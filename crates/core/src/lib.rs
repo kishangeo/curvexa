@@ -506,7 +506,9 @@ impl Geometry {
 /// Makes every subpath that is closed (or ends within 1e-6 of its start) end
 /// exactly at its start point, followed by `ClosePath`. Open subpaths are kept.
 pub fn close_subpaths(p: &BezPath) -> BezPath {
-    let mut out = BezPath::new();
+    // Room for all of it at once: a big PDF has hundreds of thousands of these, and growing
+    // each bit by bit wears the system's memory down.
+    let mut out = BezPath::with_capacity(p.elements().len() + 1);
     let mut start = Point::ORIGIN;
     let finish = |out: &mut BezPath, start: Point, explicit_close: bool| {
         let els = out.elements_mut();

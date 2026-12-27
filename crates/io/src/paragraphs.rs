@@ -62,6 +62,10 @@ fn join(shapes: &mut Vec<Shape>) {
     }
     let old = std::mem::take(shapes);
     let mut lines: Vec<Option<Line>> = old.iter().map(line).collect();
+    if lines.iter().flatten().count() < 2 {
+        *shapes = old;
+        return;
+    }
     // Pieces side by side on one line (in a table, or where a formula comes between) are not whole lines.
     for i in 1..old.len() {
         if let (Geometry::Text { size, .. }, Geometry::Text { .. }) = (&old[i - 1].geometry, &old[i].geometry) {

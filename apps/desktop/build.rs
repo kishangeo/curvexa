@@ -1,9 +1,10 @@
-//! Gives curvexa.exe the Curvexa logo as its Windows file icon, with either
+//! Gives curvexa.exe the Curvexa logo as its Windows file icon and its manifest, with either
 //! toolchain (windres for GNU, rc.exe for MSVC, found by embed-resource).
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 fn main() {
     println!("cargo:rerun-if-changed=curvexa.rc");
+    println!("cargo:rerun-if-changed=curvexa.manifest");
     println!("cargo:rerun-if-changed=../../assets/curvexa.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

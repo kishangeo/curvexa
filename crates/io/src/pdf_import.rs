@@ -14,10 +14,9 @@ use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro_interpret::pattern::Pattern;
 use hayro_interpret::{Function, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, LumaData, MaskType, Paint, SoftMask, StrokeProps, TransformExt, interpret_page};
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Default, Debug)]
 pub struct Report {
@@ -90,15 +89,16 @@ fn ink_look(s: &hayro_interpret::color::ColorSpace, tint: f32) -> Option<[f32; 3
 struct Spots {
     file: Arc<Vec<u8>>,
     /// Name, process stand-in, and the look at full strength and at half.
-    known: Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>>,
-    used: Vec<curvexa_core::Ink>,
+    known: OnceLock<Vec<(String, [f64; 4], [[f32; 3]; 2])>>,
+    /// Numbered by their place in `known`, so that pages read side by side agree.
+    used: Mutex<BTreeMap<u32, curvexa_core::Ink>>,
 }
 
 impl Spots {
     /// The ink of `space` at each of `tints`.
-    fn inks(&mut self, space: &hayro_interpret::color::ColorSpace, tints: &[f64]) -> Option<Vec<Color>> {
+    fn inks(&self, space: &hayro_interpret::color::ColorSpace, tints: &[f64]) -> Option<Vec<Color>> {
         let look = [ink_look(space, 1.0)?, ink_look(space, 0.5)?];
-        let known = self.known.get_or_insert_with(|| file_inks(&self.file).unwrap_or_default());
+        let known = self.known.get_or_init(|| file_inks(&self.file).unwrap_or_default());
         let mut same = known.iter().filter(|k| k.2.iter().flatten().zip(look.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.006));
         let (name, cmyk, _) = same.next()?;
         // Two inks that look alike can't be told apart: better no ink than the wrong plate.
@@ -112,20 +112,19 @@ impl Spots {
         if name == "All" || name == "None" {
             return None;
         }
-        let i = self.used.iter().position(|i| i.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
-            self.used.push(curvexa_core::Ink { id: self.used.len() as u32 + 1, name: name.clone(), cmyk: *cmyk });
-            self.used.len() - 1
-        });
-        Some(tints.iter().map(|&t| self.used[i].at(t)).collect())
+        let id = known.iter().position(|k| k.0.eq_ignore_ascii_case(name))? as u32 + 1;
+        let mut used = self.used.lock().unwrap();
+        let ink = used.entry(id).or_insert_with(|| curvexa_core::Ink { id, name: name.clone(), cmyk: *cmyk });
+        Some(tints.iter().map(|&t| ink.at(t)).collect())
     }
 
-    fn colour(&mut self, c: &hayro_interpret::color::Color) -> Option<Color> {
+    fn colour(&self, c: &hayro_interpret::color::Color) -> Option<Color> {
         let t = c.components().first()?.clamp(0.0, 1.0) as f64;
         self.inks(c.color_space(), &[t])?.pop()
     }
 
     /// Fountain fills made of what one ink looks like, back on that ink.
-    fn shade(&mut self, space: &hayro_interpret::color::ColorSpace, shapes: &mut [Shape]) {
+    fn shade(&self, space: &hayro_interpret::color::ColorSpace, shapes: &mut [Shape]) {
         if ink_look(space, 1.0).is_none() {
             return;
         }
@@ -316,20 +315,45 @@ impl Face {
 #[derive(Default)]
 struct Faces {
     boxes: HashMap<(String, bool, bool, String), (Rect, f64)>,
-    /// Names of fonts nothing here looks like: all their text stays outlines, not only
-    /// the words with a telling letter.
-    unlike: std::collections::HashSet<String>,
+    /// Names of fonts nothing here looks like, seen on this page: all their text from there on
+    /// stays outlines, not only the words with a telling letter.
+    unlike: HashSet<String>,
+    /// The same for the whole file, with the first page that showed it.
+    first: Arc<Mutex<HashMap<String, usize>>>,
+    page: usize,
+    /// Names of fonts found on this page.
+    found: HashSet<String>,
 }
 
 impl Faces {
+    /// Whether an earlier page showed that nothing looks like this font.
+    fn ruled_out(&self, name: &str) -> bool {
+        self.first.lock().unwrap().get(name).is_some_and(|p| *p < self.page)
+    }
+
     /// The installed font these glyphs look the same in.
     fn find(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
-        let db = text::fonts();
         // Subsets are named ABCDEF+Name.
         let name = name.map(|n| n.split_once('+').map_or(n, |x| x.1));
-        if name.is_some_and(|n| self.unlike.contains(n)) {
+        if name.is_some_and(|n| self.unlike.contains(n) || self.ruled_out(n)) {
             return None;
         }
+        let found = self.look(name, glyphs);
+        if let Some(n) = name {
+            if found.is_some() {
+                self.found.insert(n.to_string());
+            } else {
+                self.unlike.insert(n.to_string());
+                let mut first = self.first.lock().unwrap();
+                let p = first.entry(n.to_string()).or_insert(self.page);
+                *p = self.page.min(*p);
+            }
+        }
+        found
+    }
+
+    fn look(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
+        let db = text::fonts();
         let mut all: Vec<Face> = db
             .faces()
             .filter(|f| Some(f.post_script_name.as_str()) == name)
@@ -372,12 +396,19 @@ impl Faces {
             }
         }
         // In thousandths of the letter size.
-        let found = best.filter(|b| b.0 < 25.0).map(|b| b.1);
-        if let (None, Some(n)) = (&found, name) {
-            self.unlike.insert(n.to_string());
-        }
-        found
+        best.filter(|b| b.0 < 25.0).map(|b| b.1)
     }
+}
+
+/// Letters kept as outlines, one object for each word: a page of them one by one is
+/// thousands of objects, and nothing anyone can pick up.
+struct Word {
+    path: BezPath,
+    fill: Color,
+    opacity: f64,
+    /// Where the first letter sits, and where the last one ends, seen from there.
+    place: Affine,
+    end: f64,
 }
 
 #[derive(Default)]
@@ -387,6 +418,9 @@ struct Art {
     /// The line of text under way, and its opacity.
     line: Vec<Line1>,
     see: f64,
+    word: Option<Word>,
+    /// The last word's room, for the next one.
+    room: BezPath,
     faces: Faces,
     report: Report,
     /// How many things were drawn, and the last gradient with where it shows: a mask that
@@ -394,14 +428,14 @@ struct Art {
     drawn: usize,
     grad: Option<(Rect, Grad)>,
     page: Rect,
-    spots: Rc<RefCell<Spots>>,
+    spots: Arc<Spots>,
 }
 
 impl Art {
     /// The colour as the file gives it, spot colours as their inks, and its opacity.
     fn colour(&self, c: &hayro_interpret::color::Color) -> (Color, f64) {
         let (look, a) = colour(c);
-        (self.spots.borrow_mut().colour(c).unwrap_or(look), a)
+        (self.spots.colour(c).unwrap_or(look), a)
     }
 
     /// Adds finished shapes, seen through `mask` and mixed as `mode` says.
@@ -416,8 +450,14 @@ impl Art {
         self.out.extend(v);
     }
 
-    /// The line of text under way becomes an object.
+    /// The line of text or the word under way becomes an object.
     fn flush(&mut self) {
+        if let Some(w) = self.word.take() {
+            self.report.note("words kept as outlines (font not installed)");
+            self.put(vec![art::solid(&w.path, false, w.fill, w.opacity)], None, Blend::Normal);
+            self.room = w.path;
+            self.room.truncate(0);
+        }
         let mut line = std::mem::take(&mut self.line);
         while line.last().is_some_and(|l| l.words.trim().is_empty()) {
             line.pop();
@@ -629,7 +669,7 @@ impl Art {
                         let seen = Rect::new(seen.x0 - past(seen.x0 <= page.x0), seen.y0 - past(seen.y0 <= page.y0), seen.x1 + past(seen.x1 >= page.x1), seen.y1 + past(seen.y1 >= page.y1));
                         self.grad = Some((seen, g.clone()));
                         let mut v = g.paint(&path, even_odd);
-                        self.spots.borrow_mut().shade(&p.shading.color_space, &mut v);
+                        self.spots.shade(&p.shading.color_space, &mut v);
                         v
                     }
                     // A mesh, or colours along no simple line: a picture of it.
@@ -839,14 +879,37 @@ impl<'a> Device<'a> for Art {
             return;
         }
         let mut path = BezPath::new();
+        // Where the first and the last letter sit, and how wide the last one is.
+        let mut ends: Option<(Affine, Affine, f64)> = None;
         for g in run.glyphs() {
             match &**g {
-                Glyph::Outline(o) => path.extend(props.transform * g.transform() * o.outline()),
+                Glyph::Outline(o) => {
+                    let place = props.transform * g.transform();
+                    path.extend(place * o.outline());
+                    ends = Some((ends.map_or(place, |e| e.0), place, o.advance_width().unwrap_or(500.0) as f64));
+                }
                 Glyph::Type3(t) => t.interpret(self, props.transform, g.transform(), &props.paint),
             }
         }
-        if !path.elements().is_empty() {
-            self.report.note("pieces of text kept as outlines (font not installed)");
+        if path.elements().is_empty() {
+            return;
+        }
+        if let (Some((from, last, wide)), DrawMode::Fill(FillRule::NonZero), Paint::Color(c), None, BlendMode::Normal) = (ends.filter(|e| e.0.determinant().abs() > 1e-12), mode, &props.paint, &props.soft_mask, props.blend_mode) {
+            let (fill, opacity) = self.colour(c);
+            let goes_on = self.word.as_ref().is_some_and(|w| {
+                let [a, b, c, d, x, y] = (w.place.inverse() * from).as_coeffs();
+                w.fill == fill && w.opacity == opacity && (a - 1.0).abs() < 0.01 && b.abs() < 0.01 && c.abs() < 0.01 && (d - 1.0).abs() < 0.01 && y.abs() < 20.0 && (-150.0..120.0).contains(&(x - w.end))
+            });
+            if !goes_on {
+                self.flush();
+                self.word = Some(Word { path: std::mem::take(&mut self.room), fill, opacity, place: from, end: 0.0 });
+            }
+            let w = self.word.as_mut().unwrap();
+            w.path.extend(path);
+            let [scale, .., x, _] = (w.place.inverse() * last).as_coeffs();
+            w.end = x + wide * scale;
+        } else {
+            self.report.note("words kept as outlines (font not installed)");
             self.draw(path, props.transform.determinant().abs().sqrt(), &props, mode);
         }
     }
@@ -902,30 +965,73 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     let mut doc = Document::default();
     doc.pages.clear();
     doc.next_id = 1;
-    let cache = InterpreterCache::new();
-    let mut art = Art { spots: Rc::new(RefCell::new(Spots { file, ..Default::default() })), ..Default::default() };
-    for page in pdf.pages().iter() {
-        let (w, h) = page.render_dimensions();
-        let (w, h) = (w as f64, h as f64);
-        let mut cx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0.0, 0.0, w, h), &cache, pdf.xref(), InterpreterSettings::default());
-        art.page = Rect::new(0.0, 0.0, w, h);
-        interpret_page(page, &mut cx, &mut art);
-        art.close();
-        art.report.pages += 1;
-        let mut layer = Layer::new("Layer 1");
-        layer.shapes = std::mem::take(&mut art.out);
-        doc.pages.push(Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() });
+    let spots = Arc::new(Spots { file, ..Default::default() });
+    let mut report = Report::default();
+    // Several pages at a time. One read before an earlier page ruled out one of its fonts is read
+    // again, so that a file always reads the same, as if page by page.
+    let pages: Vec<_> = pdf.pages().iter().map(|p| (p, Mutex::new(None::<Read>))).collect();
+    let first = Arc::new(Mutex::new(HashMap::new()));
+    for again in [false, true] {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let cache = InterpreterCache::new();
+            let mut art = Art { spots: spots.clone(), ..Default::default() };
+            art.faces.first = first.clone();
+            loop {
+                art.faces.page = next.fetch_add(1, Ordering::Relaxed);
+                let Some((page, done)) = pages.get(art.faces.page) else { break };
+                let mut done = done.lock().unwrap();
+                if !again || done.as_ref().is_some_and(|r| r.found.iter().any(|n| art.faces.ruled_out(n))) {
+                    *done = Some(one_page(&pdf, page, &cache, &mut art));
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..std::thread::available_parallelism().map_or(1, |n| n.get().min(8)).min(pages.len()) {
+                // Without another thread, those there are do all of it.
+                let _ = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work);
+            }
+            work();
+        });
     }
-    doc.inks = std::mem::take(&mut art.spots.borrow_mut().used);
+    for r in pages.into_iter().filter_map(|p| p.1.into_inner().unwrap()) {
+        report.pages += 1;
+        doc.pages.push(r.page);
+        for (what, n) in r.skipped {
+            *report.skipped.entry(what).or_default() += n;
+        }
+    }
+    doc.inks = std::mem::take(&mut *spots.used.lock().unwrap()).into_values().collect();
     crate::paragraphs::on_pages(&mut doc.pages);
     for l in doc.pages.iter_mut().flat_map(|p| &mut p.layers) {
-        art.report.objects += l.shapes.len();
+        report.objects += l.shapes.len();
         art::number(&mut l.shapes, &mut doc.next_id);
     }
     if doc.pages.is_empty() {
         return Err("the PDF has no pages".into());
     }
-    Ok((doc, art.report))
+    Ok((doc, report))
+}
+
+/// A page read: what could not be, and the fonts found for its text.
+struct Read {
+    page: Page,
+    skipped: BTreeMap<String, usize>,
+    found: HashSet<String>,
+}
+
+fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Page<'a>, cache: &InterpreterCache<'a>, art: &mut Art) -> Read {
+    art.faces.unlike.clear();
+    let (w, h) = page.render_dimensions();
+    let (w, h) = (w as f64, h as f64);
+    let mut cx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0.0, 0.0, w, h), cache, pdf.xref(), InterpreterSettings::default());
+    art.page = Rect::new(0.0, 0.0, w, h);
+    interpret_page(page, &mut cx, art);
+    art.close();
+    let mut layer = Layer::new("Layer 1");
+    layer.shapes = std::mem::take(&mut art.out);
+    let page = Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() };
+    Read { page, skipped: std::mem::take(&mut art.report.skipped), found: std::mem::take(&mut art.faces.found) }
 }
 
 #[cfg(test)]
@@ -950,6 +1056,42 @@ mod tests {
             assert!((got.x0 - want.x0).abs() < 0.1 && (got.x1 - want.x1).abs() < 0.1, "{marker} {got:?} {want:?}");
         }
         assert!(list_marker("\u{2022}") && list_marker("b)") && !list_marker("Fig.") && !list_marker("The") && !list_marker("I"));
+    }
+
+    #[test]
+    fn words_in_missing_fonts_stay_whole_on_every_page() {
+        // Impact looks like none of the stand-ins for standard fonts.
+        if !text::families().iter().any(|f| f == "Impact") {
+            return;
+        }
+        // More pages than threads, each with its text at a height of its own.
+        let mut doc = curvexa_core::Document::new(300.0, 200.0);
+        let page = doc.pages[0].clone();
+        doc.pages = (0..20).map(|_| page.clone()).collect();
+        for (n, page) in doc.pages.iter_mut().enumerate() {
+            let mut s = Shape::new(Geometry::Text { text: "Seven words".into(), font: "Impact".into(), size: 20.0, spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() }, Affine::translate((50.0, 40.0 + 5.0 * n as f64)));
+            (s.id, s.stroke, s.fill) = (n as u64 + 1, None, Fill::Solid(Color::BLACK));
+            page.layers[0].shapes.push(s);
+        }
+        let mut pdf = lopdf::Document::load_mem(&crate::to_pdf_with(&doc, &crate::press::PressOptions { text_as_fonts: true, ..Default::default() })).unwrap();
+        for o in pdf.objects.values_mut() {
+            let Ok(d) = o.as_dict_mut() else { continue };
+            for key in ["BaseFont", "FontName"] {
+                if d.has(key.as_bytes()) {
+                    d.set(key, lopdf::Object::Name(b"NoSuchFontAnywhere".to_vec()));
+                }
+            }
+        }
+        let mut bytes = vec![];
+        pdf.save_to(&mut bytes).unwrap();
+        let (back, _) = import(&bytes).unwrap();
+        assert_eq!(back.pages.len(), 20);
+        for (was, is) in doc.pages.iter().zip(&back.pages) {
+            let shapes: Vec<_> = is.layers.iter().flat_map(|l| &l.shapes).collect();
+            assert!(shapes.len() == 2 && shapes.iter().all(|s| matches!(s.geometry, Geometry::Path(_))), "{:?}", shapes.iter().map(|s| &s.geometry).collect::<Vec<_>>());
+            let (want, got) = (was.layers[0].shapes[0].bbox(), shapes[0].bbox().union(shapes[1].bbox()));
+            assert!((want.x0 - got.x0).abs() < 0.1 && (want.x1 - got.x1).abs() < 0.1 && (want.y1 - got.y1).abs() < 0.1, "{want:?} {got:?}");
+        }
     }
 
     #[test]
