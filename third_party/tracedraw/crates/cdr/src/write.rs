@@ -2902,6 +2902,8 @@ struct TextFormat {
     align: usize,
     /// Curvexa's patch: the line spacing, in millionths of the character height.
     leading: u32,
+    /// Curvexa's patch: the room between letters and words, in millionths of a space.
+    spacing: [i32; 2],
     /// Curvexa's patch: what a paragraph of a frame sets besides.
     frame: Option<FrameFormat>,
 }
@@ -3048,7 +3050,7 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     t.u32(1 + uses.formats.len() as u32);
     let own = uses.formats.iter().map(|f| {
         let line = f.leading as i32;
-        (line, f.frame.as_ref().map_or([0, 1_000_000, line, 0, 600_000, 3_000_000], |p| p.spacing))
+        (line, f.frame.as_ref().map_or([f.spacing[0], f.spacing[1], line, 0, 600_000, 3_000_000], |p| p.spacing))
     });
     let usual = (1_000_000, [0, 1_000_000, 1_000_000, 0, 600_000, 3_000_000]);
     for (entry, (line, own)) in std::iter::once((interval, usual)).chain(format_intervals.iter().copied().zip(own)) {
@@ -4243,11 +4245,12 @@ fn full_text_style(
     tabs: &[tracedraw_core::TabStop],
     tech: &fonts::FaceTech,
     frame_text: Option<&tracedraw_core::ParagraphFormat>,
+    spacing: Option<&tracedraw_core::ParagraphFormat>,
 ) -> String {
     // Curvexa's patch: a frame's paragraph with its indents, bullet, drop cap and spacing.
     let own = frame_text.map(|f| frame_members(f, sp.map_or(12.0, |s| s.size_pt)));
     let factor = |pct: f64| (pct * 10_000.0).round() as i64;
-    let (chars, words) = frame_text.map_or((0, 1_000_000), |f| (factor(f.char_spacing_pct), factor(f.word_spacing_pct)));
+    let (chars, words) = spacing.map_or((0, 1_000_000), |f| (factor(f.char_spacing_pct), factor(f.word_spacing_pct)));
     let (min_word, max_word) = frame_text.and_then(|f| f.word_range_pct).map_or((600_000, 3_000_000), |(a, b)| (factor(a), factor(b)));
     let line = (leading * 1_000_000.0).round() as i64;
     let before = frame_text.and_then(|f| f.space_before_pct).map_or(line, factor);
@@ -7359,6 +7362,7 @@ impl<'a> Writer<'a> {
                 flags: style_flags(sp),
                 fill: w.fill_id(sp.fill.as_ref().unwrap_or(fill)),
                 align: align_index,
+                spacing: formats.get(pi).map_or([0, 1_000_000], |f| [f.char_spacing_pct, f.word_spacing_pct].map(|pct| (pct * 10_000.0).round() as i32)),
                 leading: (formats.get(pi).map_or(1.0, |f| line_spacing_factor(f, sp.size_pt)) * 1e6).round() as u32,
                 frame: None,
             };
@@ -7686,6 +7690,7 @@ impl<'a> Writer<'a> {
                 tabs,
                 &self.tech,
                 format.filter(|_| frame.is_some()),
+                format,
             );
             t.u32(if frame.is_some() { frame_style(v, align) } else { style_for(align) }).zeros(1);
             if frame.is_none() {

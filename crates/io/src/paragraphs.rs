@@ -2,7 +2,7 @@
 //! they stand become one paragraph text. Where they would not, they stay as they are.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use curvexa_core::text::{self, Align, HYPHEN_BREAK, Para, SOFT_BREAK, TextSpan};
+use curvexa_core::text::{self, Align, LINE_ENDS, Para, TextSpan};
 use curvexa_core::{Geometry, Page, Shape};
 use kurbo::{Affine, Point};
 
@@ -154,7 +154,7 @@ pub(crate) fn one_frame(parts: &[Shape]) -> Option<Shape> {
         if i > 0 {
             gaps.push(at.y - down);
         }
-        down = at.y + step * lines.matches([SOFT_BREAK, HYPHEN_BREAK, '\n']).count() as f64;
+        down = at.y + step * lines.matches(LINE_ENDS).count() as f64;
         widths.extend(wrap);
         set.push(lines);
     }
@@ -193,6 +193,53 @@ pub(crate) fn one_frame(parts: &[Shape]) -> Option<Shape> {
     })
 }
 
+/// A text as single lines (and their parts before and after tabs and objects), each a text of its own that stands
+/// where it did; None where that would not look the same.
+pub(crate) fn lines(s: &Shape) -> Option<Vec<Shape>> {
+    let (runs, font, size, align, para) = s.geometry.text_runs()?;
+    if para.on_path.is_some() || para.list.is_some() || para.drop_cap > 1 || para.max_lines > 0 {
+        return None;
+    }
+    let all: Vec<char> = text::plain(&runs).chars().collect();
+    let carets = text::carets_para(&runs, font, size, para.line_height(size), align, &para);
+    let places = para.places(1 + all.iter().filter(|c| LINE_ENDS.contains(c)).count(), para.line_height(size), size);
+    let mut out = vec![];
+    let mut from = 0;
+    for i in 0..=all.len() {
+        let ends = all.get(i).is_none_or(|c| LINE_ENDS.contains(c) || matches!(*c, '\t' | text::GAP_JUMP));
+        if !ends {
+            continue;
+        }
+        let mut part: Vec<TextSpan> = text::slice(&runs, from..i);
+        part.iter_mut().for_each(|r| (r.align, r.apart) = (None, None));
+        let words = text::plain(&part);
+        let ((x, line), end) = (carets[from], carets[i].0);
+        from = i + 1;
+        if words.trim().is_empty() {
+            continue;
+        }
+        if let Some(dash) = all.get(i).and_then(|c| text::end_dash(*c)) {
+            part.last_mut()?.text.push(dash);
+        }
+        let bare = Para { char_spacing: para.char_spacing, features: para.features.clone(), ..Default::default() };
+        let own = text::carets_para(&part, font, size, size, Align::Left, &bare).last()?.0;
+        let spaces = words.matches(' ').count() as f64;
+        let word_spacing = if spaces > 0.0 && (end - x - own).abs() > 1e-6 * size { (end - x - own) / spaces } else { 0.0 };
+        // Letters spread too, where the spaces have no room left to.
+        if (x + own + word_spacing * spaces - end).abs() > 0.05 * size {
+            return None;
+        }
+        part.iter_mut().for_each(|r| r.text = r.text.replace('\u{AD}', ""));
+        let mut l = s.clone();
+        let plain = matches!(part.as_slice(), [r] if text::is_unstyled(r));
+        l.geometry = Geometry::Text { text: text::plain(&part), font: font.into(), size, spans: if plain { vec![] } else { part }, align: Align::Left, wrap: None, para: Para { word_spacing, ..bare } };
+        l.transform = s.transform * Affine::translate((x, places[line].1));
+        l.path_cache = Default::default();
+        out.push(l);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Adds a run, to the one before it if they look the same.
 fn push(spans: &mut Vec<TextSpan>, s: &TextSpan) {
     match spans.last_mut() {
@@ -228,7 +275,7 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
             if before.next() == Some('-') && before.next().is_some_and(char::is_alphabetic) && l.words.starts_with(char::is_lowercase) {
                 last.text.pop();
                 last.text.push('\u{AD}');
-            } else if !last.text.ends_with(['\u{2010}', '\u{2013}', '\u{2014}']) {
+            } else if !last.text.ends_with(['\u{2010}', '\u{2013}', '\u{2014}']) || last.text.chars().rev().nth(1) == Some(' ') {
                 last.text.push(' ');
             }
         }
@@ -248,8 +295,9 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     let spacing = lines.iter().zip(&own).map(|(l, s)| s * l.words.matches(' ').count() as f64).sum::<f64>() / gaps;
     let spacing = if spacing.abs() < 0.002 * size { 0.0 } else { spacing };
     let step = at[n - 1].y - at[0].y;
-    let make = |align: Align, width: f64, word_spacing: f64, min_space: f64| -> Option<Shape> {
+    let make = |align: Align, width: f64, word_spacing: f64, min_space: f64, keep: bool| -> Option<Shape> {
         let para = Para { word_spacing, min_space, squeeze_as_needed: min_space > 0.0, char_spacing: para.char_spacing, line_spacing: step / (n - 1) as f64 / size, indent_first: if (at[0].x - left).abs() < 0.03 * size { 0.0 } else { at[0].x - left }, ..Default::default() };
+        let para = if keep { text::keep_lines(&spans, font, size, width, &para, align, &breaks(&words, lines)?) } else { para };
         let plain = matches!(spans.as_slice(), [s] if text::is_unstyled(s));
         let g = Geometry::Text { text: words.clone(), font: font.clone(), size, spans: if plain { vec![] } else { spans.clone() }, align, wrap: Some(width), para };
         // The same lines, ending where they did.
@@ -258,15 +306,16 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
         let carets = text::carets_para(&runs, font, size, laid.line_height(size), align, &laid);
         let mut start = 0;
         let mut i = 0;
-        for l in set.split_inclusive([SOFT_BREAK, HYPHEN_BREAK, '\n']) {
-            let shown = l.trim_end_matches([SOFT_BREAK, HYPHEN_BREAK, '\n', ' ']);
-            let cut = l.ends_with(HYPHEN_BREAK);
+        for l in set.split_inclusive(LINE_ENDS) {
+            let shown = l.trim_end_matches(|c| c == ' ' || LINE_ENDS.contains(&c));
+            // What shows a hyphen or dash at the end.
+            let cut = l.chars().last().and_then(text::end_dash);
             let want = lines.get(i)?.words.trim_end();
-            if shown != if cut { want.strip_suffix('-')? } else { want } {
+            if shown != cut.map_or(Some(want), |c| want.strip_suffix(c))? {
                 return None;
             }
             // A hyphen comes after the last letter's caret.
-            if !cut && (carets.get(start + shown.chars().count())?.0 - ends[i]).abs() > 0.2 * size {
+            if cut.is_none() && (carets.get(start + shown.chars().count())?.0 - ends[i]).abs() > 0.2 * size {
                 return None;
             }
             start += l.chars().count();
@@ -282,9 +331,12 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
         // Spaces squeezed to get another word in: as far as in the tightest line.
         let bare = Para { char_spacing: para.char_spacing, ..Default::default() };
         let space = text::carets_para(&[TextSpan { text: " ".into(), ..Default::default() }], font, size, size, Align::Left, &bare).last().map_or(0.0, |c| c.0);
-        let least = 1.0 + own[..n - 1].iter().copied().fold(0.0, f64::min) / space.max(0.01 * size);
+        // The last line keeps its own spaces, which the page may have wider than the font.
+        let last = if lines[n - 1].words.contains(' ') && own[n - 1].abs() > 0.002 * size { own[n - 1].clamp(-0.5 * space, 0.5 * size) } else { 0.0 };
+        let least = (space + own[..n - 1].iter().copied().fold(last, f64::min)) / (space + last).max(0.01 * size);
         let least = if least > 0.995 { 0.0 } else { (least - 0.01).max(0.3) };
-        if let Some(s) = make(Align::Justify, widest, 0.0, least) {
+        // Or lines chosen over the whole paragraph, which filling them one by one does not give: they are kept.
+        if let Some(s) = make(Align::Justify, widest, last, least, false).or_else(|| make(Align::Justify, widest, last, least, true)) {
             return Some(s);
         }
     }
@@ -293,7 +345,21 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     if off || room < widest_all - 0.4 * size {
         return None;
     }
-    make(Align::Left, ragged, spacing, 0.0)
+    make(Align::Left, ragged, spacing, 0.0, false)
+}
+
+/// The joined `words` with their line ends where `lines` have them.
+fn breaks(words: &str, lines: &[&Line]) -> Option<String> {
+    let mut out: Vec<char> = words.chars().collect();
+    let mut at = 0;
+    for l in &lines[..lines.len() - 1] {
+        at += l.words.chars().count();
+        // Past the line: its space, or its last letter was the hyphen or dash.
+        let i = if out.get(at) == Some(&' ') { at } else { at - 1 };
+        out[i] = text::break_at(out[i])?;
+        at = i + 1;
+    }
+    Some(out.into_iter().collect())
 }
 
 /// The room between words each line has beyond its font's own.
@@ -312,6 +378,32 @@ fn spacings(lines: &[&Line], font: &str, size: f64, para: &Para) -> Vec<f64> {
 mod tests {
     use super::*;
     use curvexa_core::{Color, Document, Fill};
+
+    /// Lines chosen over the whole paragraph are kept, and each stands where it did as a text of its own.
+    #[test]
+    fn chosen_lines_are_kept() {
+        let words = "Shock metamorphism of ordinary chondrites leaves melt veins in which the minerals of the lower mantle of the Earth are found, and these tell how hard the parent bodies hit each other long ago.";
+        let run = [TextSpan { text: words.into(), ..Default::default() }];
+        let set = |para: &Para| text::plain(&text::wrap_aligned(&run, "Arial", 10.0, 260.0, para, Align::Justify));
+        let own = set(&Para::default());
+        let Some(end) = own.find(text::SOFT_BREAK) else { return }; // no such font here
+        // The first line could hold a word more.
+        let sooner = own[..end].rfind(' ').unwrap();
+        let mut chosen = own.replacen(text::SOFT_BREAK, " ", 1);
+        chosen.replace_range(sooner..sooner + 1, &text::SOFT_BREAK.to_string());
+        let para = text::keep_lines(&run, "Arial", 10.0, 260.0, &Para::default(), Align::Justify, &chosen);
+        let mut s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align: Align::Justify, wrap: Some(260.0), para }, Affine::translate((40.0, 50.0)));
+        (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+        let near = |a: kurbo::Rect, b: kurbo::Rect| (a.x0 - b.x0).abs() + (a.y0 - b.y0).abs() + (a.x1 - b.x1).abs() + (a.y1 - b.y1).abs() < 1.0;
+        let mut single = lines(&s).unwrap();
+        assert_eq!(single.len(), chosen.split(text::SOFT_BREAK).count());
+        assert!(near(single.iter().map(Shape::bbox).reduce(|a, b| a.union(b)).unwrap(), s.bbox()));
+        join(&mut single);
+        let [Shape { geometry: g @ Geometry::Text { text: t, .. }, .. }] = single.as_slice() else { panic!("{single:?}") };
+        assert_eq!(t, words);
+        assert_eq!(text::plain(&g.text_runs().unwrap().0), chosen);
+        assert!(near(single[0].bbox(), s.bbox()));
+    }
 
     /// The lines of a paragraph come back from a PDF as one text that wraps as it did; others stay apart.
     #[test]

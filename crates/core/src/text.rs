@@ -372,9 +372,22 @@ pub struct Para {
     /// stretch as far as it takes (as page layout programs set justified text; paragraphs out of PDFs have it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub squeeze_as_needed: bool,
+    /// Line ends to keep, for paragraphs whose program chose them over the whole paragraph (see [`Kept`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
     /// Room above each line besides the line spacing (filled in when laid out).
     #[serde(skip)]
     pub steps: Vec<f64>,
+}
+
+/// The line ends a paragraph text came with: they hold until its words, their look or the frame change,
+/// and then the lines are broken anew.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    /// The characters (spaces and hyphens) lines end at.
+    pub ends: Vec<usize>,
+    /// How many times the width of the frame its words are long.
+    pub long: f64,
 }
 
 /// Bullets or numbers standing out to the left of their paragraphs.
@@ -518,7 +531,7 @@ impl Para {
         self.steps.clear();
         if self.space_after != 0.0 || spans.iter().any(|s| s.apart.is_some()) {
             let own = by_line(spans, |s| s.apart);
-            let breaks = spans.iter().flat_map(|s| s.text.chars()).filter(|c| matches!(*c, '\n' | HYPHEN_BREAK | SOFT_BREAK));
+            let breaks = spans.iter().flat_map(|s| s.text.chars()).filter(|c| LINE_ENDS.contains(c));
             self.steps = std::iter::once(0.0).chain(breaks.zip(own.iter().skip(1)).map(|(c, &own)| self.step(own, c == '\n', size))).collect();
         }
         self
@@ -704,6 +717,34 @@ pub const HYPHEN_BREAK: char = '\u{2028}';
 /// space that became the end of a line.
 pub const SOFT_BREAK: char = '\u{0085}';
 
+/// Line breaks after an em dash and an en dash, which show at the end of the line.
+const EM_BREAK: char = '\u{FDD1}';
+const EN_BREAK: char = '\u{FDD2}';
+
+/// Everything that ends a line of a wrapped text; all but the first are breaks [`wrap`] made.
+pub const LINE_ENDS: [char; 5] = ['\n', HYPHEN_BREAK, SOFT_BREAK, EM_BREAK, EN_BREAK];
+
+/// The dash a line break shows at the end of its line.
+pub fn end_dash(c: char) -> Option<char> {
+    match c {
+        HYPHEN_BREAK => Some('-'),
+        EM_BREAK => Some('\u{2014}'),
+        EN_BREAK => Some('\u{2013}'),
+        _ => None,
+    }
+}
+
+/// The line break in place of `c`, where a line can end at it.
+pub fn break_at(c: char) -> Option<char> {
+    match c {
+        ' ' => Some(SOFT_BREAK),
+        '-' | '\u{AD}' => Some(HYPHEN_BREAK),
+        '\u{2014}' => Some(EM_BREAK),
+        '\u{2013}' => Some(EN_BREAK),
+        _ => None,
+    }
+}
+
 /// A space [`wrap`] turned into a jump over an object the line straddles
 /// (text continues on the same line, past the object).
 pub const GAP_JUMP: char = '\u{E0A0}';
@@ -805,7 +846,7 @@ fn by_line<T: Copy + Default>(spans: &[TextSpan], of: impl Fn(&TextSpan) -> T) -
             out.push(v);
         }
         fresh = ch == '\n';
-        if matches!(ch, HYPHEN_BREAK | SOFT_BREAK) {
+        if ch != '\n' && LINE_ENDS.contains(&ch) {
             out.push(out.last().copied().unwrap_or_default());
         }
     }
@@ -906,7 +947,7 @@ fn with_borrowed(spans: &[TextSpan], font: &str) -> Option<(Vec<TextSpan>, Vec<u
 /// The family to take `c` from if `family` has no such character and another has.
 fn borrowed(family: &str, bold: bool, italic: bool, c: char) -> Option<String> {
     // Ones not drawn, and those that mean something else in every font.
-    if c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c as u32, 0xAD | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xE000..=0xF8FF | 0xFEFF) {
+    if c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c as u32, 0xAD | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xE000..=0xF8FF | 0xFDD0..=0xFDEF | 0xFEFF) {
         return None;
     }
     type Known = std::collections::HashMap<(String, bool, bool, char), Option<String>>;
@@ -960,7 +1001,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
     // Lines beside a drop cap start after it (set once the cap is shaped).
     let mut indent: Option<f64> = None;
     let cap_lines = if origin.len() > n_out { para.drop_cap as usize } else { 0 };
-    let lines = 1 + spans.iter().flat_map(|s| s.text.chars()).filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
+    let lines = 1 + spans.iter().flat_map(|s| s.text.chars()).filter(|c| LINE_ENDS.contains(c)).count();
     let places = para.places(lines, line_height, size);
     let rooms: Vec<Room> = places.iter().map(|&p| para.room_at(p, size).unwrap_or_default()).collect();
     // Where a line starts: past a drop cap beside it, the left indent, and the first-line indent in a new paragraph.
@@ -1021,8 +1062,8 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                     }
                 }
             };
-            let seps: Vec<char> = span.text.chars().filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).collect();
-            for (i, piece) in span.text.split(['\n', HYPHEN_BREAK, SOFT_BREAK]).enumerate() {
+            let seps: Vec<char> = span.text.chars().filter(|c| LINE_ENDS.contains(c)).collect();
+            for (i, piece) in span.text.split(LINE_ENDS).enumerate() {
                 if i > 0 {
                     carets.push((x, line)); // before the line break
                     line += 1;
@@ -1049,8 +1090,9 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                 let mut path = BezPath::new();
                 let mut buf = rustybuzz::UnicodeBuffer::new();
                 piece.char_indices().for_each(|(i, ch)| buf.add(symbol_char(ch, face).0, i as u32));
-                if seps.get(i) == Some(&HYPHEN_BREAK) {
-                    buf.add('-', piece.len() as u32);
+                let dash = seps.get(i).and_then(|&c| end_dash(c));
+                if let Some(c) = dash {
+                    buf.add(c, piece.len() as u32);
                 }
                 let glyphs = rustybuzz::shape(face, &features, buf);
                 let baseline = line as f64 * line_height - raise - span.shift;
@@ -1059,9 +1101,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                 clusters.sort_unstable();
                 let mut said: std::collections::HashSet<usize> = Default::default();
                 let mut shown = piece.to_string();
-                if seps.get(i) == Some(&HYPHEN_BREAK) {
-                    shown.push('-');
-                }
+                shown.extend(dash);
                 for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
                     glyph_x.push((info.cluster as usize, x));
                     // A tab jumps to the next tab stop.
@@ -1109,7 +1149,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                     x += pos.x_advance as f64 * scale * (1.0 + span.hscale) + span.tracking * glyph_size + para.char_spacing;
                     if piece.get(info.cluster as usize..).is_some_and(|r| r.starts_with(' ')) {
                         x += para.word_spacing + stretch.map_or(0.0, |s| s[line].0);
-                    } else if piece.get(info.cluster as usize..).and_then(|r| r.chars().nth(1)).is_some_and(|c| !c.is_whitespace() && !matches!(c, HYPHEN_BREAK | SOFT_BREAK)) {
+                    } else if piece.get(info.cluster as usize..).and_then(|r| r.chars().nth(1)).is_some_and(|c| !c.is_whitespace() && !LINE_ENDS.contains(&c)) {
                         // Between the letters inside a word.
                         x += stretch.map_or(0.0, |s| s[line].1);
                     }
@@ -1134,7 +1174,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
             // No usable font: the characters take no room but still get carets.
             for ch in span.text.chars() {
                 carets.push((x, line));
-                if ch == '\n' || ch == HYPHEN_BREAK || ch == SOFT_BREAK {
+                if LINE_ENDS.contains(&ch) {
                     line += 1;
                     x = line_x(line, indent, ch == '\n');
                     widths.push(0.0);
@@ -1154,11 +1194,11 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
         // Room left once the spaces are as wide as they get.
         let mut left = vec![0.0; lines];
         let mut at = 0;
-        for (l, words) in text.split_inclusive(['\n', HYPHEN_BREAK, SOFT_BREAK]).enumerate() {
+        for (l, words) in text.split_inclusive(LINE_ENDS).enumerate() {
             let gaps = words.chars().filter(|&c| c == ' ').count();
             let room = rooms[l].0.1 - own[l].map_or(para.indent_right, |a| a.indent_right) - widths[l];
             // Not a paragraph's last line, nor one that jumps an object.
-            let full = aligns[l] == Align::Justify && words.ends_with([HYPHEN_BREAK, SOFT_BREAK]) && gaps > 0 && !jumped.contains_key(&l);
+            let full = aligns[l] == Align::Justify && !words.ends_with('\n') && words.ends_with(LINE_ENDS) && gaps > 0 && !jumped.contains_key(&l);
             // Squeezed as far as it goes: filled lines hold no more than fits, last ones stay so.
             // Measured in CorelDRAW 2018, whose widest space is 300 %: they stretch to 150 % past the narrowest.
             let spaces = words.chars().enumerate().filter(|c| c.1 == ' ').map(|(i, _)| carets[at + i + 1].0 - carets[at + i].0).sum::<f64>();
@@ -1194,7 +1234,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
                 if letters > 0.5 {
                     e.1 = left[l] / letters;
                 } else {
-                    e.0 += left[l] / text.split(['\n', HYPHEN_BREAK, SOFT_BREAK]).nth(l).map_or(1, |w| w.matches(' ').count().max(1)) as f64;
+                    e.0 += left[l] / text.split(LINE_ENDS).nth(l).map_or(1, |w| w.matches(' ').count().max(1)) as f64;
                 }
             }
         }
@@ -1513,6 +1553,23 @@ mod tests {
     }
 
     #[test]
+    fn lines_end_after_dashes() {
+        let w = |t: &str| super::width(t, "Arial", 10.0);
+        if w("a") == 0.0 {
+            return; // no such font here
+        }
+        let set = |t: &str, width: f64| plain(&wrap(&[run(t)], "Arial", 10.0, width));
+        assert_eq!(set("minerals\u{2014}Kretz used", w("minerals\u{2014}Kr")), "minerals\u{FDD1}Kretz used");
+        assert_eq!(set("the years 1990\u{2013}2000", w("the years 1990\u{2013}20")), "the years 1990\u{FDD2}2000");
+        // Not where the dash itself, or an optional hyphen, would stick out.
+        assert_eq!(set("the minerals\u{2014}Kretz", w("the minerals") + 1.0), "the\u{0085}minerals\u{FDD1}Kretz");
+        assert_eq!(set("the min\u{AD}erals", w("the min") + 1.0), "the\u{0085}min\u{2028}erals");
+        // The dash is still there, and as wide.
+        let whole = |t: &str| glyphs_para(&[run(t)], "Arial", 10.0, 12.0, Align::Left, &Para::default()).iter().map(|g| g.text.clone()).collect::<String>();
+        assert_eq!(whole("minerals\u{FDD1}Kretz"), "minerals\u{2014}Kretz");
+    }
+
+    #[test]
     fn spacing_indents_and_features() {
         let spans = [run("ab cd\nef")];
         let plain = carets(&spans, "Arial", 10.0, 12.0, Align::Left);
@@ -1651,6 +1708,27 @@ mod tests {
     }
 
     #[test]
+    fn kept_lines_hold_until_the_text_changes() {
+        let words = "The minerals of the lower mantle of the Earth are found in the melt veins of these stones.";
+        let set = |t: &str, w: f64, para: &Para| plain(&wrap_aligned(&[run(t)], "Arial", 10.0, w, para, Align::Justify));
+        let own = set(words, 200.0, &Para::default());
+        if !own.contains(SOFT_BREAK) {
+            return; // no such font here
+        }
+        // The first line ends a word sooner than it need.
+        let at = own[..own.find(SOFT_BREAK).unwrap()].rfind(' ').unwrap();
+        let mut other = own.replace(SOFT_BREAK, " ");
+        other.replace_range(at..at + 1, &SOFT_BREAK.to_string());
+        let para = keep_lines(&[run(words)], "Arial", 10.0, 200.0, &Para::default(), Align::Justify, &other);
+        assert_eq!(set(words, 200.0, &para), other);
+        let again: Para = serde_json::from_str(&serde_json::to_string(&para).unwrap()).unwrap();
+        assert_eq!(set(words, 200.0, &again), other);
+        // Another width or other words: as ever.
+        assert_eq!(set(words, 180.0, &para), set(words, 180.0, &Para::default()));
+        assert_eq!(set(&words[4..], 200.0, &para), set(&words[4..], 200.0, &Para::default()));
+    }
+
+    #[test]
     fn lists_hang_and_paragraphs_part() {
         let para = Para { frame_width: 100.0, space_after: 6.0, list: Some(List { numbers: 1, start: 9, indent: 20.0, ..Default::default() }), ..Default::default() };
         let w = wrap_para(&[run("one two three four five six seven\n\nlast")], "Arial", 10.0, 100.0, &para);
@@ -1756,7 +1834,7 @@ pub fn wrap_aligned(spans: &[TextSpan], font: &str, size: f64, width: f64, para:
     let mut tall = if even { line_h } else { frame.column_height(1, line_h, size) };
     for _ in 0..20 {
         let out = wrap_rows(spans, font, size, &frame, tall, align);
-        let lines = 1 + plain(&out).chars().filter(|&c| c == '\n' || c == HYPHEN_BREAK || c == SOFT_BREAK).count();
+        let lines = 1 + plain(&out).chars().filter(|c| LINE_ENDS.contains(c)).count();
         let want = if even { frame.clone().with_steps(&out, size).column_height(lines, line_h, size) } else { tall };
         if want == tall {
             return out;
@@ -1764,6 +1842,48 @@ pub fn wrap_aligned(spans: &[TextSpan], font: &str, size: f64, width: f64, para:
         tall = want;
     }
     wrap_rows(spans, font, size, &frame, tall, align)
+}
+
+/// `spans` with the lines ending at the characters `ends`.
+fn broken(spans: &[TextSpan], chars: &[char], ends: &[usize]) -> Vec<TextSpan> {
+    ends.iter().fold(spans.to_vec(), |v, &i| replace(&v, i..i + 1, &break_at(chars[i]).unwrap_or(chars[i]).to_string()))
+}
+
+/// `para` for a text to keep the line ends it has in `set` (its words as laid out).
+pub fn keep_lines(spans: &[TextSpan], font: &str, size: f64, width: f64, para: &Para, align: Align, set: &str) -> Para {
+    let ends = set.chars().enumerate().filter(|c| c.1 != '\n' && LINE_ENDS.contains(&c.1)).map(|c| c.0).collect();
+    let frame = Para { frame_width: width, ..para.clone() };
+    let long = long(&spans_carets(spans, font, size, &frame, align), &frame);
+    Para { kept: Some(Kept { ends, long }), ..para.clone() }
+}
+
+/// How many times the room in the frame a text's words are long, from their carets.
+fn long(carets: &[(f64, usize)], frame: &Para) -> f64 {
+    let ends = (0..carets.len()).filter(|&i| carets.get(i + 1).is_none_or(|c| c.1 != carets[i].1));
+    ends.map(|i| carets[i].0).sum::<f64>() / (frame.column_width(frame.frame_width) - frame.indent_right).max(1e-9)
+}
+
+/// The carets of a text before it is wrapped, justified paragraphs with their spaces squeezed as far as they go.
+fn spans_carets(spans: &[TextSpan], font: &str, size: f64, frame: &Para, align: Align) -> Vec<(f64, usize)> {
+    let para = &Para { frame_width: 0.0, wrap_around: vec![], ..frame.clone() };
+    // Measured from the line's start, whatever the paragraphs' own alignment.
+    let left: Vec<TextSpan> = spans.iter().map(|s| TextSpan { align: None, ..s.clone() }).collect();
+    let mut carets = carets_para(&left, font, size, para.line_height(size), Align::Left, para);
+    if frame.squeezes() {
+        let aligns = by_line(spans, |s| s.align);
+        let (mut off, mut before) = (0.0, carets[0].0);
+        for (i, ch) in plain(spans).chars().enumerate() {
+            let (x, line) = carets[i + 1];
+            match ch {
+                '\n' => off = 0.0,
+                ' ' if aligns[line].unwrap_or(align) == Align::Justify => off += (1.0 - frame.min_space) * (x - before),
+                _ => {}
+            }
+            carets[i + 1].0 -= off;
+            before = x;
+        }
+    }
+    carets
 }
 
 /// [`wrap_para`] for columns `tall` points tall (`frame` has its width set).
@@ -1780,35 +1900,30 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64,
     // Whether the current line has already jumped its gap.
     let mut jumped = false;
     let para = &Para { frame_width: 0.0, wrap_around: vec![], ..frame.clone() };
-    // Measured from the line's start, whatever the paragraphs' own alignment.
-    let left: Vec<TextSpan> = spans.iter().map(|s| TextSpan { align: None, ..s.clone() }).collect();
-    let mut carets = carets_para(&left, font, size, para.line_height(size), Align::Left, para);
+    let carets = spans_carets(spans, font, size, frame, align);
     let chars: Vec<char> = plain(spans).chars().collect();
-    // Justified paragraphs are filled with their spaces squeezed.
-    if frame.squeezes() {
-        let aligns = by_line(spans, |s| s.align);
-        let (mut off, mut before) = (0.0, carets[0].0);
-        for (i, ch) in chars.iter().enumerate() {
-            let (x, line) = carets[i + 1];
-            match ch {
-                '\n' => off = 0.0,
-                ' ' if aligns[line].unwrap_or(align) == Align::Justify => off += (1.0 - frame.min_space) * (x - before),
-                _ => {}
-            }
-            carets[i + 1].0 -= off;
-            before = x;
+    if let Some(k) = frame.kept.as_ref().filter(|k| frame.wrap_around.is_empty() && (k.long - long(&carets, frame)).abs() < 1e-7 * k.long) {
+        if k.ends.is_sorted() && k.ends.iter().all(|&i| chars.get(i).is_some_and(|c| break_at(*c).is_some())) {
+            return broken(spans, &chars, &k.ends);
         }
     }
     // How far the lines beside a drop cap are pushed in (where line 0's text starts).
     let indent = if para.drop_cap >= 2 { carets.get(1).map_or(0.0, |c| c.0) } else { 0.0 };
     let (bare, mut paragraph) = (by_line(spans, |s| s.no_list), 0);
     let own = by_line(spans, |s| s.apart);
-    let mut breaks: Vec<(usize, &str)> = vec![];
-    let (mut line_start, mut last_break, mut visual) = (0.0, None::<(usize, &str)>, 0usize);
+    // Whether a line that starts at `from` may end at `x`.
+    let fits = |x: f64, from: f64, ((wl, wr), _): Room, paragraph: usize| x - from + wl <= wr.min(width - own[paragraph].map_or(para.indent_right, |a| a.indent_right)) + 1e-6 * width;
+    let hyphen = if chars.contains(&'\u{AD}') { self::width("-", font, size) } else { 0.0 };
+    let bare_side = 0.08 * size;
+    // The last hyphen or dash that did not fit on the line.
+    let mut later = None::<usize>;
+    let mut breaks: Vec<(usize, char)> = vec![];
+    let (mut line_start, mut last_break, mut visual) = (0.0, None::<usize>, 0usize);
     for (i, ch) in chars.iter().enumerate() {
         match ch {
             '\n' => {
                 paragraph += 1;
+                later = None;
                 // Measured as if beside the drop cap, when the paragraphs before it fill fewer lines than here.
                 let pushed = (paragraph as u32) < para.drop_cap && visual as u32 + 1 >= para.drop_cap;
                 (line_start, last_break, visual, jumped) = (if pushed { indent } else { 0.0 }, None, visual + 1, false);
@@ -1816,28 +1931,43 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64,
             }
             // Break rules: not before a character that may not start a line, nor after one that may not end it.
             ' ' if chars.get(i + 1).is_some_and(|c| para.no_start.contains(*c)) || (i > 0 && para.no_end.contains(chars[i - 1])) => {}
-            ' ' => last_break = Some((i, "\u{0085}")),
-            '\u{AD}' => last_break = Some((i, "\u{2028}")),
-            // After a hyphen inside a word ("well-known"); "\u{2028}" shows as that hyphen.
-            '-' if i > 0 && chars[i - 1].is_alphanumeric() && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) => last_break = Some((i, "\u{2028}")),
+            ' ' => (last_break, later) = (Some(i), None),
+            // A hyphen or dash that shows at the end of the line has to fit there (but for the room beside its stroke).
+            '\u{AD}' => {
+                if last_break.is_none() || fits(carets[i].0 + hyphen - bare_side, line_start, room, paragraph) {
+                    last_break = Some(i);
+                } else {
+                    later = Some(i);
+                }
+            }
+            // After a hyphen inside a word ("well-known"), or a dash with no space on either side.
+            '-' | '\u{2013}' | '\u{2014}' if i > 0 && chars.get(i + 1).is_some_and(|b| if *ch == '-' { chars[i - 1].is_alphanumeric() && b.is_alphanumeric() } else { !chars[i - 1].is_whitespace() && !b.is_whitespace() }) => {
+                if last_break.is_none() || fits(carets[i + 1].0 - bare_side, line_start, room, paragraph) {
+                    last_break = Some(i);
+                } else {
+                    later = Some(i);
+                }
+            }
             _ => {
                 // The right indent narrows every line.
-                let ((wl, wr), gap) = room;
+                let ((wl, _), gap) = room;
                 let at_x = carets[i + 1].0 - line_start + wl;
                 // Before an object in the middle: jump it at the last space (a word that won't fit before it goes after).
                 if let Some(g) = gap.filter(|g| !jumped && at_x > g.0) {
-                    if let Some((at, _)) = last_break.filter(|b| chars[b.0] == ' ') {
+                    if let Some(at) = last_break.filter(|&b| chars[b] == ' ') {
                         last_break = None;
-                        breaks.push((at, "\u{E0A0}"));
+                        breaks.push((at, GAP_JUMP));
                         jumped = true;
                         line_start = carets[at + 1].0 - g.1 + wl;
                         continue;
                     }
                 }
-                if at_x > wr.min(width - own[paragraph].map_or(para.indent_right, |a| a.indent_right)) {
-                    if let Some((at, with)) = last_break.take() {
+                if !fits(carets[i + 1].0, line_start, room, paragraph) {
+                    if let Some(at) = last_break {
+                        // The one that did not fit here is as good as any on the next line.
+                        last_break = later.take();
                         jumped = false;
-                        breaks.push((at, with));
+                        breaks.push((at, break_at(chars[at]).unwrap_or(SOFT_BREAK)));
                         visual += 1;
                         (at_row, room) = room_from((at_row.0, at_row.1 + line_h + frame.step(own[paragraph], false, size)));
                         let beside_cap = (visual as u32) < para.drop_cap;
@@ -1848,7 +1978,7 @@ fn wrap_rows(spans: &[TextSpan], font: &str, size: f64, frame: &Para, tall: f64,
             }
         }
     }
-    breaks.iter().fold(spans.to_vec(), |v, &(i, with)| replace(&v, i..i + 1, with))
+    breaks.iter().fold(spans.to_vec(), |v, &(i, with)| replace(&v, i..i + 1, &with.to_string()))
 }
 
 /// The characters `family` has glyphs for, in code order (Insert Character).
