@@ -3,7 +3,7 @@
 //! replace, object and colour styles, palettes, page-number fields and text case.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use crate::{Color, Document, Fill, Geometry, Shape, ShapeId, Stroke, boolean, outline, text};
+use crate::{Color, Command, Document, Fill, Geometry, Shape, ShapeId, Stroke, boolean, outline, text};
 use kurbo::{Affine, BezPath, PathEl, Point, Shape as _, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -1388,6 +1388,22 @@ pub fn convert_text(g: &Geometry) -> Option<Geometry> {
     Some(Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: new_wrap, para })
 }
 
+/// Paragraph text with its frame `by` wider (points on the page), its other side staying where it is: the lines
+/// wrap anew. None for other objects, and for text on a path, turned or skewed.
+pub fn widen_frame(s: &Shape, by: f64, on_left: bool) -> Option<Command> {
+    let Geometry::Text { text, font, size, spans, align, wrap: Some(old), para } = &s.geometry else { return None };
+    let [a, b, c, ..] = s.transform.as_coeffs();
+    if b != 0.0 || c != 0.0 || a == 0.0 || para.on_path.is_some() {
+        return None;
+    }
+    let width = (old + by / a.abs()).max(*size);
+    // The text hangs from its alignment's edge.
+    let shift = align.origin(width) - align.origin(*old) - if on_left == (a > 0.0) { width - old } else { 0.0 };
+    let geometry = Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: Some(width), para: para.clone() };
+    let by = kurbo::Affine::translate((a * shift, 0.0));
+    Some(Command::Batch(vec![Command::Transform { id: s.id, by }, Command::SetGeometry { id: s.id, geometry }]))
+}
+
 /// Text > Paragraph Text Frame > Fit Text to Frame: the size (and every
 /// run's own size, in proportion) that fills the frame's height without
 /// running past it. None for artistic text or a frame with no height.
@@ -1417,6 +1433,33 @@ pub fn fit_text_to_frame(g: &Geometry) -> Option<Geometry> {
 #[cfg(test)]
 mod convert_tests {
     use super::*;
+
+    #[test]
+    fn frames_widen_from_either_side() {
+        use crate::text::Align;
+        let words = "The minerals of the lower mantle of the Earth are found in the melt veins of these stones.";
+        for (align, scale) in [(Align::Justify, 1.0), (Align::Right, 2.0), (Align::Center, -1.0)] {
+            for on_left in [false, true] {
+                let mut doc = crate::Document::new(900.0, 400.0);
+                let s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align, wrap: Some(200.0), para: Default::default() }, kurbo::Affine::new([scale, 0.0, 0.0, 1.0, 450.0, 100.0]));
+                doc.pages[0].layers[0].shapes.push(Shape { id: 1, ..s });
+                doc.next_id = 2;
+                // The frame's sides on the page.
+                let sides = |s: &Shape| {
+                    let Geometry::Text { align, wrap: Some(w), .. } = &s.geometry else { panic!() };
+                    let x = |v: f64| (s.transform * kurbo::Point::new(v - align.origin(*w), 0.0)).x;
+                    (x(0.0).min(x(*w)), x(0.0).max(x(*w)))
+                };
+                let mut e = crate::Engine::new(doc);
+                let was = sides(e.doc.find(1).unwrap());
+                let cmd = widen_frame(e.doc.find(1).unwrap(), -50.0, on_left).unwrap();
+                e.apply(cmd).unwrap();
+                let now = sides(e.doc.find(1).unwrap());
+                let want = if on_left { (was.0 + 50.0, was.1) } else { (was.0, was.1 - 50.0) };
+                assert!((now.0 - want.0).abs() + (now.1 - want.1).abs() < 1e-6, "{align:?} {scale} {on_left}: {was:?} {now:?}");
+            }
+        }
+    }
 
     #[test]
     fn text_converts_and_fits_its_frame() {

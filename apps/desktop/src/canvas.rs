@@ -957,6 +957,15 @@ impl App {
             }
             Drag::Scale { anchor, handle, axes } => {
                 let (a, h, (ax, ay)) = (*anchor, *handle, *axes);
+                // The side handles of a paragraph text set its frame's width; Ctrl stretches the letters.
+                if let ([id], true, false) = (&self.sel[..], ax && !ay, ctrl) {
+                    let on_left = h.x < a.x;
+                    let by = if on_left { h.x - p.x } else { p.x - h.x };
+                    if let Some(cmd) = self.engine.base().find(*id).and_then(|s| curvexa_core::edit::widen_frame(s, by, on_left)) {
+                        self.preview(cmd);
+                        return;
+                    }
+                }
                 let ratio = |p: f64, a: f64, h: f64| if (h - a).abs() > 1e-9 { (p - a) / (h - a) } else { 1.0 };
                 let mut sx = if ax { ratio(p.x, a.x, h.x) } else { 1.0 };
                 let mut sy = if ay { ratio(p.y, a.y, h.y) } else { 1.0 };
