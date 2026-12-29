@@ -222,114 +222,29 @@ impl Reader {
         let simple = zero(t.dx()) && zero(t.dy()) && zero(t.rotate()) && t.writing_mode() == usvg::WritingMode::LeftToRight && t.chunks().iter().enumerate().all(|(i, c)| {
             (i == 0 || c.x().is_some() && c.y().is_some()) && matches!(c.text_flow(), usvg::TextFlow::Linear) && c.spans().iter().all(|s| {
                 matches!(s.fill().map(|f| f.paint()), Some(usvg::Paint::Color(_))) && s.stroke().is_none() && s.is_visible() && s.baseline_shift().iter().all(|b| matches!(b, usvg::BaselineShift::Baseline)) && s.text_length().is_none() && !s.small_caps()
-            }) && c.spans().windows(2).all(|w| w[0].word_spacing() == w[1].word_spacing())
+            }) && c.spans().iter().all(|s| !spaced(c, s) || (s.word_spacing() - word_spacing(c)).abs() < 0.002 * s.font_size().get())
         });
         if !simple {
             self.children(t.flattened(), m, out);
             return;
         }
-        let k = m.determinant().abs().sqrt().max(1e-9);
-        // The text the last chunk went to: where its last line starts and ends, and how far its lines are apart.
-        let mut above: Option<(usize, Point, f64, f64)> = None;
-        for c in t.chunks() {
-            let Some(first) = c.spans().first() else { continue };
-            let size = |s: &usvg::TextSpan| s.font_size().get() as f64 * k;
-            let fill = |s: &usvg::TextSpan| match s.fill().map(|f| f.paint()) {
-                Some(usvg::Paint::Color(c)) => colour(*c),
-                _ => Color::BLACK,
-            };
-            // The chunk's runs in a text of this font, size and colour.
-            let runs = |font: &str, font_size: f64, col: Color| -> Vec<text::TextSpan> {
-                c.spans()
-                    .iter()
-                    .map(|s| {
-                        let (f, z, c2) = (family(s.font()), size(s), fill(s));
-                        text::TextSpan {
-                            text: c.text().get(s.start()..s.end()).unwrap_or("").to_string(),
-                            font: (f != font).then_some(f),
-                            size: ((z - font_size).abs() > 1e-3 * font_size).then_some(z),
-                            bold: s.font().weight() >= 600,
-                            italic: s.font().style() != usvg::FontStyle::Normal,
-                            tracking: s.letter_spacing() as f64 / s.font_size().get() as f64,
-                            color: (c2 != col).then_some(c2),
-                            underline: s.decoration().underline().is_some(),
-                            overline: s.decoration().overline().is_some(),
-                            strike: s.decoration().line_through().is_some(),
-                            ..Default::default()
-                        }
-                    })
-                    .collect()
-            };
-            if c.text().trim().is_empty() {
-                continue;
-            }
-            let align = match c.anchor() {
-                usvg::TextAnchor::Start => text::Align::Left,
-                usvg::TextAnchor::Middle => text::Align::Center,
-                usvg::TextAnchor::End => text::Align::Right,
-            };
-            let at = Point::new(c.x().unwrap_or(0.0) as f64, c.y().unwrap_or(0.0) as f64);
-            let para = text::Para { word_spacing: first.word_spacing() as f64 * k, ..Default::default() };
-            let opacity = first.fill().map_or(1.0, |f| f.opacity().get() as f64);
-            let width = |spans: &[text::TextSpan], font: &str, size: f64| text::carets_para(spans, font, size, size, text::Align::Left, &para).last().map_or(0.0, |c| c.0) / k;
-            if let Some((i, line, end, step)) = above {
-                let s = &mut out[i];
-                let Fill::Solid(col) = s.fill else { continue };
-                if let (true, Geometry::Text { text: words, font, size: z, spans, align: a0, para: p, .. }) = (s.opacity == opacity, &mut s.geometry) {
-                    let mut more = runs(font, *z, col);
-                    let down = (at.y - line.y) * k;
-                    let n = if step > 0.0 { (down / step).round() } else { 1.0 };
-                    let below = (at.x - line.x).abs() * k < 0.01 * *z && (size(first) - *z).abs() < 1e-3 * *z && down > 0.5 * *z && down < 4.0 * *z && n >= 1.0 && (step == 0.0 || (down - n * step).abs() < 0.01 * *z);
-                    // Right where the last letter ends, on its line or a little off it.
-                    let goes_on = *a0 == text::Align::Left && (at.x - end).abs() * k < 0.05 * *z && down.abs() < 0.5 * *z;
-                    if *a0 == align && p.word_spacing == para.word_spacing && (below || goes_on) {
-                        let mut to = (line, end, step);
-                        let mut breaks = String::new();
-                        if below {
-                            breaks = "\n".repeat(n as usize);
-                            to = (at, at.x, down / n);
-                            p.line_spacing = to.2 / *z;
-                        } else {
-                            for sp in &mut more {
-                                let own = sp.size.unwrap_or(*z);
-                                let near = |v: f64, share: f64| (v - share * *z).abs() < 0.02 * *z;
-                                if near(own, text::SCRIPT_SCALE) && near(-down, text::SUPER_RAISE) {
-                                    (sp.size, sp.script) = (None, text::Script::Super);
-                                } else if near(own, text::SCRIPT_SCALE) && near(down, text::SUB_DROP) {
-                                    (sp.size, sp.script) = (None, text::Script::Sub);
-                                } else if down.abs() > 1e-3 * *z {
-                                    sp.shift = -down;
-                                }
-                            }
-                        }
-                        to.1 += width(&more, font, *z);
-                        let mut all = text::runs(words, spans);
-                        if let Some(sp) = all.last_mut() {
-                            sp.text.push_str(&breaks);
-                        }
-                        for sp in more {
-                            match all.last_mut() {
-                                Some(l) if (text::TextSpan { text: String::new(), ..l.clone() }) == (text::TextSpan { text: String::new(), ..sp.clone() }) => l.text.push_str(&sp.text),
-                                _ => all.push(sp),
-                            }
-                        }
-                        *words = text::plain(&all);
-                        *spans = if matches!(all.as_slice(), [s] if text::is_unstyled(s)) { vec![] } else { all };
-                        above = Some((i, to.0, to.1, to.2));
-                        continue;
-                    }
+        // Lines that wrap in a frame just as they stand are a paragraph; others stay lines.
+        let mut lines = vec![];
+        live_text(t, m, &mut lines, false);
+        if lines.len() > 1 {
+            crate::paragraphs::join(&mut lines);
+            if lines.iter().any(|s| matches!(s.geometry, Geometry::Text { wrap: Some(_), .. })) {
+                if let Some(s) = crate::paragraphs::one_frame(&lines) {
+                    out.push(s);
+                    return;
                 }
+                let mut texts = vec![];
+                live_text(t, m, &mut texts, true);
+                out.append(if texts.len() < lines.len() { &mut texts } else { &mut lines });
+                return;
             }
-            let (font, font_size, col) = (family(first.font()), size(first), fill(first));
-            let spans = runs(&font, font_size, col);
-            let end = at.x + width(&spans, &font, font_size);
-            let plain = matches!(spans.as_slice(), [s] if text::is_unstyled(s));
-            let geometry = Geometry::Text { text: text::plain(&spans), font, size: font_size, spans: if plain { vec![] } else { spans }, align, wrap: None, para };
-            let mut s = Shape::new(geometry, m * Affine::translate(at.to_vec2()) * Affine::scale(1.0 / k));
-            (s.fill, s.stroke, s.opacity) = (Fill::Solid(col), None, opacity);
-            out.push(s);
-            above = Some((out.len() - 1, at, end, 0.0));
         }
+        live_text(t, m, out, true);
     }
 
     fn image(&mut self, i: &usvg::Image, m: Affine, out: &mut Vec<Shape>) {
@@ -469,6 +384,124 @@ fn read(src: &[u8]) -> Result<(Document, Report), String> {
     art::number(&mut shapes, &mut doc.next_id);
     doc.pages[0].layers[0].shapes = shapes;
     Ok((doc, r.report))
+}
+
+/// Whether a run has words to space apart (what a space at its end adds, the next run makes up for).
+fn spaced(c: &usvg::TextChunk, s: &usvg::TextSpan) -> bool {
+    c.text().get(s.start()..s.end()).is_some_and(|t| t.trim_end().contains(' '))
+}
+
+/// The word spacing of a chunk: that of its first run with a space in it, or else of its first.
+fn word_spacing(c: &usvg::TextChunk) -> f32 {
+    c.spans().iter().find(|s| spaced(c, s)).or(c.spans().first()).map_or(0.0, |s| s.word_spacing())
+}
+
+/// The chunks of `t` as live text; with `together`, lines one below another make one text.
+fn live_text(t: &usvg::Text, m: Affine, out: &mut Vec<Shape>, together: bool) {
+    let k = m.determinant().abs().sqrt().max(1e-9);
+    // The text the last chunk went to: where its last line starts and ends, and how far its lines are apart.
+    let mut above: Option<(usize, Point, f64, f64)> = None;
+    for c in t.chunks() {
+        let Some(first) = c.spans().first() else { continue };
+        // The run with most letters gives the text its font, size and colour: a line may start with a coloured word.
+        let main = c.spans().iter().rev().max_by_key(|s| s.end() - s.start()).unwrap_or(first);
+        let size = |s: &usvg::TextSpan| s.font_size().get() as f64 * k;
+        let fill = |s: &usvg::TextSpan| match s.fill().map(|f| f.paint()) {
+            Some(usvg::Paint::Color(c)) => colour(*c),
+            _ => Color::BLACK,
+        };
+        // The chunk's runs in a text of this font, size and colour.
+        let runs = |font: &str, font_size: f64, col: Color| -> Vec<text::TextSpan> {
+            c.spans()
+                .iter()
+                .map(|s| {
+                    let (f, z, c2) = (family(s.font()), size(s), fill(s));
+                    text::TextSpan {
+                        text: c.text().get(s.start()..s.end()).unwrap_or("").to_string(),
+                        font: (f != font).then_some(f),
+                        size: ((z - font_size).abs() > 1e-3 * font_size).then_some(z),
+                        bold: s.font().weight() >= 600,
+                        italic: s.font().style() != usvg::FontStyle::Normal,
+                        tracking: s.letter_spacing() as f64 / s.font_size().get() as f64,
+                        color: (c2 != col).then_some(c2),
+                        underline: s.decoration().underline().is_some(),
+                        overline: s.decoration().overline().is_some(),
+                        strike: s.decoration().line_through().is_some(),
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        };
+        if c.text().trim().is_empty() {
+            continue;
+        }
+        let align = match c.anchor() {
+            usvg::TextAnchor::Start => text::Align::Left,
+            usvg::TextAnchor::Middle => text::Align::Center,
+            usvg::TextAnchor::End => text::Align::Right,
+        };
+        let at = Point::new(c.x().unwrap_or(0.0) as f64, c.y().unwrap_or(0.0) as f64);
+        let para = text::Para { word_spacing: word_spacing(c) as f64 * k, ..Default::default() };
+        let opacity = first.fill().map_or(1.0, |f| f.opacity().get() as f64);
+        let width = |spans: &[text::TextSpan], font: &str, size: f64| text::carets_para(spans, font, size, size, text::Align::Left, &para).last().map_or(0.0, |c| c.0) / k;
+        if let Some((i, line, end, step)) = above {
+            let s = &mut out[i];
+            let Fill::Solid(col) = s.fill else { continue };
+            if let (true, Geometry::Text { text: words, font, size: z, spans, align: a0, para: p, .. }) = (s.opacity == opacity, &mut s.geometry) {
+                let mut more = runs(font, *z, col);
+                let down = (at.y - line.y) * k;
+                let n = if step > 0.0 { (down / step).round() } else { 1.0 };
+                let below = together && (at.x - line.x).abs() * k < 0.01 * *z && (size(main) - *z).abs() < 1e-3 * *z && down > 0.5 * *z && down < 4.0 * *z && n >= 1.0 && (step == 0.0 || (down - n * step).abs() < 0.01 * *z);
+                // Right where the last letter ends, on its line or a little off it.
+                let goes_on = *a0 == text::Align::Left && (at.x - end).abs() * k < 0.05 * *z && down.abs() < 0.5 * *z;
+                if *a0 == align && p.word_spacing == para.word_spacing && (below || goes_on) {
+                    let mut to = (line, end, step);
+                    let mut breaks = String::new();
+                    if below {
+                        breaks = "\n".repeat(n as usize);
+                        to = (at, at.x, down / n);
+                        p.line_spacing = to.2 / *z;
+                    } else {
+                        for sp in &mut more {
+                            let own = sp.size.unwrap_or(*z);
+                            let near = |v: f64, share: f64| (v - share * *z).abs() < 0.02 * *z;
+                            if near(own, text::SCRIPT_SCALE) && near(-down, text::SUPER_RAISE) {
+                                (sp.size, sp.script) = (None, text::Script::Super);
+                            } else if near(own, text::SCRIPT_SCALE) && near(down, text::SUB_DROP) {
+                                (sp.size, sp.script) = (None, text::Script::Sub);
+                            } else if down.abs() > 1e-3 * *z {
+                                sp.shift = -down;
+                            }
+                        }
+                    }
+                    to.1 += width(&more, font, *z);
+                    let mut all = text::runs(words, spans);
+                    if let Some(sp) = all.last_mut() {
+                        sp.text.push_str(&breaks);
+                    }
+                    for sp in more {
+                        match all.last_mut() {
+                            Some(l) if (text::TextSpan { text: String::new(), ..l.clone() }) == (text::TextSpan { text: String::new(), ..sp.clone() }) => l.text.push_str(&sp.text),
+                            _ => all.push(sp),
+                        }
+                    }
+                    *words = text::plain(&all);
+                    *spans = if matches!(all.as_slice(), [s] if text::is_unstyled(s)) { vec![] } else { all };
+                    above = Some((i, to.0, to.1, to.2));
+                    continue;
+                }
+            }
+        }
+        let (font, font_size, col) = (family(main.font()), size(main), fill(main));
+        let spans = runs(&font, font_size, col);
+        let end = at.x + width(&spans, &font, font_size);
+        let plain = matches!(spans.as_slice(), [s] if text::is_unstyled(s));
+        let geometry = Geometry::Text { text: text::plain(&spans), font, size: font_size, spans: if plain { vec![] } else { spans }, align, wrap: None, para };
+        let mut s = Shape::new(geometry, m * Affine::translate(at.to_vec2()) * Affine::scale(1.0 / k));
+        (s.fill, s.stroke, s.opacity) = (Fill::Solid(col), None, opacity);
+        out.push(s);
+        above = Some((out.len() - 1, at, end, 0.0));
+    }
 }
 
 #[cfg(test)]
@@ -615,6 +648,45 @@ mod tests {
             assert!(s2.iter().any(|s| s.text == "red" && s.bold), "{s2:?}");
             let b = got.bbox();
             assert!((b.x0 - want.x0).abs() + (b.y0 - want.y0).abs() + (b.x1 - want.x1).abs() + (b.y1 - want.y1).abs() < 0.5, "{align:?} {want:?} {b:?}");
+        }
+        // A paragraph wraps again as it did, justified or not, with a bold word in it.
+        let words = "Shock metamorphism of ordinary chondrites leaves melt veins in which the minerals of the lower mantle of the Earth are found, and these tell how hard the parent bodies hit each other long ago.";
+        let (a, b) = words.split_once("melt veins").unwrap();
+        for align in [text::Align::Left, text::Align::Justify] {
+            for spans in [vec![run(words)], vec![run(a), text::TextSpan { bold: true, ..run("melt veins") }, run(b)], vec![text::TextSpan { color: Some(red), ..run("Shock ") }, run(&words[6..])]] {
+                let mut s = make(spans.clone(), align, text::Para { line_spacing: 1.3, ..Default::default() });
+                if let Geometry::Text { wrap, spans, .. } = &mut s.geometry {
+                    *wrap = Some(520.0);
+                    if spans.len() == 1 {
+                        spans.clear();
+                    }
+                }
+                let want = s.bbox();
+                let mut doc = Document::new(800.0, 400.0);
+                doc.pages[0].layers[0].shapes.push(s);
+                let svg = crate::to_svg_with(&doc, 0, true).unwrap();
+                let shapes = texts(&import(&svg).unwrap().0.pages[0].layers[0].shapes, Affine::IDENTITY);
+                let [got] = &shapes[..] else { panic!("{align:?} {}: {} texts\n{svg}", spans.len(), shapes.len()) };
+                assert!(matches!(&got.geometry, Geometry::Text { text: t, align: a, wrap: Some(_), .. } if t == words && *a == align), "{align:?} {}: {:?}\n{svg}", spans.len(), got.geometry);
+                let b = got.bbox();
+                assert!((b.x0 - want.x0).abs() + (b.y0 - want.y0).abs() + (b.x1 - want.x1).abs() + (b.y1 - want.y1).abs() < 1.0, "{align:?} {want:?} {b:?}");
+            }
+        }
+        // Paragraphs of one frame stay in one: with empty lines, or room after each.
+        for (align, gap, space_after) in [(text::Align::Left, "\n", 0.0), (text::Align::Left, "\n\n", 0.0), (text::Align::Justify, "\n", 7.0), (text::Align::Justify, "\n\n", 0.0)] {
+            let whole = [words, "A short line", words].join(gap);
+            let mut s = make(vec![run(&whole)], align, text::Para { line_spacing: 1.3, space_after, ..Default::default() });
+            if let Geometry::Text { wrap, spans, .. } = &mut s.geometry {
+                (*wrap, *spans) = (Some(520.0), vec![]);
+            }
+            let want = s.bbox();
+            let mut doc = Document::new(800.0, 600.0);
+            doc.pages[0].layers[0].shapes.push(s);
+            let shapes = texts(&import(&crate::to_svg_with(&doc, 0, true).unwrap()).unwrap().0.pages[0].layers[0].shapes, Affine::IDENTITY);
+            let [got] = &shapes[..] else { panic!("{align:?} {gap:?}: {shapes:#?}") };
+            assert!(matches!(&got.geometry, Geometry::Text { text: t, wrap: Some(_), para, .. } if *t == whole && (para.space_after - space_after).abs() < 0.1), "{align:?} {:?}", got.geometry);
+            let b = got.bbox();
+            assert!((b.x0 - want.x0).abs() + (b.y0 - want.y0).abs() + (b.x1 - want.x1).abs() + (b.y1 - want.y1).abs() < 1.0, "{align:?} {want:?} {b:?}");
         }
         // Letters a viewer would set otherwise stay curves, in their colours.
         let mut doc = Document::new(300.0, 200.0);

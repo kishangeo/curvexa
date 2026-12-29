@@ -52,7 +52,7 @@ pub fn on_pages(pages: &mut [Page]) {
 }
 
 /// Joins the lines of paragraphs in `shapes` (in drawing order).
-fn join(shapes: &mut Vec<Shape>) {
+pub(crate) fn join(shapes: &mut Vec<Shape>) {
     for s in shapes.iter_mut() {
         match &mut s.geometry {
             Geometry::Group(v) => join(v),
@@ -127,6 +127,78 @@ fn join(shapes: &mut Vec<Shape>) {
     }
 }
 
+/// Paragraphs and single lines from one text, one below another, as one text in one frame, if that sets the same lines.
+pub(crate) fn one_frame(parts: &[Shape]) -> Option<Shape> {
+    let get = |s: &Shape| match &s.geometry {
+        Geometry::Text { text, size, spans, align, wrap, para, .. } => Some((text::runs(text, spans), *size, *align, *wrap, para.clone())),
+        _ => None,
+    };
+    let model = parts.iter().find(|s| matches!(s.geometry, Geometry::Text { wrap: Some(_), .. }))?;
+    let (_, size, align, _, look) = get(model)?;
+    let step = look.line_height(size);
+    // The lines of each part, and the room between the last line of one and the first of the next.
+    let (mut set, mut widths, mut gaps, mut down) = (vec![], vec![], vec![], 0.0);
+    for (i, s) in parts.iter().enumerate() {
+        let (_, _, a, wrap, para) = get(s)?;
+        let at = below(&parts[0], s)?;
+        let lines = text::plain(&s.geometry.text_runs()?.0);
+        // A single line starts where the first line of a paragraph does.
+        let left = at.x - if wrap.is_some() { 0.0 } else { look.indent_first };
+        let from = below(&parts[0], model)?.x;
+        let same = wrap.is_none() || a == align && (para.line_height(size) - step).abs() < 0.01 * size && (para.indent_first - look.indent_first).abs() < 0.03 * size && (para.word_spacing - look.word_spacing).abs() < 0.02 * size;
+        if !same || (left - from).abs() > 0.03 * size {
+            return None;
+        }
+        if i > 0 {
+            gaps.push(at.y - down);
+        }
+        down = at.y + step * lines.matches([SOFT_BREAK, HYPHEN_BREAK, '\n']).count() as f64;
+        widths.extend(wrap);
+        set.push(lines);
+    }
+    // Empty lines between them, or the same room after each.
+    let near = |a: f64, b: f64| (a - b).abs() < 0.02 * size;
+    let empty: Vec<usize> = gaps.iter().map(|g| (g / step).round().max(1.0) as usize).collect();
+    let (breaks, space_after) = if gaps.iter().zip(&empty).all(|(g, n)| near(*g, *n as f64 * step)) {
+        (empty, 0.0)
+    } else if gaps.iter().all(|g| *g > step && near(*g, gaps[0])) {
+        (vec![1; gaps.len()], gaps[0] - step)
+    } else {
+        return None;
+    };
+    let ends: Vec<String> = breaks.iter().map(|n| "\n".repeat(*n)).chain([String::new()]).collect();
+    let want: String = set.iter().zip(&ends).flat_map(|(s, e)| [s.as_str(), e]).collect();
+    let mut all: Vec<TextSpan> = vec![];
+    for (s, e) in parts.iter().zip(&ends) {
+        for r in get(s)?.0 {
+            push(&mut all, &r);
+        }
+        all.last_mut()?.text.push_str(e);
+    }
+    let bounds = parts.iter().map(Shape::bbox).reduce(|a, b| a.union(b))?;
+    let far = 0.2 * size * model.transform.determinant().abs().sqrt();
+    widths.into_iter().find_map(|w| {
+        let mut s = model.clone();
+        let Geometry::Text { text: t, spans, wrap, para, .. } = &mut s.geometry else { return None };
+        *t = text::plain(&all);
+        *spans = if matches!(all.as_slice(), [s] if text::is_unstyled(s)) { vec![] } else { all.clone() };
+        (*wrap, para.space_after) = (Some(w), space_after);
+        let up = parts[0].transform.inverse() * model.transform * Point::ZERO;
+        s.transform = model.transform * Affine::translate((0.0, -up.y));
+        let b = s.bbox();
+        let close = [b.x0 - bounds.x0, b.y0 - bounds.y0, b.x1 - bounds.x1, b.y1 - bounds.y1].iter().all(|d| d.abs() < far);
+        (close && text::plain(&s.geometry.text_runs()?.0) == want).then_some(s)
+    })
+}
+
+/// Adds a run, to the one before it if they look the same.
+fn push(spans: &mut Vec<TextSpan>, s: &TextSpan) {
+    match spans.last_mut() {
+        Some(p) if (TextSpan { text: String::new(), ..p.clone() }) == (TextSpan { text: String::new(), ..s.clone() }) => p.text.push_str(&s.text),
+        _ => spans.push(s.clone()),
+    }
+}
+
 fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<Shape> {
     let Geometry::Text { font, para, .. } = &first.geometry else { return None };
     let n = lines.len();
@@ -155,10 +227,7 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
             }
         }
         for s in &l.spans {
-            match spans.last_mut() {
-                Some(p) if (TextSpan { text: String::new(), ..p.clone() }) == (TextSpan { text: String::new(), ..s.clone() }) => p.text.push_str(&s.text),
-                _ => spans.push(s.clone()),
-            }
+            push(&mut spans, s);
         }
     }
     let words = text::plain(&spans);

@@ -73,7 +73,9 @@ pub fn element(s: &Shape, id_attr: &str) -> Option<String> {
         }
         // Justified lines spread their words, and their letters where that is not enough.
         let align = span.align.unwrap_or(align);
-        let measured = |spaces: bool| median((i..end - 1).filter(|&j| blank(j) == spaces).map(room).collect()).filter(|_| align == Align::Justify);
+        // A space at the run's end is stretched too, up to what follows on the line.
+        let at_space = blank(end - 1) && end < glyphs.len() && (set[end].1 - set[i].1).abs() < 1e-3 * em && (0.0..em).contains(&room(end - 1));
+        let measured = |spaces: bool| median((i..end - 1 + usize::from(spaces && at_space)).filter(|&j| blank(j) == spaces).map(room).collect()).filter(|_| align == Align::Justify);
         let known = span.tracking * em + para.char_spacing;
         let letters = measured(false).filter(|m| (m - known).abs() > 0.003 * em && *m < 0.4 * em).unwrap_or(known);
         // Spread letters get nothing beside a space here, but in SVG they do: the space makes up for it.
