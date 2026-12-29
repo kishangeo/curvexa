@@ -368,6 +368,10 @@ pub struct Para {
     /// and a paragraph's last line does (0: spaces only stretch).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_space: f64,
+    /// With `min_space`: only lines that need it are squeezed, so last lines keep their own spaces, and spaces
+    /// stretch as far as it takes (as page layout programs set justified text; paragraphs out of PDFs have it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub squeeze_as_needed: bool,
     /// Room above each line besides the line spacing (filled in when laid out).
     #[serde(skip)]
     pub steps: Vec<f64>,
@@ -1158,7 +1162,8 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
             // Squeezed as far as it goes: filled lines hold no more than fits, last ones stay so.
             // Measured in CorelDRAW 2018, whose widest space is 300 %: they stretch to 150 % past the narrowest.
             let spaces = words.chars().enumerate().filter(|c| c.1 == ' ').map(|(i, _)| carets[at + i + 1].0 - carets[at + i].0).sum::<f64>();
-            let (tight, wide) = ((para.min_space - 1.0) * spaces, (para.min_space + 0.5) * spaces);
+            let tight = (para.min_space - 1.0) * spaces;
+            let wide = if para.squeeze_as_needed { f64::INFINITY } else { (para.min_space + 0.5) * spaces };
             at += words.chars().count();
             let squeezed = para.squeezes() && aligns[l] == Align::Justify && gaps > 0;
             if full && squeezed {
@@ -1167,6 +1172,7 @@ fn shape_stretched(spans: &[TextSpan], font: &str, size: f64, line_height: f64, 
             let space = match (full, squeezed) {
                 (true, true) => room.clamp(tight, wide) / gaps as f64,
                 (true, false) => room.max(0.0) / gaps as f64,
+                (false, true) if para.squeeze_as_needed => room.clamp(tight, 0.0) / gaps as f64,
                 (false, true) => tight / gaps as f64,
                 (false, false) => 0.0,
             };
@@ -1634,6 +1640,14 @@ mod tests {
         let at = t.find("nine ten").unwrap() + 4;
         let at = t[..at].chars().count();
         assert!((c[at + 1].0 - c[at].0 - 7.0).abs() < 0.02, "{}", c[at + 1].0 - c[at].0);
+        // Squeezed only as needed: the same lines, but the last keeps its spaces and loose ones have all the room in them.
+        let para = Para { squeeze_as_needed: true, ..para };
+        let as_needed = wrap_aligned(&words, "Arial", 12.0, 60.0 * mm, &para, Align::Justify);
+        assert_eq!(plain(&as_needed), t);
+        let d = carets_para(&as_needed, "Arial", 12.0, 14.4, Align::Justify, &para);
+        let last = t.split(SOFT_BREAK).last().unwrap();
+        assert!((d.last().unwrap().0 - width(last, "Arial", 12.0)).abs() < 0.01 && c.last().unwrap().0 < d.last().unwrap().0 - 1.0);
+        assert!(d[at + 1].0 - d[at].0 > 7.1);
     }
 
     #[test]

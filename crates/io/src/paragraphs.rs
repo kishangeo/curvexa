@@ -13,6 +13,8 @@ struct Line {
     end: f64,
     /// How wide its first word is.
     first: f64,
+    /// The room between its letters beyond the font's own.
+    letters: f64,
 }
 
 fn line(s: &Shape) -> Option<Line> {
@@ -24,13 +26,13 @@ fn line(s: &Shape) -> Option<Line> {
     let runs = text::runs(t, spans);
     let carets = text::carets_para(&runs, font, *size, *size, Align::Left, para);
     let word = t.find(' ').map_or(t.chars().count(), |i| t[..i].chars().count());
-    Some(Line { spans: runs, words: t.clone(), end: carets.last()?.0, first: carets.get(word)?.0 })
+    Some(Line { spans: runs, words: t.clone(), end: carets.last()?.0, first: carets.get(word)?.0, letters: para.char_spacing })
 }
 
 /// Where `b` starts seen from `a`, if both are set alike.
 fn below(a: &Shape, b: &Shape) -> Option<Point> {
     let (Geometry::Text { font: f0, size: z0, para: p0, .. }, Geometry::Text { font: f1, size: z1, para: p1, .. }) = (&a.geometry, &b.geometry) else { return None };
-    let alike = f0 == f1 && (z0 - z1).abs() < 0.005 * z0 && (p0.char_spacing - p1.char_spacing).abs() < 0.005 * z0 && a.fill == b.fill && a.opacity == b.opacity && a.blend == b.blend && a.clip == b.clip && a.fade.is_none() && b.fade.is_none() && a.mask.is_none() && b.mask.is_none() && a.shadow.is_none() && b.shadow.is_none();
+    let alike = f0 == f1 && (z0 - z1).abs() < 0.005 * z0 && (p0.char_spacing - p1.char_spacing).abs() < 0.012 * z0 && a.fill == b.fill && a.opacity == b.opacity && a.blend == b.blend && a.clip == b.clip && a.fade.is_none() && b.fade.is_none() && a.mask.is_none() && b.mask.is_none() && a.shadow.is_none() && b.shadow.is_none();
     let [m, n, o, p, x, y] = (a.transform.inverse() * b.transform).as_coeffs();
     (alike && a.transform.determinant().abs() > 1e-12 && (m - 1.0).abs() < 0.005 && n.abs() < 0.002 && o.abs() < 0.002 && (p - 1.0).abs() < 0.005).then_some(Point::new(x, y))
 }
@@ -210,6 +212,10 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     if 2 * lines[1..].iter().filter(|l| l.words.starts_with(|c: char| c.is_uppercase() || c.is_numeric())).count() > n - 1 {
         return None;
     }
+    // Journals spread letters a little here and there: as most lines have them.
+    let mut letters: Vec<f64> = lines.iter().map(|l| l.letters).collect();
+    letters.sort_by(f64::total_cmp);
+    let para = &Para { char_spacing: letters[n / 2], ..para.clone() };
     // Left edge and ends of the lines, from the left edge of all but the first.
     let left = at[1].x;
     let ends: Vec<f64> = lines.iter().zip(at).map(|(l, p)| p.x + l.end - left).collect();
@@ -232,7 +238,7 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     }
     let words = text::plain(&spans);
     let widest = ends[..n - 1].iter().copied().fold(0.0, f64::max);
-    let flush = ends[..n - 1].iter().all(|e| widest - e < 0.05 * size);
+    let flush = ends[..n - 1].iter().all(|e| widest - e < 0.08 * size);
     // Room for the widest line, but not for the next line's first word in any.
     let room = (0..n - 1).map(|i| ends[i] + 0.2 * size + lines[i + 1].first).fold(f64::INFINITY, f64::min);
     let widest_all = widest.max(ends[n - 1]);
@@ -242,8 +248,8 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     let spacing = lines.iter().zip(&own).map(|(l, s)| s * l.words.matches(' ').count() as f64).sum::<f64>() / gaps;
     let spacing = if spacing.abs() < 0.002 * size { 0.0 } else { spacing };
     let step = at[n - 1].y - at[0].y;
-    let make = |align: Align, width: f64, word_spacing: f64| -> Option<Shape> {
-        let para = Para { word_spacing, char_spacing: para.char_spacing, line_spacing: step / (n - 1) as f64 / size, indent_first: if (at[0].x - left).abs() < 0.03 * size { 0.0 } else { at[0].x - left }, ..Default::default() };
+    let make = |align: Align, width: f64, word_spacing: f64, min_space: f64| -> Option<Shape> {
+        let para = Para { word_spacing, min_space, squeeze_as_needed: min_space > 0.0, char_spacing: para.char_spacing, line_spacing: step / (n - 1) as f64 / size, indent_first: if (at[0].x - left).abs() < 0.03 * size { 0.0 } else { at[0].x - left }, ..Default::default() };
         let plain = matches!(spans.as_slice(), [s] if text::is_unstyled(s));
         let g = Geometry::Text { text: words.clone(), font: font.clone(), size, spans: if plain { vec![] } else { spans.clone() }, align, wrap: Some(width), para };
         // The same lines, ending where they did.
@@ -273,7 +279,12 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
         Some(s)
     };
     if flush && (n > 2 || spacing > 0.02 * size) {
-        if let Some(s) = make(Align::Justify, widest, 0.0) {
+        // Spaces squeezed to get another word in: as far as in the tightest line.
+        let bare = Para { char_spacing: para.char_spacing, ..Default::default() };
+        let space = text::carets_para(&[TextSpan { text: " ".into(), ..Default::default() }], font, size, size, Align::Left, &bare).last().map_or(0.0, |c| c.0);
+        let least = 1.0 + own[..n - 1].iter().copied().fold(0.0, f64::min) / space.max(0.01 * size);
+        let least = if least > 0.995 { 0.0 } else { (least - 0.01).max(0.3) };
+        if let Some(s) = make(Align::Justify, widest, 0.0, least) {
             return Some(s);
         }
     }
@@ -282,7 +293,7 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     if off || room < widest_all - 0.4 * size {
         return None;
     }
-    make(Align::Left, ragged, spacing)
+    make(Align::Left, ragged, spacing, 0.0)
 }
 
 /// The room between words each line has beyond its font's own.
@@ -306,9 +317,9 @@ mod tests {
     #[test]
     fn paragraphs_come_back_from_pdf() {
         let words = "Shock metamorphism of ordinary chondrites leaves melt veins in which the minerals of the lower mantle of the Earth are found, and these tell how hard the parent bodies hit each other long ago.";
-        for (align, indent_first) in [(Align::Left, 0.0), (Align::Left, 14.0), (Align::Justify, 0.0), (Align::Justify, 14.0)] {
+        for (align, indent_first, min_space) in [(Align::Left, 0.0, 0.0), (Align::Left, 14.0, 0.0), (Align::Justify, 0.0, 0.0), (Align::Justify, 14.0, 0.0), (Align::Justify, 0.0, 0.6), (Align::Justify, 14.0, 0.6)] {
             let text = |t: &str, y: f64, wrap: Option<f64>, align| {
-                let para = Para { indent_first: if wrap.is_some() { indent_first } else { 0.0 }, line_spacing: 1.3, ..Default::default() };
+                let para = Para { indent_first: if wrap.is_some() { indent_first } else { 0.0 }, line_spacing: 1.3, min_space, squeeze_as_needed: min_space > 0.0, ..Default::default() };
                 let mut s = Shape::new(Geometry::Text { text: t.into(), font: "Arial".into(), size: 10.0, spans: vec![], align, wrap, para }, Affine::translate((40.0, y)));
                 (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
                 s
@@ -320,7 +331,7 @@ mod tests {
                 return; // no such font here
             }
             let got: Vec<&Shape> = back.shapes().collect();
-            assert_eq!(got.len(), 6, "{align:?} {indent_first}: {:?}", got.iter().map(|s| &s.geometry).collect::<Vec<_>>());
+            assert_eq!(got.len(), 6, "{align:?} {indent_first} {min_space}: {:?}", got.iter().map(|s| &s.geometry).collect::<Vec<_>>());
             let Geometry::Text { text: t, align: a, wrap: Some(_), .. } = &got[1].geometry else { panic!("{:?}", got[1].geometry) };
             assert_eq!((t.as_str(), *a), (words, align));
             let (a, b) = (doc.pages[0].layers[0].shapes[1].bbox(), got[1].bbox());

@@ -519,7 +519,7 @@ fn framed_text(s: &Shape, world: Affine, version: u16) -> Option<(td::ShapeKind,
         // Only the first paragraph has one here.
         (p.drop_cap_lines, p.drop_cap_gap) = (if out.is_empty() { para.drop_cap } else { 0 }, para.cap_gap.map(|g| g * k));
         // Spaces that only stretch take all the room; others go as far as CorelDRAW's own do.
-        p.word_range_pct = Some(if para.min_space > 0.0 && para.min_space < 1.0 { (para.min_space * 100.0, 300.0) } else { (100.0, 10_000.0) });
+        p.word_range_pct = Some(if para.min_space > 0.0 && para.min_space < 1.0 { (para.min_space * 100.0, if para.squeeze_as_needed { 10_000.0 } else { 300.0 }) } else { (100.0, 10_000.0) });
         let stop = |pos: f64| td::TabStop::left(pos * k);
         // Every paragraph has the list's: tabs are the whole text's when it is opened again.
         let at_list = typed.map(|l| own.indent_left + own.indent_first + l.indent);
@@ -656,6 +656,7 @@ pub(crate) mod tests {
             (Align::Left, 140.0, Para { drop_cap: 2, cap_gap: Some(3.0), ..Default::default() }, vec![]),
             (Align::Left, 140.0, Para { space_after: 6.0, line_spacing: 1.5, ..Default::default() }, vec![]),
             (Align::Justify, 120.0, Para { min_space: 0.6, ..Default::default() }, vec![]),
+            (Align::Justify, 120.0, Para { min_space: 0.6, squeeze_as_needed: true, ..Default::default() }, vec![]),
             (Align::Left, 140.0, Para { char_spacing: 1.0, word_spacing: 2.0, ..Default::default() }, vec![]),
             (Align::Left, 140.0, Para { list: Some(curvexa_core::text::List { bullet: "\u{2022}".into(), indent: 16.0, ..Default::default() }), space_after: 5.0, ..Default::default() }, vec![]),
             (Align::Left, 140.0, Para::default(), vec![run("Heading\n", 18.0), run(words, 10.0)]),

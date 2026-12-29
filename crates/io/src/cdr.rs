@@ -238,6 +238,8 @@ fn paragraph(p: &td::ParagraphStyle, on_path: Option<&td::document::TextOnPath>,
         out.space_after = space_between(p, p, (up + down) * size, out.line_height(size));
         // What CorelDRAW starts from, unless the file says otherwise.
         out.min_space = p.word_range_pct.map_or(0.6, |r| r.0 / 100.0).clamp(0.0, 1.0);
+        // Spaces without a limit go with it (CorelDRAW's own stop at 300 %).
+        out.squeeze_as_needed = out.min_space > 0.0 && out.min_space < 1.0 && p.word_range_pct.is_some_and(|r| r.1 >= 5_000.0);
         if p.bullets {
             let (l, offset) = list(&p.bullet_char, &p.bullet, p.bullet_indent, &first.font_family, size);
             out.list = Some(l);
