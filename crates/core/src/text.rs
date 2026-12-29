@@ -1540,10 +1540,10 @@ mod tests {
         let w = |s: &str| layout(&[run(s)], "Arial", 10.0, 12.0, Align::Left)[0].bounding_box().width();
         assert!((w("abcd") - w("ab\u{AD}cd")).abs() < 0.01, "invisible inside a line");
         let spans = vec![run("aaaa extra\u{AD}ordinary")];
-        let wrapped = wrap_para(&spans, "Arial", 10.0, w("aaaa extra-"), &Para::default());
+        let wrapped = wrap_para(&spans, "Arial", 10.0, super::width("aaaa extra-", "Arial", 10.0), &Para::default());
         assert_eq!(plain(&wrapped), "aaaa extra\u{2028}ordinary");
         // A hard hyphen inside a word breaks the same way; a leading one ("-5") does not.
-        let hard = wrap_para(&[run("aaaa extra-ordinary")], "Arial", 10.0, w("aaaa extra-"), &Para::default());
+        let hard = wrap_para(&[run("aaaa extra-ordinary")], "Arial", 10.0, super::width("aaaa extra-", "Arial", 10.0), &Para::default());
         assert_eq!(plain(&hard), "aaaa extra\u{2028}ordinary");
         assert_eq!(plain(&wrap_para(&[run("aaaa -ordinary")], "Arial", 10.0, w("aaaa -"), &Para::default())), "aaaa\u{0085}-ordinary");
         let c = carets(&wrapped, "Arial", 10.0, 12.0, Align::Left);

@@ -384,13 +384,12 @@ mod tests {
     fn chosen_lines_are_kept() {
         let words = "Shock metamorphism of ordinary chondrites leaves melt veins in which the minerals of the lower mantle of the Earth are found, and these tell how hard the parent bodies hit each other long ago.";
         let run = [TextSpan { text: words.into(), ..Default::default() }];
-        let set = |para: &Para| text::plain(&text::wrap_aligned(&run, "Arial", 10.0, 260.0, para, Align::Justify));
-        let own = set(&Para::default());
+        let set = |t: &str| text::plain(&text::wrap_para(&[TextSpan { text: t.into(), ..Default::default() }], "Arial", 10.0, 260.0, &Para::default()));
+        let own = set(words);
         let Some(end) = own.find(text::SOFT_BREAK) else { return }; // no such font here
         // The first line could hold a word more.
         let sooner = own[..end].rfind(' ').unwrap();
-        let mut chosen = own.replacen(text::SOFT_BREAK, " ", 1);
-        chosen.replace_range(sooner..sooner + 1, &text::SOFT_BREAK.to_string());
+        let chosen = format!("{}{}{}", &own[..sooner], text::SOFT_BREAK, set(&words[sooner + 1..]));
         let para = text::keep_lines(&run, "Arial", 10.0, 260.0, &Para::default(), Align::Justify, &chosen);
         let mut s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align: Align::Justify, wrap: Some(260.0), para }, Affine::translate((40.0, 50.0)));
         (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
