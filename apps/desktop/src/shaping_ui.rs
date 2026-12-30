@@ -36,6 +36,10 @@ pub struct ShapingState {
     pub force: Option<f32>,
     pub last_sketch: Option<ShapeId>,
     pub smart_colour: Color,
+    /// Smart Fill in bitmaps: whether to go by the lines in them, how far colours may differ (%), and the gaps in lines it closes (mm).
+    pub smart_pictures: bool,
+    pub smart_tolerance: f64,
+    pub smart_gap: f64,
     /// Block Shadow window: angle (degrees), depth (mm), colour.
     pub block: Option<(f64, f64, Color)>,
     /// The next click picks the object to copy an effect from.
@@ -64,6 +68,9 @@ impl Default for ShapingState {
             force: None,
             last_sketch: None,
             smart_colour: Color::cmyk(0.0, 0.0, 1.0, 0.0),
+            smart_pictures: true,
+            smart_tolerance: 25.0,
+            smart_gap: 1.0,
             block: None,
             copy_effect: false,
             clone: false,
@@ -140,6 +147,26 @@ impl App {
         }
     }
 
+    /// Adds what Smart Fill made at place `index` of the layer.
+    fn smart_add(&mut self, shape: Shape, index: usize) {
+        let id = self.engine.doc.next_id;
+        let ids = self.apply(Command::Batch(vec![Command::AddShape { page: self.page, layer: self.layer, shape }, Command::Restack { id, page: self.page, layer: self.layer, index }]));
+        if !ids.is_empty() {
+            self.sel = vec![id];
+        }
+    }
+
+    /// The area round `p` in the bitmap that shows there, up to the lines in it and on it.
+    fn picture_field(&self, p: Point) -> Option<kurbo::BezPath> {
+        let (seen, pieces) = shaping::picture_at(&curvexa_core::library::composed(&self.engine.doc, self.page), p)?;
+        let px = 1600.0 / seen.width().max(seen.height());
+        let pm = curvexa_render::render_part(pieces.iter(), seen, px * 72.0)?;
+        let b = curvexa_trace::Bitmap { w: pm.width(), h: pm.height(), rgba: pm.data().to_vec() };
+        let at = (p - seen.origin()) * px;
+        let area = curvexa_trace::field::field(&b, (at.x, at.y), self.shaping.smart_tolerance / 100.0, self.shaping.smart_gap * MM * px)?;
+        Some(Affine::translate(seen.origin().to_vec2()) * Affine::scale(1.0 / px) * area)
+    }
+
     /// Clicks for Smart Fill and Copy Effect From. True when the click was used.
     pub fn shaping_click(&mut self, p: Point, tol: f64) -> bool {
         if self.shaping.copy_effect {
@@ -181,16 +208,27 @@ impl App {
             return true;
         }
         if self.tool == Tool::SmartFill {
+            let fill = Fill::Solid(self.shaping.smart_colour);
+            let shapes = &self.engine.doc.pages[self.page].layers[self.layer].shapes;
+            // A field coloured before gets the new colour.
+            if let Some(id) = shapes.iter().rev().find(|s| shaping::is_tint(s) && !s.locked && s.hit(p, 0.0)).map(|s| s.id) {
+                self.apply(Command::SetFill { id, fill });
+                self.sel = vec![id];
+                return true;
+            }
+            if let Some(area) = self.shaping.smart_pictures.then(|| self.picture_field(p)).flatten() {
+                let index = shaping::tint_place(shapes, p, &area);
+                let mut s = Shape::new(Geometry::Path(area), Affine::IDENTITY);
+                (s.fill, s.stroke, s.blend) = (fill, None, curvexa_core::Blend::Multiply);
+                self.smart_add(s, index);
+                return true;
+            }
             match shaping::smart_fill(&self.engine.doc.pages[self.page], p) {
                 Some(area) => {
                     let mut s = Shape::new(Geometry::Path(area), Affine::IDENTITY);
                     (s.fill, s.stroke) = (Fill::Solid(self.shaping.smart_colour), None);
-                    let doc = &self.engine.doc;
-                    let (id, index) = (doc.next_id, shaping::smart_fill_place(&doc.pages[self.page].layers[self.layer].shapes, p));
-                    let ids = self.apply(Command::Batch(vec![Command::AddShape { page: self.page, layer: self.layer, shape: s }, Command::Restack { id, page: self.page, layer: self.layer, index }]));
-                    if !ids.is_empty() {
-                        self.sel = vec![id];
-                    }
+                    let index = shaping::smart_fill_place(&self.engine.doc.pages[self.page].layers[self.layer].shapes, p);
+                    self.smart_add(s, index);
                 }
                 None => self.status = "Smart Fill: click inside an area closed in by objects or lines".into(),
             }
@@ -268,6 +306,13 @@ impl App {
             Tool::SmartFill => {
                 ui.label("Fill");
                 crate::edit_ui::cmyk_edit(ui, &mut st.smart_colour);
+                ui.checkbox(&mut st.smart_pictures, "Lines in bitmaps").on_hover_text("In a scanned or pasted diagram, fill up to the lines drawn in it. Off: the whole bitmap is one area");
+                ui.add_enabled_ui(st.smart_pictures, |ui| {
+                    ui.label("Tolerance");
+                    ui.add(DragValue::new(&mut st.smart_tolerance).range(1.0..=95.0).speed(0.5).max_decimals(0).suffix(" %")).on_hover_text("How far colours in the area may differ from the one clicked");
+                    ui.label("Close gaps");
+                    ui.add(DragValue::new(&mut st.smart_gap).range(0.0..=20.0).speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text("Openings up to this wide, as in dashed lines, count as closed");
+                });
             }
             Tool::ShapeBuilder => {
                 ui.selectable_value(&mut st.builder_erase, false, "Merge");

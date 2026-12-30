@@ -108,6 +108,33 @@ pub fn smart_fill_place(shapes: &[Shape], p: Point) -> usize {
     shapes.iter().rposition(|s| !s.hidden && s.bbox().contains(p) && s.leaves().iter().any(filled)).map_or(0, |i| i + 1)
 }
 
+/// Whether a piece hides what is under it at some place, or fills it: not the lines and words.
+fn covers(s: &Shape) -> bool {
+    s.shadow.is_none() && (matches!(s.geometry, Geometry::Image { .. }) || !matches!(s.fill, crate::Fill::None) && !matches!(s.geometry, Geometry::Text { .. }))
+}
+
+/// A colour laid over a picture (see [`picture_at`]), so that the lines in it shine through.
+pub fn is_tint(s: &Shape) -> bool {
+    s.blend == crate::Blend::Multiply && matches!((&s.geometry, &s.fill), (Geometry::Path(_), crate::Fill::Solid(_)))
+}
+
+/// Smart Fill in a picture: where the picture is that shows at `p`, if one does, and what is drawn there, for
+/// finding the lines round `p`. Words and earlier tints are left out.
+pub fn picture_at(page: &Page, p: Point) -> Option<(Rect, Vec<Shape>)> {
+    let pieces: Vec<Shape> = page.drawn().into_iter().map(|d| d.1).filter(|s| !is_tint(s) && !matches!(s.geometry, Geometry::Text { .. })).collect();
+    let top = pieces.iter().rev().filter(|s| covers(s)).find(|s| s.hit(p, 0.0)).filter(|s| matches!(s.geometry, Geometry::Image { .. }))?;
+    let seen = top.clip.iter().fold(top.bbox(), |r, (c, _)| r.intersect(c.bounding_box()));
+    (seen.width() > 0.0 && seen.height() > 0.0).then_some((seen, pieces))
+}
+
+/// How far up in `shapes` (one layer) a tint of `area`, found at `p`, goes: above all it lies on but lines and words.
+pub fn tint_place(shapes: &[Shape], p: Point, area: &BezPath) -> usize {
+    let b = area.bounding_box();
+    let on = |l: &Shape| covers(l) && !is_tint(l) && l.bbox().overlaps(b) && region(l).and_then(|r| boolean(&r, area, BoolOp::Intersect).ok()).is_some_and(|r| r.area().abs() > 0.5);
+    let above = shapes.iter().rposition(|s| !s.hidden && s.bbox().overlaps(b) && s.leaves().iter().any(on)).map_or(0, |i| i + 1);
+    above.max(smart_fill_place(shapes, p))
+}
+
 /// How wide the cuts along open lines are.
 const CUT: f64 = 0.04;
 
@@ -727,6 +754,20 @@ mod tests {
         assert!(smart_fill(&pg, Point::new(100.0, 20.0)).is_none(), "open at the top");
         // Over what it lies on, under the lines.
         assert_eq!(smart_fill_place(&[rect(0.0, 0.0, 300.0, 200.0), line("M0 0H300")], Point::new(20.0, 120.0)), 1);
+    }
+
+    /// A tint goes over the picture and the patches on it that its area takes in, under lines and other patches.
+    #[test]
+    fn tints_go_over_pictures() {
+        let picture = Shape::new(Geometry::Image { w: 100.0, h: 100.0, png: vec![].into() }, Affine::IDENTITY);
+        let mut line = rect(0.0, 0.0, 100.0, 100.0);
+        (line.fill, line.stroke) = (Fill::None, Some(crate::Stroke::solid(Color::BLACK, 1.0)));
+        let pg = page(vec![picture, rect(40.0, 40.0, 10.0, 10.0), line, rect(80.0, 80.0, 10.0, 10.0)]);
+        let (seen, _) = picture_at(&pg, Point::new(20.0, 20.0)).unwrap();
+        assert_eq!(seen, Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert!(picture_at(&pg, Point::new(45.0, 45.0)).is_none(), "on the patch");
+        let area = |x: f64| Rect::new(10.0, 10.0, x, x).to_path(0.1);
+        assert_eq!([30.0, 60.0, 95.0].map(|x| tint_place(&pg.layers[0].shapes, Point::new(20.0, 20.0), &area(x))), [1, 2, 4]);
     }
 
     #[test]

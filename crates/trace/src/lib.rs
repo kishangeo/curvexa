@@ -2,6 +2,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 pub mod bitmap;
+pub mod field;
 pub mod filters;
 mod filters_more;
 mod filters_extra;
