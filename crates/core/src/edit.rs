@@ -1388,19 +1388,58 @@ pub fn convert_text(g: &Geometry) -> Option<Geometry> {
     Some(Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: new_wrap, para })
 }
 
-/// Paragraph text with its frame `by` wider (points on the page), its other side staying where it is: the lines
-/// wrap anew. None for other objects, and for text on a path, turned or skewed.
-pub fn widen_frame(s: &Shape, by: f64, on_left: bool) -> Option<Command> {
-    let Geometry::Text { text, font, size, spans, align, wrap: Some(old), para } = &s.geometry else { return None };
-    let [a, b, c, ..] = s.transform.as_coeffs();
-    if b != 0.0 || c != 0.0 || a == 0.0 || para.on_path.is_some() {
+/// The frame of a paragraph text on the page, and whether the text runs past it. A frame without a height of its
+/// own ends with the text. None for other objects, and for text on a path, turned or skewed.
+pub fn text_frame(s: &Shape) -> Option<(kurbo::Rect, bool)> {
+    let r = local_frame(s)?;
+    let ink = (s.transform.inverse()).transform_rect_bbox(s.bbox());
+    let Geometry::Text { size, text, .. } = &s.geometry else { return None };
+    let past = !text.trim().is_empty() && (ink.y1 > r.y1 + 0.05 * size || ink.x1 > r.x1 + size);
+    Some((s.transform.transform_rect_bbox(r), past))
+}
+
+/// The same in the text's own space.
+fn local_frame(s: &Shape) -> Option<kurbo::Rect> {
+    let Geometry::Text { text, font, size, spans, align, wrap: Some(width), para } = &s.geometry else { return None };
+    let [a, b, c, d, ..] = s.transform.as_coeffs();
+    if b != 0.0 || c != 0.0 || a == 0.0 || d == 0.0 || para.on_path.is_some() {
         return None;
     }
-    let width = (old + by / a.abs()).max(*size);
+    let first = spans.first();
+    let (up, down) = crate::text::reach(first.and_then(|r| r.font.as_deref()).unwrap_or(font), first.is_some_and(|r| r.bold), first.is_some_and(|r| r.italic));
+    let top = -up * first.and_then(|r| r.size).unwrap_or(*size);
+    let bottom = if para.frame_height > 0.0 {
+        top + para.frame_height
+    } else if text.trim().is_empty() {
+        down * size
+    } else {
+        s.transform.inverse().transform_rect_bbox(s.bbox()).y1.max(down * size)
+    };
+    let left = -align.origin(*width);
+    Some(kurbo::Rect::new(left, top, left + width, bottom))
+}
+
+/// Paragraph text in the frame `to` (on the page): the lines wrap anew, the letters keep their size.
+pub fn set_text_frame(s: &Shape, to: kurbo::Rect) -> Option<Command> {
+    let old = local_frame(s)?;
+    let Geometry::Text { text, font, size, spans, align, para, .. } = &s.geometry else { return None };
+    let to = s.transform.inverse().transform_rect_bbox(to);
+    // Not smaller than a letter: the side that did not move stays.
+    let side = |old: (f64, f64), to: (f64, f64), least: f64| match to {
+        (a, b) if b - a >= least => to,
+        (a, b) if (b - old.1).abs() < (a - old.0).abs() => (b - least, b),
+        (a, _) => (a, a + least),
+    };
+    let (x0, x1) = side((old.x0, old.x1), (to.x0, to.x1), *size);
+    let (y0, y1) = side((old.y0, old.y1), (to.y0, to.y1), para.line_height(*size));
+    let mut para = para.clone();
+    // A height is only set where it changes: a frame without one grows with its text.
+    if ((y1 - y0) - old.height()).abs() > 1e-6 * size {
+        para.frame_height = y1 - y0;
+    }
     // The text hangs from its alignment's edge.
-    let shift = align.origin(width) - align.origin(*old) - if on_left == (a > 0.0) { width - old } else { 0.0 };
-    let geometry = Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: Some(width), para: para.clone() };
-    let by = kurbo::Affine::translate((a * shift, 0.0));
+    let by = kurbo::Affine::translate(s.transform * kurbo::Point::new(x0 + align.origin(x1 - x0), y0 - old.y0) - s.transform * kurbo::Point::ORIGIN);
+    let geometry = Geometry::Text { text: text.clone(), font: font.clone(), size: *size, spans: spans.clone(), align: *align, wrap: Some(x1 - x0), para };
     Some(Command::Batch(vec![Command::Transform { id: s.id, by }, Command::SetGeometry { id: s.id, geometry }]))
 }
 
@@ -1435,30 +1474,34 @@ mod convert_tests {
     use super::*;
 
     #[test]
-    fn frames_widen_from_either_side() {
+    fn frames_are_set_from_every_handle() {
         use crate::text::Align;
         let words = "The minerals of the lower mantle of the Earth are found in the melt veins of these stones.";
-        for (align, scale) in [(Align::Justify, 1.0), (Align::Right, 2.0), (Align::Center, -1.0)] {
-            for on_left in [false, true] {
+        for (align, a, d) in [(Align::Justify, 1.0, 1.0), (Align::Right, 2.0, 1.0), (Align::Center, -1.0, 1.5), (Align::Left, 1.0, -1.0)] {
+            // Which sides move, inwards by 50 and out by 30 points.
+            for [l, t, r, b] in [[50.0, 0.0, 0.0, 0.0], [0.0, 0.0, -50.0, 0.0], [0.0, -30.0, 0.0, 0.0], [0.0, 0.0, 0.0, 30.0], [50.0, -30.0, 0.0, 0.0], [0.0, 0.0, -50.0, 30.0]] {
                 let mut doc = crate::Document::new(900.0, 400.0);
-                let s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align, wrap: Some(200.0), para: Default::default() }, kurbo::Affine::new([scale, 0.0, 0.0, 1.0, 450.0, 100.0]));
+                let s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align, wrap: Some(200.0), para: Default::default() }, kurbo::Affine::new([a, 0.0, 0.0, d, 450.0, 100.0]));
                 doc.pages[0].layers[0].shapes.push(Shape { id: 1, ..s });
                 doc.next_id = 2;
-                // The frame's sides on the page.
-                let sides = |s: &Shape| {
-                    let Geometry::Text { align, wrap: Some(w), .. } = &s.geometry else { panic!() };
-                    let x = |v: f64| (s.transform * kurbo::Point::new(v - align.origin(*w), 0.0)).x;
-                    (x(0.0).min(x(*w)), x(0.0).max(x(*w)))
-                };
                 let mut e = crate::Engine::new(doc);
-                let was = sides(e.doc.find(1).unwrap());
-                let cmd = widen_frame(e.doc.find(1).unwrap(), -50.0, on_left).unwrap();
+                let (was, past) = text_frame(e.doc.find(1).unwrap()).unwrap();
+                assert!(!past);
+                let want = kurbo::Rect::new(was.x0 + l, was.y0 + t, was.x1 + r, was.y1 + b);
+                let cmd = set_text_frame(e.doc.find(1).unwrap(), want).unwrap();
                 e.apply(cmd).unwrap();
-                let now = sides(e.doc.find(1).unwrap());
-                let want = if on_left { (was.0 + 50.0, was.1) } else { (was.0, was.1 - 50.0) };
-                assert!((now.0 - want.0).abs() + (now.1 - want.1).abs() < 1e-6, "{align:?} {scale} {on_left}: {was:?} {now:?}");
+                let (now, _) = text_frame(e.doc.find(1).unwrap()).unwrap();
+                let Geometry::Text { size, para, .. } = &e.doc.find(1).unwrap().geometry else { panic!() };
+                assert_eq!((*size, para.frame_height > 0.0), (10.0, t != 0.0 || b != 0.0));
+                // A frame narrower but with no height of its own ends where its text does.
+                let foot = para.frame_height > 0.0;
+                let off = (now.x0 - want.x0).abs() + (now.x1 - want.x1).abs() + if foot { (now.y0 - want.y0).abs() + (now.y1 - want.y1).abs() } else { 0.0 };
+                assert!(off < 1e-6, "{align:?} {a} {d}: {want:?} {now:?}");
             }
         }
+        // Too low for its text.
+        let s = Shape::new(Geometry::Text { text: words.into(), font: "Arial".into(), size: 10.0, spans: vec![], align: Align::Left, wrap: Some(100.0), para: crate::text::Para { frame_height: 24.0, ..Default::default() } }, kurbo::Affine::IDENTITY);
+        assert!(text_frame(&s).unwrap().1);
     }
 
     #[test]

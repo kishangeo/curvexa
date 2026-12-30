@@ -53,6 +53,113 @@ pub fn on_pages(pages: &mut [Page]) {
     });
 }
 
+/// A text set as [`line`] knows them: its runs, font, size and settings.
+fn simple(s: &Shape) -> Option<(Vec<TextSpan>, &str, f64, &Para)> {
+    let Geometry::Text { text: t, font, size, spans, align: Align::Left, wrap: None, para } = &s.geometry else { return None };
+    let bare = Para { word_spacing: para.word_spacing, char_spacing: para.char_spacing, ..Default::default() };
+    (*para == bare && !t.contains(['\n', '\t']) && s.stroke.is_none()).then(|| (text::runs(t, spans), font.as_str(), *size, para))
+}
+
+/// `s` without the spaces before its first word.
+fn trimmed(mut s: Shape) -> Shape {
+    let n = match &s.geometry {
+        Geometry::Text { text: t, .. } => t.chars().take_while(|c| *c == ' ').count(),
+        _ => 0,
+    };
+    let Some((runs, font, size, para)) = simple(&s).filter(|r| n > 0 && text::char_count(&r.0) > n) else { return s };
+    let by = text::carets_para(&runs[..], font, size, size, Align::Left, para)[n].0;
+    let left = text::slice(&runs, n..text::char_count(&runs));
+    let Geometry::Text { text: t, spans, .. } = &mut s.geometry else { return s };
+    (*t, *spans) = (text::plain(&left), if matches!(left.as_slice(), [r] if text::is_unstyled(r)) { vec![] } else { left });
+    s.transform *= Affine::translate((by, 0.0));
+    s.path_cache = Default::default();
+    s
+}
+
+/// Two pieces of one line, the second going on where the first stops, as one text.
+fn piece(a: &Shape, b: &Shape) -> Option<Shape> {
+    let ((r0, font, size, p0), (r1, .., p1)) = (simple(a)?, simple(b)?);
+    // Their letters may be spread a little differently: those of the longer one count.
+    let long = if text::char_count(&r0) > text::char_count(&r1) { p0 } else { p1 };
+    let mut plain = [a.clone(), b.clone()];
+    for s in &mut plain {
+        if let Geometry::Text { para, .. } = &mut s.geometry {
+            para.char_spacing = 0.0;
+        }
+    }
+    let at = below(&plain[0], &plain[1]).filter(|p| p.y.abs() < 0.02 * size)?;
+    let ends = |r: &[TextSpan], p: &Para| text::carets_para(r, font, size, size, Align::Left, p).last().map_or(0.0, |c| c.0);
+    let (first, second) = (ends(&r0, p0), ends(&r1, p1));
+    let gap = at.x - first;
+    let words = text::plain(&r0);
+    if gap < -0.15 * size || gap > 0.7 * size || crate::pdf_import::list_marker(words.trim_end()) {
+        return None;
+    }
+    let mut runs = r0;
+    if gap > 0.18 * size && !words.ends_with(' ') && !text::plain(&r1).starts_with(' ') {
+        runs.last_mut()?.text.push(' ');
+    }
+    let cut = text::char_count(&runs);
+    for r in &r1 {
+        push(&mut runs, r);
+    }
+    let spaces = text::plain(&runs).matches(' ').count() as f64;
+    let mut para = Para { char_spacing: long.char_spacing, ..Default::default() };
+    if spaces > 0.0 {
+        para.word_spacing = (at.x + second - ends(&runs, &para)) / spaces;
+    }
+    // Each still where it was.
+    let carets = text::carets_para(&runs, font, size, size, Align::Left, &para);
+    if (carets.get(cut)?.0 - at.x).abs() > 0.05 * size || (carets.last()?.0 - at.x - second).abs() > 0.05 * size {
+        return None;
+    }
+    let mut s = a.clone();
+    let bare = matches!(runs.as_slice(), [r] if text::is_unstyled(r));
+    s.geometry = Geometry::Text { text: text::plain(&runs), font: font.into(), size, spans: if bare { vec![] } else { runs }, align: Align::Left, wrap: None, para };
+    s.path_cache = Default::default();
+    Some(s)
+}
+
+/// Whether it shows the same with the text `t` drawn after `o` as before it.
+fn apart(t: &Shape, o: &Shape) -> bool {
+    let solid = |s: &Shape| s.opacity == 1.0 && s.blend.is_normal() && s.fade.is_none() && s.mask.is_none() && s.stroke.is_none() && matches!(s.fill, curvexa_core::Fill::Solid(_));
+    let wide = o.stroke.as_ref().map_or(0.0, |k| k.width);
+    let (a, b) = (t.bbox(), o.bbox().inflate(wide, wide));
+    let shades = t.shadow.is_some() || o.shadow.is_some();
+    !shades && (a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0 || solid(t) && solid(o) && t.fill == o.fill)
+}
+
+/// Lines and pieces of lines made ready: what is drawn between a line and the next (its shade, an underline)
+/// goes behind them where that shows the same, and pieces of a line become one.
+fn ready(old: Vec<Shape>) -> Vec<Shape> {
+    let is_text = |s: &Shape| matches!(s.geometry, Geometry::Text { .. });
+    let mut out: Vec<Shape> = Vec::with_capacity(old.len());
+    let mut between: Vec<Shape> = vec![];
+    for s in old {
+        if !is_text(&s) {
+            between.push(s);
+            continue;
+        }
+        let s = trimmed(s);
+        let last = out.last().filter(|l| is_text(l) && !between.is_empty() && between.len() < 9);
+        let next = last.zip(simple(&s)).is_some_and(|(l, (_, _, size, _))| {
+            let p = l.transform.inverse() * s.transform * Point::ZERO;
+            p.y > -0.1 * size && p.y < 2.5 * size && (p.y < 0.1 * size || p.x.abs() < 5.0 * size)
+        });
+        for o in between.drain(..) {
+            // Not past more lines than a page has.
+            let texts = if next { out.iter().rev().take(200).take_while(|t| is_text(t) && apart(t, &o)).count() } else { 0 };
+            out.insert(out.len() - texts, o);
+        }
+        match out.last().and_then(|l| piece(l, &s)) {
+            Some(whole) => *out.last_mut().unwrap() = whole,
+            None => out.push(s),
+        }
+    }
+    out.append(&mut between);
+    out
+}
+
 /// Joins the lines of paragraphs in `shapes` (in drawing order).
 pub(crate) fn join(shapes: &mut Vec<Shape>) {
     for s in shapes.iter_mut() {
@@ -62,7 +169,7 @@ pub(crate) fn join(shapes: &mut Vec<Shape>) {
             _ => {}
         }
     }
-    let old = std::mem::take(shapes);
+    let old = ready(std::mem::take(shapes));
     let mut lines: Vec<Option<Line>> = old.iter().map(line).collect();
     if lines.iter().flatten().count() < 2 {
         *shapes = old;
@@ -70,10 +177,14 @@ pub(crate) fn join(shapes: &mut Vec<Shape>) {
     }
     // Pieces side by side on one line (in a table, or where a formula comes between) are not whole lines.
     for i in 1..old.len() {
-        if let (Geometry::Text { size, .. }, Geometry::Text { .. }) = (&old[i - 1].geometry, &old[i].geometry) {
+        if let (Geometry::Text { size, text: mark, .. }, Geometry::Text { text: words, .. }) = (&old[i - 1].geometry, &old[i].geometry) {
             let p = old[i - 1].transform.inverse() * old[i].transform * Point::ZERO;
             if p.y.abs() < 0.6 * size {
-                (lines[i - 1], lines[i]) = (None, None);
+                lines[i - 1] = None;
+                // What follows the number of a list is.
+                if !crate::pdf_import::list_marker(mark.trim_end()) || words.len() < 25 {
+                    lines[i] = None;
+                }
             }
         }
     }
@@ -342,10 +453,11 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     }
     // Sure to fail: seen without setting it.
     let off = lines.iter().zip(&own).any(|(l, s)| ((s - spacing) * l.words.matches(' ').count() as f64).abs() > 0.22 * size);
-    if off || room < widest_all - 0.4 * size {
+    if off {
         return None;
     }
-    make(Align::Left, ragged, spacing, 0.0, false)
+    let own = if room < widest_all - 0.4 * size { None } else { make(Align::Left, ragged, spacing, 0.0, false) };
+    own.or_else(|| make(Align::Left, ragged, spacing, 0.0, true))
 }
 
 /// The joined `words` with their line ends where `lines` have them.
@@ -402,6 +514,53 @@ mod tests {
         assert_eq!(t, words);
         assert_eq!(text::plain(&g.text_runs().unwrap().0), chosen);
         assert!(near(single[0].bbox(), s.bbox()));
+    }
+
+    /// Word processors shade every line on its own and cut lines in pieces; a list's number stands before its text.
+    #[test]
+    fn shaded_lines_and_pieces_join() {
+        let words = "Shock metamorphism of ordinary chondrites leaves melt veins in which the minerals of the lower mantle of the Earth are found, and these tell how hard the parent bodies hit each other long ago.";
+        let text = |t: &str, x: f64, y: f64, wrap: Option<f64>, para: Para| {
+            let mut s = Shape::new(Geometry::Text { text: t.into(), font: "Arial".into(), size: 10.0, spans: vec![], align: Align::Left, wrap, para }, Affine::translate((x, y)));
+            (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+            s
+        };
+        let whole = text(words, 40.0, 50.0, Some(260.0), Para { line_spacing: 1.3, indent_first: 14.0, ..Default::default() });
+        let single = lines(&whole).unwrap();
+        if single.len() < 3 {
+            return; // no such font here
+        }
+        let shade = |i: usize, dark: bool| {
+            let mut s = Shape::new(Geometry::Rect { w: 260.0, h: 13.0, radius: 0.0 }, Affine::translate((40.0, 40.0 + 13.0 * i as f64)));
+            (s.fill, s.stroke) = (Fill::Solid(Color::cmyk(0.0, 0.0, 0.0, if dark { 0.5 } else { 0.05 })), None);
+            s
+        };
+        let mut v = vec![text("3.", 40.0, 50.0, None, Para::default())];
+        for (i, l) in single.iter().enumerate() {
+            v.push(shade(i, false));
+            // The second line in two pieces, cut in a word.
+            let Geometry::Text { text: t, font, size, para, .. } = &l.geometry else { panic!() };
+            let cut = 1;
+            if i == 1 {
+                let x = text::carets_para(&[TextSpan { text: t.clone(), ..Default::default() }], font, *size, *size, Align::Left, para)[cut].0;
+                let [.., at_x, y] = l.transform.as_coeffs();
+                v.extend([text(&t[..cut], at_x, y, None, para.clone()), text(&t[cut..], at_x + x, y, None, para.clone())]);
+            } else {
+                v.push(l.clone());
+            }
+        }
+        let n = single.len();
+        join(&mut v);
+        let kinds: Vec<bool> = v.iter().map(|s| matches!(s.geometry, Geometry::Text { .. })).collect();
+        assert_eq!((v.len(), kinds[n + 1]), (n + 2, true), "{:?}", v.iter().map(|s| &s.geometry).collect::<Vec<_>>());
+        let Geometry::Text { text: t, wrap: Some(_), .. } = &v[n + 1].geometry else { panic!("{:?}", v[n + 1].geometry) };
+        assert_eq!(t, words);
+        let (a, b) = (whole.bbox(), v[n + 1].bbox());
+        assert!((a.x0 - b.x0).abs() + (a.y0 - b.y0).abs() + (a.x1 - b.x1).abs() + (a.y1 - b.y1).abs() < 1.0, "{a:?} {b:?}");
+        // What covers a line stays above it.
+        let mut v = vec![single[0].clone(), shade(0, true), single[1].clone()];
+        join(&mut v);
+        assert!(matches!(v[1].geometry, Geometry::Rect { .. }));
     }
 
     /// The lines of a paragraph come back from a PDF as one text that wraps as it did; others stay apart.

@@ -663,6 +663,17 @@ impl App {
         }
     }
 
+    /// The frame of the one paragraph text selected, and whether its text runs past it.
+    fn text_frame(&self) -> Option<(Rect, bool)> {
+        let [id] = self.sel[..] else { return None };
+        curvexa_core::edit::text_frame(self.engine.doc.find(id)?)
+    }
+
+    /// What the size handles stand round: a paragraph's frame, or the selection.
+    fn handle_box(&self) -> Option<Rect> {
+        self.text_frame().map(|f| f.0).or_else(|| self.engine.doc.bbox_of(&self.sel))
+    }
+
     fn begin_drag(&mut self, start: Point, tol: f64, shift: bool) -> Drag {
         let hit = self.engine.doc.pages[self.page].hit(start, tol);
         match self.tool {
@@ -696,7 +707,7 @@ impl App {
                 if let Some(i) = self.persp.as_ref().and_then(|v| v.iter().position(|q| (*q - start).hypot() <= tol * 2.0)) {
                     return Drag::GridVanish(i);
                 }
-                if let Some(b) = self.engine.doc.bbox_of(&self.sel) {
+                if let Some(b) = self.handle_box() {
                     for (hx, hy) in HANDLES {
                         let handle = Point::new(b.x0 + hx * b.width(), b.y0 + hy * b.height());
                         if (handle - start).hypot() <= tol * 1.5 {
@@ -957,11 +968,15 @@ impl App {
             }
             Drag::Scale { anchor, handle, axes } => {
                 let (a, h, (ax, ay)) = (*anchor, *handle, *axes);
-                // The side handles of a paragraph text set its frame's width; Ctrl stretches the letters.
-                if let ([id], true, false) = (&self.sel[..], ax && !ay, ctrl) {
-                    let on_left = h.x < a.x;
-                    let by = if on_left { h.x - p.x } else { p.x - h.x };
-                    if let Some(cmd) = self.engine.base().find(*id).and_then(|s| curvexa_core::edit::widen_frame(s, by, on_left)) {
+                // The handles of a paragraph text set its frame; Ctrl stretches the letters.
+                if let ([id], false) = (&self.sel[..], ctrl) {
+                    let cmd = self.engine.base().find(*id).and_then(|s| {
+                        let old = curvexa_core::edit::text_frame(s)?.0;
+                        let (x0, x1) = if ax { (a.x, p.x) } else { (old.x0, old.x1) };
+                        let (y0, y1) = if ay { (a.y, p.y) } else { (old.y0, old.y1) };
+                        curvexa_core::edit::set_text_frame(s, Rect::from_points((x0, y0), (x1, y1)))
+                    });
+                    if let Some(cmd) = cmd {
                         self.preview(cmd);
                         return;
                     }
@@ -1268,8 +1283,14 @@ impl App {
             if r.width() < 2.0 {
                 return None;
             }
-            let geometry = Geometry::Text { text: String::new(), font: self.font.clone(), size: 24.0, spans: vec![], align: Default::default(), wrap: Some(r.width()), para: Default::default() };
-            let mut t = Shape::new(geometry, Affine::translate((r.x0, r.y0 + 24.0 * 0.85)));
+            // As tall as drawn, if a line fits.
+            let mut para = curvexa_core::text::Para::default();
+            if r.height() > para.line_height(24.0) {
+                para.frame_height = r.height();
+            }
+            let up = curvexa_core::text::reach(&self.font, false, false).0;
+            let geometry = Geometry::Text { text: String::new(), font: self.font.clone(), size: 24.0, spans: vec![], align: Default::default(), wrap: Some(r.width()), para };
+            let mut t = Shape::new(geometry, Affine::translate((r.x0, r.y0 + 24.0 * up)));
             (t.fill, t.stroke) = (Fill::Solid(Color::BLACK), None);
             return Some(t);
         }
@@ -2177,9 +2198,18 @@ impl App {
                     }
                 }
             }
-        } else if let Some(b) = self.engine.doc.bbox_of(&self.sel) {
+        } else if let Some(b) = if self.rotate_mode { self.engine.doc.bbox_of(&self.sel) } else { self.handle_box() } {
             let r = view.transform_rect_bbox(b);
-            painter.rect_stroke(ERect::from_min_max(pos(r.origin()), pos(Point::new(r.x1, r.y1))), 0.0, thin, StrokeKind::Outside);
+            match self.text_frame() {
+                // A paragraph's frame, red where the text runs past it.
+                Some((_, past)) if !self.rotate_mode => {
+                    let c = [r.origin(), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1), r.origin()].map(pos);
+                    painter.extend(egui::Shape::dashed_line(&c, if past { EStroke::new(1.0, Color32::from_rgb(0xE5, 0x48, 0x4D)) } else { thin }, 4.0, 3.0));
+                }
+                _ => {
+                    painter.rect_stroke(ERect::from_min_max(pos(r.origin()), pos(Point::new(r.x1, r.y1))), 0.0, thin, StrokeKind::Outside);
+                }
+            }
             if self.tool == Tool::Pick && self.rotate_mode {
                 // Corners turn (round handles), sides skew (diamonds), the target is the pivot.
                 for (hx, hy) in HANDLES {
