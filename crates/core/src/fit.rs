@@ -40,6 +40,11 @@ pub fn curves(path: impl IntoIterator<Item = PathEl>, tol: f64) -> BezPath {
     out
 }
 
+/// How far `p` is from the line between `a` and `b`.
+pub fn apart(p: Point, a: Point, b: Point) -> f64 {
+    kurbo::Line::new(a, b).nearest(p, 1e-6).distance_sq.sqrt()
+}
+
 fn unit(v: Vec2) -> Vec2 {
     let l = v.hypot();
     if l > 1e-12 { v / l } else { Vec2::ZERO }
@@ -121,11 +126,29 @@ fn fit(run: &[Point], t0: Vec2, t1: Vec2, tol: f64, out: &mut BezPath) {
     let n = run.len();
     let (a, b) = (run[0], run[n - 1]);
     let chord = b - a;
-    let off = |p: &Point| kurbo::Line::new(a, b).nearest(*p, 1e-6).distance_sq.sqrt();
+    let off = |p: &Point| apart(*p, a, b);
     if n == 2 || (run.iter().all(|p| off(p) < tol * 0.15) && t0.dot(chord) > 0.0 && t1.dot(chord) < 0.0) {
         out.line_to(b);
         return;
     }
+    let split = match one(run, t0, t1, tol) {
+        Ok(c) => {
+            out.curve_to(c.p1, c.p2, c.p3);
+            return;
+        }
+        Err(i) => i.clamp((n / 8).max(1), n - 1 - (n / 8).max(1)),
+    };
+    let h = 4.0 * tol;
+    let t = unit(toward(run, split, h, false) - toward(run, split, h, true));
+    let t = if t == Vec2::ZERO { unit(run[split + 1] - run[split]) } else { t };
+    fit(&run[..=split], t0, -t, tol, out);
+    fit(&run[split..], t, t1, tol, out);
+}
+
+/// One curve through three points or more, leaving along `t0` and arriving against `t1`, within `tol` of them all;
+/// else where it was furthest off.
+pub fn one(run: &[Point], t0: Vec2, t1: Vec2, tol: f64) -> Result<CubicBez, usize> {
+    let n = run.len();
     let mut u = vec![0.0];
     for w in run.windows(2) {
         u.push(u[u.len() - 1] + (w[1] - w[0]).hypot());
@@ -144,8 +167,7 @@ fn fit(run: &[Point], t0: Vec2, t1: Vec2, tol: f64, out: &mut BezPath) {
             })
         };
         if err <= tol && !strays() {
-            out.curve_to(c.p1, c.p2, c.p3);
-            return;
+            return Ok(c);
         }
         split = at;
         if err > tol * 8.0 {
@@ -161,12 +183,7 @@ fn fit(run: &[Point], t0: Vec2, t1: Vec2, tol: f64, out: &mut BezPath) {
             }
         }
     }
-    let split = split.clamp((n / 8).max(1), n - 1 - (n / 8).max(1));
-    let h = 4.0 * tol;
-    let t = unit(toward(run, split, h, false) - toward(run, split, h, true));
-    let t = if t == Vec2::ZERO { unit(run[split + 1] - run[split]) } else { t };
-    fit(&run[..=split], t0, -t, tol, out);
-    fit(&run[split..], t, t1, tol, out);
+    Err(split)
 }
 
 /// The cubic nearest `run` (least squares) with its handles along `t0` and `t1`.

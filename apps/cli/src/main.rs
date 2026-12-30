@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
   curvexa-cli cdr <in> <out.cdr> [version]              CDR file (version 7 to 27; default 14)
   curvexa-cli script <in.cvx|cdr|new> <script.rhai> <out.cvx|png|svg|pdf|cdr> [--select all]
                                                          run a script (\"new\": an empty A4 page); --select all starts with every object selected
-  curvexa-cli trace <image> <out.cvx|svg|pdf|png> [--preset logo|lineart|detailed|clipart|low|high] [--colours n] [--centreline] [--keep]
+  curvexa-cli trace <image> <out.cvx|svg|pdf|png> [--preset logo|lineart|detailed|clipart|low|high|technical|drawing] [--colours n] [--centreline] [--keep]
                                                          trace a bitmap (PNG, JPEG, BMP, GIF, WebP, TIFF) into curves";
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -218,7 +218,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let bytes = fs::read(input).map_err(|e| format!("{input}: {e}"))?;
             let b = curvexa_trace::Bitmap::decode(&bytes)?;
             let mut o = outline::preset(Preset::Logo);
-            let (mut centre, mut keep) = (false, false);
+            let mut keep = false;
             let mut it = rest.iter();
             while let Some(&flag) = it.next() {
                 match flag {
@@ -230,11 +230,13 @@ fn run(args: &[String]) -> Result<(), String> {
                             Some("clipart") => Preset::Clipart,
                             Some("low") => Preset::LowQualityImage,
                             Some("high") => Preset::HighQualityImage,
+                            Some("technical") => Preset::Technical,
+                            Some("drawing") => Preset::LineDrawing,
                             p => return Err(format!("unknown preset {p:?}")),
                         })
                     }
                     "--colours" => o.colours = it.next().and_then(|s| s.parse().ok()).ok_or("--colours needs a number")?,
-                    "--centreline" => centre = true,
+                    "--centreline" => (o.centreline, o.merge) = (true, false),
                     "--keep" => keep = true,
                     _ => return Err(format!("unknown option {flag}")),
                 }
@@ -244,13 +246,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let doc = Document::new(w, h);
             let mut image = curvexa_core::Shape::new(curvexa_core::Geometry::Image { w, h, png: b.png().into() }, kurbo::Affine::IDENTITY);
             image.stroke = None;
-            let traced = if centre {
-                curvexa_trace::centreline::centreline_image(&image, 0.5, 0.5)?
-            } else {
-                let (g, t) = outline::trace_image(&image, &o)?;
-                eprintln!("{} curves, {} colours, {} nodes", t.shapes.len(), t.colours.len(), t.nodes);
-                g
-            };
+            let (traced, t) = outline::trace_image(&image, &o)?;
+            eprintln!("{}", t.note());
             let mut add = vec![traced];
             if keep {
                 add.insert(0, image);

@@ -909,7 +909,7 @@ impl App {
                 let mut pick: Option<std::path::PathBuf> = None;
                 ui.horizontal(|ui| {
                     if ui.button("Choose image...").on_hover_text("Any picture file becomes the tile").clicked() {
-                        pick = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif", "webp", "tga", "jp2"]).pick_file();
+                        pick = rfd::FileDialog::new().add_filter("Images", &crate::PICTURES).pick_file();
                     }
                     let textures = crate::bitmaps_ui::corel_files("Textures", &["tif", "tiff", "bmp", "jpg"]);
                     if !textures.is_empty() {

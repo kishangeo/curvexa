@@ -90,6 +90,9 @@ fn shot_script() -> Vec<String> {
     std::env::var("CURVEXA_SHOT_CLICKS").map_or(vec![], |s| s.split(';').map(str::to_string).collect())
 }
 
+/// Pictures a file can be.
+pub const PICTURES: [&str; 17] = ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "tga", "ico", "pbm", "pgm", "ppm", "jp2", "j2k", "j2c", "jpf"];
+
 /// Reads any drawing Curvexa opens: the document, the path Save should use
 /// (None for other formats, so Save never overwrites them) and a status note.
 fn load_any(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), String> {
@@ -103,6 +106,16 @@ fn load_any(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), 
         let (doc, notes) = curvexa_io::load(p).map_err(fail)?;
         let note = notes.first().cloned().unwrap_or_else(|| format!("Opened {}", p.display()));
         return Ok((doc, None, note));
+    }
+    if PICTURES.contains(&ext.as_str()) {
+        // On a page of its own size.
+        let mut s = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| image_shape(b, &Document::default().pages[0])).map_err(fail)?;
+        let Geometry::Image { w, h, .. } = s.geometry else { return Err(fail("not a readable image".into())) };
+        let mut doc = Document::new(w, h);
+        (s.id, s.transform) = (doc.next_id, Affine::IDENTITY);
+        doc.next_id += 1;
+        doc.pages[0].layers[0].shapes.push(s);
+        return Ok((doc, None, format!("Opened {}", p.display())));
     }
     let doc = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::read_cvx(&b)).map_err(fail)?;
     Ok((doc, Some(p.to_path_buf()), String::new()))
@@ -1669,7 +1682,7 @@ impl App {
 
     fn open_dialog(&mut self) {
         if self.confirm_discard() {
-            let pick = rfd::FileDialog::new().add_filter("Drawings", &curvexa_io::LOADABLE).add_filter("Curvexa", &["cvx", "odraw"]).pick_file();
+            let pick = rfd::FileDialog::new().add_filter("Drawings", &curvexa_io::LOADABLE).add_filter("Curvexa", &["cvx", "odraw"]).add_filter("Pictures", &PICTURES).pick_file();
             if let Some(p) = pick {
                 self.open_path_bg(p);
             }
@@ -1768,7 +1781,7 @@ impl App {
             // A bitmap tile from any image file, or one of CorelDRAW's own textures when it is installed.
             let mut pick: Option<PathBuf> = None;
             if ui.selectable_label(false, "Bitmap from file...").clicked() {
-                pick = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif", "webp", "tga", "jp2"]).pick_file();
+                pick = rfd::FileDialog::new().add_filter("Images", &PICTURES).pick_file();
             }
             let textures = crate::bitmaps_ui::corel_files("Textures", &["tif", "tiff", "bmp", "jpg"]);
             if !textures.is_empty() {
@@ -3908,6 +3921,17 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use curvexa_core::Shape;
+
+    #[test]
+    fn a_picture_opens_on_a_page_of_its_size() {
+        let p = std::env::temp_dir().join(format!("curvexa-picture-{}.PNG", std::process::id()));
+        std::fs::write(&p, curvexa_trace::Bitmap { w: 40, h: 20, rgba: vec![90; 3200] }.png()).unwrap();
+        let (doc, save, _) = load_any(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!((doc.pages[0].width, doc.pages[0].height, doc.shapes().count()), (30.0, 15.0, 1));
+        // Save never writes a drawing over the picture.
+        assert!(save.is_none() && doc.find(doc.next_id - 1).is_some());
+    }
 
     #[test]
     fn a_new_drawing_keeps_the_settings() {

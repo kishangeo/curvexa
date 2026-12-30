@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, ComboBox, Vec2};
 use crate::ui_style::{DragValue, Slider};
 use kurbo::Affine;
 
-/// The open Outline Trace window.
+/// The open Trace Bitmap window.
 pub struct TraceDialog {
     id: curvexa_core::ShapeId,
     preset: Preset,
@@ -21,8 +21,8 @@ pub struct TraceDialog {
     /// The options the preview was made with, its image and the trace's numbers.
     shown: Option<(TraceOptions, egui::TextureHandle, Vec<[u8; 3]>, usize)>,
     before: Option<egui::TextureHandle>,
-    /// The bitmap at most 400 pixels across: what the preview traces.
-    small: Option<std::sync::Arc<Bitmap>>,
+    /// The bitmap at most 1600 pixels across: what the preview traces.
+    copy: Option<std::sync::Arc<Bitmap>>,
     /// The preview being traced on a worker thread, with the options it uses.
     job: Option<(TraceOptions, std::sync::mpsc::Receiver<Option<(tiny_skia::Pixmap, Vec<[u8; 3]>, usize)>>)>,
 }
@@ -281,6 +281,9 @@ impl App {
 
     /// Traces of the selected bitmaps added over them, selected.
     fn add_traces(&mut self, traces: Vec<(curvexa_core::ShapeId, Shape)>, keep: bool) {
+        if traces.is_empty() {
+            return;
+        }
         let mut cmds = vec![];
         for (id, g) in traces {
             if !keep {
@@ -304,7 +307,7 @@ impl App {
             for s in images {
                 match outline::trace_image(&s, &TraceOptions::default()) {
                     Ok((g, t)) => {
-                        note = format!("Traced: {} curves, {} colours, {} nodes", t.shapes.len(), t.colours.len(), t.nodes);
+                        note = format!("Traced: {}", t.note());
                         out.push((s.id, g));
                     }
                     Err(e) => note = format!("Trace failed: {e}"),
@@ -328,15 +331,11 @@ impl App {
         }
     }
 
-    fn centreline_trace(&mut self) {
-        let mut out = vec![];
-        for s in self.selected_images() {
-            match curvexa_trace::centreline::centreline_image(&s, 0.5, 0.5) {
-                Ok(g) => out.push((s.id, g)),
-                Err(e) => self.status = format!("Trace failed: {e}"),
-            }
+    /// The trace window, for the first bitmap selected.
+    fn trace_dialog(&mut self, preset: Preset) {
+        if let Some(s) = self.selected_images().first() {
+            self.bitmap_dialogs.trace = Some(TraceDialog { id: s.id, preset, o: outline::preset(preset), keep_original: false, shown: None, before: None, copy: None, job: None });
         }
-        self.add_traces(out, true);
     }
 
     pub fn bitmaps_menu(&mut self, ui: &mut egui::Ui) {
@@ -350,12 +349,10 @@ impl App {
             self.quick_trace();
         }
         if ui.add_enabled(has_trace, egui::Button::new("Outline Trace...")).clicked() {
-            if let Some(s) = self.selected_images().first() {
-                self.bitmap_dialogs.trace = Some(TraceDialog { id: s.id, preset: Preset::Logo, o: TraceOptions::default(), keep_original: false, shown: None, before: None, small: None, job: None });
-            }
+            self.trace_dialog(Preset::Logo);
         }
-        if ui.add_enabled(has, egui::Button::new("Centreline Trace")).on_hover_text("Line art traced down the middle of each stroke").clicked() {
-            self.centreline_trace();
+        if ui.add_enabled(has_trace, egui::Button::new("Centreline Trace...")).on_hover_text("Line art traced down the middle of each stroke").clicked() {
+            self.trace_dialog(Preset::Technical);
         }
         ui.separator();
         ui.add_enabled_ui(has, |ui| {
@@ -921,13 +918,13 @@ impl App {
     fn trace_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.bitmap_dialogs.trace.take() else { return };
         let Some(image) = self.engine.doc.find(d.id).cloned() else { return };
-        // The preview traces a copy at most 400 px across, so it keeps up with the sliders.
-        if d.small.is_none() {
-            d.small = Bitmap::of(&image).map(|b| small(&b, 400).into());
+        // Most bitmaps as they are (thin lines go when they are made smaller), large ones less so to keep up.
+        if d.copy.is_none() {
+            d.copy = Bitmap::of(&image).map(|b| small(&b, 1600).into());
         }
-        let Some(prev) = d.small.clone() else { return };
+        let Some(prev) = d.copy.clone() else { return };
         if d.before.is_none() {
-            let pm = tiny_skia::Pixmap::decode_png(&prev.png()).ok();
+            let pm = tiny_skia::Pixmap::decode_png(&small(&prev, 800).png()).ok();
             d.before = pm.map(|pm| texture(ctx, "trace_before", &pm));
         }
         let dragging = ctx.input(|i| i.pointer.any_down());
@@ -951,14 +948,15 @@ impl App {
             std::thread::spawn(move || {
                 let r = outline::trace(&prev, &o).ok().and_then(|t| {
                     let (colours, nodes) = (t.colours.clone(), t.nodes);
-                    rasterise(t.shapes, Affine::IDENTITY, prev.w, prev.h, true).map(|pm| (pm, colours, nodes))
+                    let k = (800.0 / prev.w.max(prev.h) as f64).min(1.0);
+                    rasterise(t.shapes, Affine::scale(k), (prev.w as f64 * k).round() as u32, (prev.h as f64 * k).round() as u32, true).map(|pm| (pm, colours, nodes))
                 });
                 let _ = tx.send(r);
             });
             d.job = Some((d.o, rx));
         }
         let (mut open, mut ok, mut drop_colour) = (true, false, None);
-        crate::ui_style::window("Outline Trace").collapsible(false).resizable(true).default_width(760.0).open(&mut open).show(ctx, |ui| {
+        crate::ui_style::window("Trace Bitmap").collapsible(false).resizable(true).default_width(760.0).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Preset");
                 let name = outline::PRESETS.iter().find(|p| p.0 == d.preset).map_or("", |p| p.1);
@@ -976,12 +974,17 @@ impl App {
                     let k = (wmax / prev.w as f32).min(320.0 / prev.h as f32);
                     Vec2::new(prev.w as f32 * k, prev.h as f32 * k)
                 };
-                c[0].label("Before");
+                c[0].horizontal(|ui| ui.label("Before"));
                 if let Some(t) = &d.before {
                     let sz = fit(&c[0]);
                     c[0].image((t.id(), sz));
                 }
-                c[1].label("After");
+                c[1].horizontal(|ui| {
+                    ui.label("After");
+                    if d.job.is_some() {
+                        ui.add(egui::Spinner::new().size(12.0));
+                    }
+                });
                 if let Some((_, t, _, _)) = &d.shown {
                     let sz = fit(&c[1]);
                     c[1].image((t.id(), sz));
@@ -989,6 +992,7 @@ impl App {
             });
             ui.separator();
             ui.horizontal(|ui| {
+                ui.checkbox(&mut d.o.centreline, "Centreline").on_hover_text("Lines down the middle of each stroke, instead of shapes round their edges");
                 ui.checkbox(&mut d.o.mono, "Black and white");
                 if d.o.mono {
                     ui.add(Slider::new(&mut d.o.threshold, 0.05..=0.95).text("Threshold"));
@@ -1008,12 +1012,12 @@ impl App {
                 if ui.checkbox(&mut overlap, "Remove object overlap").changed() {
                     d.o.stacked = !overlap;
                 }
-                ui.checkbox(&mut d.o.merge, "Merge adjacent objects of the same colour");
+                ui.checkbox(&mut d.o.merge, "Merge objects of the same colour");
                 ui.add_enabled(!d.o.merge, egui::Checkbox::new(&mut d.o.group, "Group objects by colour"));
             });
             if let Some((_, _, colours, nodes)) = &d.shown {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{} colours, {} nodes:", colours.len(), nodes));
+                    ui.label(format!("{} colour{}, {nodes} nodes:", colours.len(), if colours.len() == 1 { "" } else { "s" }));
                     for c in colours {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::click());
                         ui.painter().rect_filled(r, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
@@ -1042,7 +1046,7 @@ impl App {
             self.status = "Tracing...".into();
             std::thread::spawn(move || {
                 let r = match outline::trace_image(&image, &o) {
-                    Ok((g, t)) => (vec![(image.id, g)], format!("Traced: {} curves, {} colours, {} nodes", t.shapes.len(), t.colours.len(), t.nodes), keep),
+                    Ok((g, t)) => (vec![(image.id, g)], format!("Traced: {}", t.note()), keep),
                     Err(e) => (vec![], format!("Trace failed: {e}"), true),
                 };
                 let _ = tx.send(r);

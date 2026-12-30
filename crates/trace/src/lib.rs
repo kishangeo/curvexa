@@ -7,7 +7,9 @@ pub mod filters;
 mod filters_more;
 mod filters_extra;
 pub mod mosaic;
-pub mod centreline;
+mod centreline;
 pub mod outline;
+mod regions;
+mod smooth;
 
 pub use bitmap::Bitmap;
