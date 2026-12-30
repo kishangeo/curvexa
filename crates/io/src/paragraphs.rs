@@ -304,8 +304,8 @@ pub(crate) fn one_frame(parts: &[Shape]) -> Option<Shape> {
     })
 }
 
-/// A text as single lines (and their parts before and after tabs and objects), each a text of its own that stands
-/// where it did; None where that would not look the same.
+/// A text as single lines (and their parts before and after tabs and objects, or with their letters set apart
+/// otherwise), each a text of its own that stands where it did; None where that would not look the same.
 pub(crate) fn lines(s: &Shape) -> Option<Vec<Shape>> {
     let (runs, font, size, align, para) = s.geometry.text_runs()?;
     if para.on_path.is_some() || para.list.is_some() || para.drop_cap > 1 || para.max_lines > 0 {
@@ -314,25 +314,41 @@ pub(crate) fn lines(s: &Shape) -> Option<Vec<Shape>> {
     let all: Vec<char> = text::plain(&runs).chars().collect();
     let carets = text::carets_para(&runs, font, size, para.line_height(size), align, &para);
     let places = para.places(1 + all.iter().filter(|c| LINE_ENDS.contains(c)).count(), para.line_height(size), size);
+    // How far apart each letter's run sets them, and whether it has a line under or through it.
+    let (apart, lined): (Vec<f64>, Vec<bool>) = runs
+        .iter()
+        .flat_map(|r| {
+            let (n, scale) = (r.text.chars().count(), if r.script == text::Script::Normal { 1.0 } else { text::SCRIPT_SCALE });
+            std::iter::repeat_n((if r.tracking.abs() * (n as f64) < 0.01 { 0.0 } else { r.tracking * r.size.unwrap_or(size) * scale }, r.underline || r.strike), n)
+        })
+        .unzip();
     let mut out = vec![];
-    let mut from = 0;
+    let mut next = 0;
     for i in 0..=all.len() {
         let ends = all.get(i).is_none_or(|c| LINE_ENDS.contains(c) || matches!(*c, '\t' | text::GAP_JUMP));
-        if !ends {
+        if !ends && (i == next || apart[i] == apart[i - 1]) {
             continue;
         }
-        let mut part: Vec<TextSpan> = text::slice(&runs, from..i);
-        part.iter_mut().for_each(|r| (r.align, r.apart) = (None, None));
+        let (mut from, mut to) = (next, i);
+        next = if ends { i + 1 } else { i };
+        // The spaces round a piece are not part of it.
+        while from < to && all[from] == ' ' && !lined[from] {
+            from += 1;
+        }
+        while from < to && all[to - 1] == ' ' && !lined[to - 1] {
+            to -= 1;
+        }
+        if all[from..to].iter().all(|c| *c == ' ') {
+            continue;
+        }
+        let mut part: Vec<TextSpan> = text::slice(&runs, from..to);
+        part.iter_mut().for_each(|r| (r.align, r.apart, r.tracking) = (None, None, 0.0));
         let words = text::plain(&part);
-        let ((x, line), end) = (carets[from], carets[i].0);
-        from = i + 1;
-        if words.trim().is_empty() {
-            continue;
-        }
+        let ((x, line), end) = (carets[from], carets[to].0);
         if let Some(dash) = all.get(i).and_then(|c| text::end_dash(*c)) {
             part.last_mut()?.text.push(dash);
         }
-        let bare = Para { char_spacing: para.char_spacing, features: para.features.clone(), ..Default::default() };
+        let bare = Para { char_spacing: para.char_spacing + apart[from], features: para.features.clone(), ..Default::default() };
         let own = text::carets_para(&part, font, size, size, Align::Left, &bare).last()?.0;
         let spaces = words.matches(' ').count() as f64;
         let word_spacing = if spaces > 0.0 && (end - x - own).abs() > 1e-6 * size { (end - x - own) / spaces } else { 0.0 };

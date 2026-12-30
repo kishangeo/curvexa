@@ -317,23 +317,25 @@ fn convert(s: &Shape, to_td: Affine, cx: &mut Ctx) -> Vec<td::Shape> {
         return vec![t];
     }
     // CorelDRAW has these letter settings for whole paragraphs only, or not at all: the look counts.
-    let odd_letters = matches!(&s.geometry, Geometry::Text { spans, .. } if spans.iter().any(|sp| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline));
+    let odd_letters = matches!(&s.geometry, Geometry::Text { spans, .. } if spans.iter().any(|sp| sp.hscale != 0.0 || sp.overline));
+    let spread = matches!(&s.geometry, Geometry::Text { spans, .. } if spread(spans));
     // Paragraph text goes out as text with its line breaks (newer CorelDRAWs hang on the frames TraceDraw writes);
     // settings that place letters or lines in other ways need curves.
     let odd_lines = matches!(&s.geometry, Geometry::Text { para, align, wrap, spans, .. } if {
         let simple = curvexa_core::text::Para { line_spacing: para.line_spacing, char_spacing: para.char_spacing, word_spacing: para.word_spacing, space_after: para.space_after, min_space: para.min_space, squeeze_as_needed: para.squeeze_as_needed, frame_height: para.frame_height, no_start: para.no_start.clone(), no_end: para.no_end.clone(), ..Default::default() };
         *para != simple || spans.iter().any(|sp| sp.align.is_some() || sp.apart.is_some_and(|a| (a.indent_left, a.indent_first, a.indent_right) != (0.0, 0.0, 0.0))) || (wrap.is_some() && *align == Align::Justify)
     });
-    // Such lines are texts of their own there, each with its own room between the words.
-    if let Some(lines) = (odd_lines && !odd_letters).then(|| crate::paragraphs::lines(s)).flatten() {
-        cx.report.note("justified paragraphs, and those with indents, columns or tabs, written as single lines of text");
+    let odd_look = matches!(s.geometry, Geometry::Text { .. })
+        && (!matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| cx.version < 16 || !st.dash.is_empty()));
+    // Such lines are texts of their own there, each with its own room between the words and the letters.
+    if let Some(lines) = ((odd_lines || spread) && !odd_letters && !odd_look).then(|| crate::paragraphs::lines(s)).flatten() {
+        cx.report.note(if odd_lines { "justified paragraphs, and those with indents, columns or tabs, written as single lines of text" } else { "texts with some letters spread written as pieces of text" });
         let kids: Vec<Shape> = lines.into_iter().map(|l| Shape { shadow: None, ..l }).collect();
         let mut group = Shape::new(Geometry::Group(kids), Affine::IDENTITY);
         group.shadow = s.shadow.clone();
         return convert(&group, to_td, cx);
     }
-    let odd_look = matches!(s.geometry, Geometry::Text { .. })
-        && (!matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| cx.version < 16 || !st.dash.is_empty()));
+    let odd_letters = odd_letters || spread;
     if odd_look {
         cx.report.note("texts with other than a plain fill, with a fade, dashes or (before version 16) an outline written as curves");
     } else if odd_letters {
@@ -450,7 +452,6 @@ fn td_span(sp: &TextSpan, font: &str, size: f64, k: f64) -> td::TextSpan {
         _ => td::document::TextPosition::Normal,
     };
     t.baseline_shift_pt = sp.shift * k * MM;
-    t.tracking_pct = sp.tracking * 100.0;
     t.angle_deg = sp.angle;
     t.width_pct = (sp.hscale + 1.0) * 100.0;
     t.offset_x_pct = sp.offset_x * 100.0;
@@ -458,6 +459,11 @@ fn td_span(sp: &TextSpan, font: &str, size: f64, k: f64) -> td::TextSpan {
     (t.underline, t.strikethrough) = (line(sp.underline), line(sp.strike));
     t.fill = sp.color.map(|c| td::Fill::Solid(color(c)));
     t
+}
+
+/// Whether letters stand apart (or close) by more than anyone sees, in a part of the text only.
+fn spread(spans: &[TextSpan]) -> bool {
+    spans.iter().map(|sp| sp.tracking.abs() * sp.text.chars().count() as f64).sum::<f64>() > 0.03
 }
 
 /// How far the largest letters reach up and down.
@@ -495,8 +501,16 @@ fn framed_text(s: &Shape, world: Affine, version: u16) -> Option<(td::ShapeKind,
     }
     let (runs, .., laid_out) = s.geometry.text_runs()?;
     let laid = text::plain(&runs);
-    let odd = |sp: &TextSpan| sp.tracking != 0.0 || sp.hscale != 0.0 || sp.overline;
-    if words.trim().is_empty() || para.kept.is_some() || laid.contains(|c| c == '\u{AD}' || c != SOFT_BREAK && c != '\n' && LINE_ENDS.contains(&c)) || spans.iter().any(odd) || !matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| !st.dash.is_empty()) {
+    // CorelDRAW 2018 sets the spaces of a squeezed paragraph's last line as narrow as they may be: no more than a
+    // letter's width is lost there.
+    if para.squeeze_as_needed && *align == Align::Justify {
+        let space = text::width(" ", font, *size) * (1.0 - para.min_space) + para.word_spacing;
+        if laid.split('\n').filter_map(|p| p.rsplit(LINE_ENDS).next()).any(|l| l.trim_end().matches(' ').count() as f64 * space > *size) {
+            return None;
+        }
+    }
+    let odd = |sp: &TextSpan| sp.hscale != 0.0 || sp.overline;
+    if words.trim().is_empty() || para.kept.is_some() || laid.contains(|c| c == '\u{AD}' || c != SOFT_BREAK && c != '\n' && LINE_ENDS.contains(&c)) || spans.iter().any(odd) || spread(spans) || !matches!(s.fill, Fill::Solid(_)) || s.fade.is_some() || s.mask.is_some() || s.stroke.as_ref().is_some_and(|st| !st.dash.is_empty()) {
         return None;
     }
     let plain = text::runs(words, spans);
@@ -826,7 +840,7 @@ pub(crate) mod tests {
                     (s.id, s.fill, s.stroke) = (1, Fill::Solid(Color::BLACK), None);
                     doc.pages[0].layers[0].shapes.push(s);
                     let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
-                    let Geometry::Text { spans: got, font, .. } = &back.pages[0].layers[0].shapes[0].geometry else {
+                    let Geometry::Text { spans: got, font, para, .. } = &back.pages[0].layers[0].shapes[0].geometry else {
                         assert!(["tracking", "width", "overline"].contains(&name), "v{version}: {name} as curves");
                         continue;
                     };
@@ -834,7 +848,7 @@ pub(crate) mod tests {
                     let same = g.as_ref().is_some_and(|g| {
                         let near = |a: f64, b: f64| (a - b).abs() < 0.07;
                         (odd.font.is_none() || g.font == odd.font || g.font.is_none() && Some(font) == odd.font.as_ref()) && (g.bold, g.script, g.underline, g.strike, g.overline) == (odd.bold, odd.script, odd.underline, odd.strike, odd.overline)
-                            && near(g.shift, odd.shift) && near(g.tracking, odd.tracking) && near(g.angle, odd.angle) && near(g.hscale, odd.hscale) && near(g.offset_x, odd.offset_x)
+                            && near(g.shift, odd.shift) && near(g.tracking + para.char_spacing / 12.0, odd.tracking) && near(g.angle, odd.angle) && near(g.hscale, odd.hscale) && near(g.offset_x, odd.offset_x)
                     });
                     if !same {
                         lost.push(format!("{name}-{place}"));
@@ -842,6 +856,28 @@ pub(crate) mod tests {
                 }
             }
             assert!(lost.is_empty(), "v{version}: {lost:?}");
+        }
+    }
+
+    /// Letters spread in a part of a text stay text, and stay where they were.
+    #[test]
+    fn spread_letters_stay_text() {
+        for (wrap, align) in [(None, Align::Left), (Some(200.0), Align::Left), (Some(200.0), Align::Justify)] {
+            let run = |t: &str, tracking: f64, script: Script| TextSpan { text: t.into(), tracking, script, ..Default::default() };
+            let spans = vec![run("The formula ", 0.0, Script::Normal), run("(Mg,Fe)", 0.06, Script::Normal), run("2", 0.04, Script::Sub), run("SiO", -0.03, Script::Normal), run("4", 0.0, Script::Sub), run(" of ringwoodite in the melt veins of these stones", 0.0, Script::Normal)];
+            let mut doc = Document::new(400.0, 300.0);
+            let mut s = Shape::new(Geometry::Text { text: curvexa_core::text::plain(&spans), font: "Arial".into(), size: 12.0, spans, align, wrap, para: Default::default() }, Affine::translate((50.0, 50.0)));
+            (s.id, s.fill, s.stroke) = (1, Fill::Solid(Color::BLACK), None);
+            let was = s.bbox();
+            doc.pages[0].layers[0].shapes.push(s);
+            for version in versions() {
+                let (back, _) = crate::cdr::import(&export(&doc, version).0).unwrap();
+                let top = &back.pages[0].layers[0].shapes[0];
+                let leaves = |s: &Shape| if let Geometry::Group(v) = &s.geometry { v.clone() } else { vec![s.clone()] };
+                assert!(leaves(top).iter().flat_map(leaves).all(|l| matches!(l.geometry, Geometry::Text { .. })), "v{version} {wrap:?}");
+                let b = top.bbox();
+                assert!((b.x0 - was.x0).abs() + (b.y0 - was.y0).abs() + (b.x1 - was.x1).abs() + (b.y1 - was.y1).abs() < 1.0, "v{version} {wrap:?} {align:?}: {was:?} {b:?}");
+            }
         }
     }
 

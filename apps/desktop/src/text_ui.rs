@@ -209,7 +209,7 @@ impl App {
         let doc = &self.engine.doc;
         let frames: Vec<ShapeId> = self.sel.iter().copied().filter(|&id| matches!(doc.find(id).map(|s| &s.geometry), Some(Geometry::Text { wrap: Some(_), .. }))).collect();
         let froms: Vec<ShapeId> = doc.text_links.iter().filter(|l| frames.contains(&l.0) || frames.contains(&l.1)).map(|l| l.0).collect();
-        if ui.add_enabled(frames.len() == 2, egui::Button::new("Link Text Frames")).on_hover_text("Text that doesn't fit the first frame you selected flows on into the second (set each frame's height in Paragraph Formatting)").clicked() {
+        if ui.add_enabled(frames.len() == 2, egui::Button::new("Link Text Frames")).on_hover_text("Text that doesn't fit the first frame you selected flows on into the second (drag a frame's lower handle to set its height)").clicked() {
             self.apply(Command::LinkTextFrames { from: frames[0], to: Some(frames[1]) });
         }
         if ui.add_enabled(frames.len() == 1, egui::Button::new("Flow into New Frame")).on_hover_text("A frame of the same size beside this one (or on the next page) takes the text that doesn't fit").clicked() {
