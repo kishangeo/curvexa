@@ -229,7 +229,7 @@ pub const TOOLS: [(Tool, &str, &str); 72] = [
     (Tool::Table, "Table", "Table tool: drag a box for a 3 × 3 table; edit rows, columns and cells in the Table window"),
     (Tool::ComplexStar, "Complex Star", "Complex star: points joined across, like a pentagram"),
     (Tool::Impact, "Impact", "Impact tool: drag a box for comic-style radial or parallel lines"),
-    (Tool::SmartFill, "Smart Fill", "Click inside an area closed in by objects to make it a filled object"),
+    (Tool::SmartFill, "Smart Fill", "Click inside an area closed in by objects or lines to make it a filled object"),
     (Tool::ShapeBuilder, "Shape Builder", "Shape Builder: drag across the areas overlapping objects make to merge them into one (Alt-drag erases them)"),
     (Tool::Eyedropper, "Eyedropper", "Eyedropper: click to sample an object's fill, outline and transparency, then click others to give them the same"),
     (Tool::Smooth, "Smooth", "Smooth tool: drag along a curve to even out bumps and corners"),

@@ -185,12 +185,14 @@ impl App {
                 Some(area) => {
                     let mut s = Shape::new(Geometry::Path(area), Affine::IDENTITY);
                     (s.fill, s.stroke) = (Fill::Solid(self.shaping.smart_colour), None);
-                    let ids = self.apply(Command::AddShape { page: self.page, layer: self.layer, shape: s });
+                    let doc = &self.engine.doc;
+                    let (id, index) = (doc.next_id, shaping::smart_fill_place(&doc.pages[self.page].layers[self.layer].shapes, p));
+                    let ids = self.apply(Command::Batch(vec![Command::AddShape { page: self.page, layer: self.layer, shape: s }, Command::Restack { id, page: self.page, layer: self.layer, index }]));
                     if !ids.is_empty() {
-                        self.sel = ids;
+                        self.sel = vec![id];
                     }
                 }
-                None => self.status = "Smart Fill: click inside an area closed in by objects".into(),
+                None => self.status = "Smart Fill: click inside an area closed in by objects or lines".into(),
             }
             return true;
         }

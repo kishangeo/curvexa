@@ -199,7 +199,6 @@ pub fn eraser_area(track: &[Point], width: f64) -> BezPath {
 
 /// `s` with `area` cut out of it, as a curve in page space; None if the eraser
 /// missed it or it cannot be erased.
-// Limitation: closed shapes only; open lines are not split by the eraser yet.
 pub fn erase(s: &Shape, area: &BezPath) -> Option<Shape> {
     if !matches!(s.geometry, Geometry::Rect { .. } | Geometry::Ellipse { .. } | Geometry::Pie { .. } | Geometry::Polygon { .. } | Geometry::Path(_)) {
         return None;

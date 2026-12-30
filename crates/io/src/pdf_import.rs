@@ -279,6 +279,8 @@ struct Line1 {
     /// How far letters inside words stand apart beyond their own widths, and how many pairs.
     apart: f64,
     pairs: usize,
+    /// How long the words were, and the four above, before the dots at their end.
+    undotted: (usize, f64, f64, f64, usize),
 }
 
 impl Line1 {
@@ -802,7 +804,7 @@ impl Art {
             self.flush();
         }
         self.see = opacity;
-        let fresh = |place| Line1 { place, face: face.clone(), fill, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0 };
+        let fresh = |place| Line1 { place, face: face.clone(), fill, words: String::new(), end: 0.0, ink: 0.0, apart: 0.0, pairs: 0, undotted: Default::default() };
         if joins && !same {
             let l = self.line.last_mut().unwrap();
             let gap = (l.place.inverse() * place * Point::ZERO).x - l.end;
@@ -822,7 +824,13 @@ impl Art {
             if self.line.is_empty() {
                 self.line.push(fresh(place));
             }
+            if word != "." && self.line.last().is_some_and(|l| l.words.len() > 4 && l.words.bytes().all(|b| b == b'.')) {
+                self.line.push(fresh(place));
+            }
             let l = self.line.last_mut().unwrap();
+            if word == "." && !l.words.ends_with('.') {
+                l.undotted = (l.words.len(), l.end, l.ink, l.apart, l.pairs);
+            }
             let [scale, .., x, _] = (l.place.inverse() * place).as_coeffs();
             if !l.words.is_empty() && !l.words.ends_with(' ') && word != " " {
                 // Words are often set apart by moving on, with no space between them.
@@ -838,6 +846,15 @@ impl Art {
                 l.ink = x + o.outline().bounding_box().x1 * scale;
             }
             l.words.push_str(word);
+            // The dots that lead to a page number are a run of their own, from where the words end: how they are
+            // spread is not how the words are.
+            let (n, end, ink, apart, pairs) = l.undotted;
+            if n > 0 && word == "." && l.words[n..].trim_start() == "....." {
+                let dots = Line1 { words: ".....".into(), end: l.end - end, ink: l.ink - end, apart: l.apart - apart, pairs: l.pairs - pairs, ..fresh(l.place * Affine::translate((end, 0.0))) };
+                l.words.truncate(n);
+                (l.end, l.ink, l.apart, l.pairs) = (end, ink, apart, pairs);
+                self.line.push(dots);
+            }
         }
         true
     }

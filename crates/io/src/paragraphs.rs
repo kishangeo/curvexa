@@ -532,6 +532,28 @@ mod tests {
         assert!(near(single[0].bbox(), s.bbox()));
     }
 
+    /// The dots before a page number are spread as they like; the words before them stay where they are.
+    #[test]
+    fn dotted_lines_keep_their_words_in_place() {
+        let run = |t: &str, tracking: f64| TextSpan { text: t.into(), tracking, ..Default::default() };
+        let spans = vec![run("59. Paragraph construction and more", 0.0), run(&".".repeat(60), 0.03), run("27", 0.0)];
+        let mut s = Shape::new(Geometry::Text { text: text::plain(&spans), font: "Arial".into(), size: 10.0, spans, align: Align::Left, wrap: None, para: Para::default() }, Affine::translate((40.0, 50.0)));
+        (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
+        let mut doc = Document::new(500.0, 300.0);
+        doc.pages[0].layers[0].shapes = vec![s.clone()];
+        let (back, _) = crate::pdf_import::import(&crate::to_pdf_with(&doc, &crate::press::PressOptions { text_as_fonts: true, ..Default::default() })).unwrap();
+        let got: Vec<&Shape> = back.shapes().collect();
+        let [one] = got.as_slice() else { panic!("{got:?}") };
+        let place = |s: &Shape, i: usize| {
+            let (runs, font, size, align, para) = s.geometry.text_runs()?;
+            Some((s.transform * Point::new(text::carets_para(&runs, font, size, size, align, &para)[i].0, 0.0)).x)
+        };
+        let Some(_) = place(one, 0) else { return }; // no such font here
+        for i in [0, 14, 35, 95, 97] {
+            assert!((place(one, i).unwrap() - place(&s, i).unwrap()).abs() < 0.2, "{i}: {:?} {:?}", place(one, i), place(&s, i));
+        }
+    }
+
     /// Word processors shade every line on its own and cut lines in pieces; a list's number stands before its text.
     #[test]
     fn shaded_lines_and_pieces_join() {

@@ -81,12 +81,62 @@ pub fn block_shadow(s: &Shape, by: Vec2) -> Option<BezPath> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Smart Fill: the area at `p` bounded by the page's objects (inside every
-/// object containing `p`, outside the others), or None if no object encloses it.
-// Limitation: closed shapes bound areas; open lines do not (CorelDRAW also uses lines that cross).
+/// Smart Fill: the area at `p` closed in by the page's objects (inside every closed one containing `p`, outside
+/// the others) and by open lines, whose ends may stop a little short of what they meet. None if nothing closes it in.
 pub fn smart_fill(page: &Page, p: Point) -> Option<BezPath> {
-    let shapes: Vec<(BezPath, kurbo::Rect)> = page.layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes).filter_map(region).map(|r| { let b = r.bounding_box(); (r, b) }).collect();
-    area_at(&shapes, p)
+    let on_page = page.layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes).filter(|s| !s.hidden);
+    // The letters of a label in an area are no holes in it, unless the click was on the label.
+    let pieces: Vec<Shape> = on_page.flat_map(Shape::leaves).filter(|s| s.shadow.is_none() && (!matches!(s.geometry, Geometry::Text { .. }) || s.bbox().contains(p))).collect();
+    // Everything there is, with room round it: an area that reaches its edge is not closed in. A window round the
+    // click is tried first, as most areas are small.
+    let ends = pieces.iter().map(Shape::bbox).filter(|b| b.is_finite()).reduce(|a, b| a.union(b))?.union(Rect::from_center_size(p, (1.0, 1.0))).inflate(50.0, 50.0);
+    [16.0, 4.0, 0.0].into_iter().find_map(|n| {
+        let window = if n > 0.0 { Rect::from_center_size(p, ends.size() / n) } else { ends };
+        let near: Vec<&Shape> = pieces.iter().filter(|s| s.bbox().overlaps(window)).collect();
+        let mut all: Vec<(BezPath, Rect)> = near.iter().filter_map(|s| region(s)).map(|r| { let b = r.bounding_box(); (r, b) }).collect();
+        all.push((window.to_path(0.1), window));
+        let area = area_at(&all, p, &walls(&near))?;
+        let (b, room) = (area.bounding_box(), window.inflate(-1.0, -1.0));
+        room.contains_rect(b).then_some(area)
+    })
+}
+
+/// How far up in `shapes` (one layer) a Smart Fill at `p` goes: above the topmost filled object it lies on, so
+/// that lines and labels stay in view.
+pub fn smart_fill_place(shapes: &[Shape], p: Point) -> usize {
+    let filled = |l: &Shape| !matches!(l.fill, crate::Fill::None) && !matches!(l.geometry, Geometry::Text { .. }) && outline::closed_only(&l.to_path()).contains(p) || matches!(l.geometry, Geometry::Image { .. }) && l.bbox().contains(p);
+    shapes.iter().rposition(|s| !s.hidden && s.bbox().contains(p) && s.leaves().iter().any(filled)).map_or(0, |i| i + 1)
+}
+
+/// How wide the cuts along open lines are.
+const CUT: f64 = 0.04;
+
+/// Thin strips along the open lines of `pieces`, and from line ends to what they almost meet.
+fn walls(pieces: &[&Shape]) -> BezPath {
+    let outlines: Vec<(BezPath, Rect, f64)> = pieces.iter().map(|s| (s.to_path(), s.bbox(), s.stroke.as_ref().map_or(0.0, |k| k.width * s.transform.determinant().abs().sqrt()))).collect();
+    let mut lines = BezPath::new();
+    for (i, (path, _, wide)) in outlines.iter().enumerate() {
+        for sub in crate::edit::subpaths(path) {
+            let (Some(PathEl::MoveTo(a)), Some(last)) = (sub.elements().first().copied(), sub.elements().last()) else { continue };
+            let Some(b) = last.end_point().filter(|_| !matches!(last, PathEl::ClosePath) && sub.elements().len() > 1) else { continue };
+            sub.iter().for_each(|e| lines.push(e));
+            for (end, other) in [(a, b), (b, a)] {
+                // The nearest line that the end reaches with its width, or nearly.
+                let near = |q: Point, w: f64| Some(((q - end).hypot(), q)).filter(|n| n.0 <= (0.5 * (wide + w)).max(1.0));
+                let meets = outlines.iter().enumerate().filter(|(k, o)| *k != i && o.1.inflate(o.2.max(1.0), o.2.max(1.0)).inflate(*wide, *wide).contains(end)).flat_map(|(_, o)| o.0.segments().filter_map(|s| near(kurbo::ParamCurve::eval(&s, kurbo::ParamCurveNearest::nearest(&s, end, 1e-3).t), o.2)));
+                if let Some((d, q)) = meets.chain(near(other, *wide)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 > 1e-6) {
+                    // A little past it, to be sure.
+                    lines.move_to(end);
+                    lines.line_to(q + (q - end) * (CUT / d));
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return lines;
+    }
+    let pen = kurbo::Stroke::new(CUT).with_caps(kurbo::Cap::Square).with_join(kurbo::Join::Miter);
+    crate::close_subpaths(&kurbo::stroke(lines.iter(), &pen, &Default::default(), 0.002))
 }
 
 /// `p` is inside region `r` (whose bounding box is `b`): the box is checked first, as it is cheap.
@@ -95,24 +145,37 @@ fn inside(r: &BezPath, b: &kurbo::Rect, p: Point) -> bool {
 }
 
 /// The area at `p` bounded by `shapes` (closed regions): inside every one containing
-/// `p`, outside the others; the piece `p` is in, with its holes.
-fn area_at(shapes: &[(BezPath, kurbo::Rect)], p: Point) -> Option<BezPath> {
+/// `p`, outside the others and not across `walls` (thin strips); the piece `p` is in, with its holes.
+fn area_at(shapes: &[(BezPath, kurbo::Rect)], p: Point, walls: &BezPath) -> Option<BezPath> {
     let (within, outside): (Vec<&(BezPath, kurbo::Rect)>, Vec<&(BezPath, kurbo::Rect)>) = shapes.iter().partition(|(r, b)| inside(r, b, p));
     let mut area = within.first()?.0.clone();
     for (r, _) in &within[1..] {
         area = boolean(&area, r, BoolOp::Intersect).ok()?;
     }
     let bb = area.bounding_box();
-    for (r, _) in outside.iter().filter(|(_, b)| b.overlaps(bb)) {
-        area = boolean(&area, r, BoolOp::Difference).ok()?;
+    // All at once: they run the same way round, so together they cover what each does.
+    let others: BezPath = outside.iter().filter(|(_, b)| b.overlaps(bb)).flat_map(|(r, _)| r.iter()).collect();
+    if !others.is_empty() {
+        area = boolean(&area, &others, BoolOp::Difference).ok()?;
+    }
+    if !walls.is_empty() {
+        area = boolean(&area, walls, BoolOp::Difference).ok()?;
     }
     // Keep only the piece the click was in.
     let piece = crate::edit::subpaths(&area).into_iter().filter(|s| s.area() > 0.0).filter(|s| s.contains(p)).min_by(|a, b| a.area().total_cmp(&b.area()))?;
     let holes: Vec<BezPath> = crate::edit::subpaths(&area).into_iter().filter(|s| s.area() < 0.0 && piece.bounding_box().contains_rect(s.bounding_box())).collect();
-    Some(holes.into_iter().fold(piece, |mut acc, h| {
+    let whole = holes.into_iter().fold(piece, |mut acc, h| {
         h.iter().for_each(|e| acc.push(e));
         acc
-    }))
+    });
+    if walls.is_empty() {
+        return Some(whole);
+    }
+    // Out to the middle of the lines again, which also closes the slits of lines that end in it.
+    let pen = kurbo::Stroke::new(1.05 * CUT).with_join(kurbo::Join::Miter);
+    let edge = crate::close_subpaths(&kurbo::stroke(whole.iter(), &pen, &Default::default(), 0.002));
+    let out = crate::fit::curves(boolean(&whole, &edge, BoolOp::Union).ok()?, 0.05);
+    (!out.is_empty()).then_some(out)
 }
 
 /// The distinct areas `points` fall in, each with its bounding box.
@@ -122,7 +185,7 @@ fn areas_along(paths: &[(BezPath, kurbo::Rect)], points: &[Point]) -> Vec<(BezPa
         if picked.iter().any(|(a, b)| inside(a, b, p)) {
             continue;
         }
-        if let Some(a) = area_at(paths, p) {
+        if let Some(a) = area_at(paths, p, &BezPath::new()) {
             let b = a.bounding_box();
             picked.push((a, b));
         }
@@ -626,6 +689,44 @@ mod tests {
         let ring = page(vec![rect(0.0, 0.0, 100.0, 100.0), rect(40.0, 40.0, 20.0, 20.0)]);
         let r = smart_fill(&ring, Point::new(10.0, 10.0)).unwrap();
         assert!((r.area().abs() - 9600.0).abs() < 1e-3 && !r.contains(Point::new(50.0, 50.0)));
+    }
+
+    /// Open lines close areas in too, as in a phase diagram: lines that cross, that stop short of what they meet,
+    /// and that end in the middle.
+    #[test]
+    fn smart_fill_between_open_lines() {
+        let line = |d: &str| {
+            let mut s = Shape::new(Geometry::Path(BezPath::from_svg(d).unwrap()), Affine::IDENTITY);
+            (s.fill, s.stroke) = (crate::Fill::None, Some(crate::Stroke::solid(Color::BLACK, 1.0)));
+            s
+        };
+        // How far down the curve is at `x`.
+        let curve = kurbo::CubicBez::new((-5.0, 60.0), (100.0, 60.0), (200.0, 120.0), (305.0, 100.0));
+        let y = |x: f64| {
+            let (mut lo, mut hi) = (0.0, 1.0);
+            for _ in 0..40 {
+                let m = (lo + hi) / 2.0;
+                if kurbo::ParamCurve::eval(&curve, m).x < x { lo = m } else { hi = m }
+            }
+            kurbo::ParamCurve::eval(&curve, lo).y
+        };
+        // Two axes, a curve across, a line stopping 0.6 short of it, one that ends inside, and a point.
+        let mut shapes = vec![line("M0 0V200H300"), line("M-5 60C100 60 200 120 305 100"), line("M300 90V210"), line(&format!("M150 200V{}", y(150.0) + 0.6)), line("M40 200V150"), rect(100.0, 150.0, 10.0, 10.0)];
+        let label = Geometry::Text { text: "Olivine".into(), font: "Arial".into(), size: 12.0, spans: vec![], align: Default::default(), wrap: None, para: Default::default() };
+        shapes.push(Shape::new(label, Affine::translate((60.0, 130.0))));
+        let pg = page(shapes);
+        let left = smart_fill(&pg, Point::new(20.0, 120.0)).unwrap();
+        let b = left.bounding_box();
+        assert!((b.x0 - 0.0).abs() < 0.1 && (b.x1 - 150.0).abs() < 0.2 && (b.y1 - 200.0).abs() < 0.1, "{b:?}");
+        assert!(left.contains(Point::new(145.0, 195.0)) && left.contains(Point::new(41.0, 199.0)) && !left.contains(Point::new(155.0, 150.0)) && !left.contains(Point::new(105.0, 155.0)));
+        // The curve's area under it, less the point; few nodes, the line that ends inside leaves none.
+        let under = (0..15000).map(|i| (200.0 - y((i as f64 + 0.5) / 100.0)) / 100.0).sum::<f64>() - 100.0;
+        assert!((left.area().abs() - under).abs() < 10.0, "{} {under}", left.area());
+        assert!(left.elements().len() < 24, "{} {}", left.elements().len(), left.to_svg());
+        assert!(smart_fill(&pg, Point::new(200.0, 150.0)).is_some());
+        assert!(smart_fill(&pg, Point::new(100.0, 20.0)).is_none(), "open at the top");
+        // Over what it lies on, under the lines.
+        assert_eq!(smart_fill_place(&[rect(0.0, 0.0, 300.0, 200.0), line("M0 0H300")], Point::new(20.0, 120.0)), 1);
     }
 
     #[test]
