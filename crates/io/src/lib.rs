@@ -36,32 +36,18 @@ fn svg_matrix(a: kurbo::Affine) -> String {
     format!("matrix({} {} {} {} {} {})", c[0], c[1], c[2], c[3], c[4], c[5])
 }
 
-/// PNG -> (width, height, zlib RGB, zlib alpha or None if opaque).
-fn image_streams(png: &[u8]) -> Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)> {
-    use std::io::Write as _;
-    let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
-    let (mut rgb, mut alpha) = (Vec::with_capacity(pm.pixels().len() * 3), Vec::with_capacity(pm.pixels().len()));
-    for px in pm.pixels() {
-        let c = px.demultiply();
-        rgb.extend([c.red(), c.green(), c.blue()]);
-        alpha.push(c.alpha());
-    }
-    let zip = |data: &[u8]| {
-        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        e.write_all(data).ok()?;
-        e.finish().ok()
-    };
-    let alpha = if alpha.iter().all(|&a| a == 255) { None } else { Some(zip(&alpha)?) };
-    Some((pm.width(), pm.height(), zip(&rgb)?, alpha))
-}
-
-/// As [`image_streams`], resampled to `fit` pixels and/or stored as JPEG (`jpeg` quality, 0 = no):
-/// (width, height, data, whether JPEG, zlib alpha).
-fn image_streams_with(png: &[u8], fit: Option<(u32, u32)>, jpeg: u8) -> Option<(u32, u32, Vec<u8>, bool, Option<Vec<u8>>)> {
-    use std::io::Write as _;
-    if fit.is_none() && jpeg == 0 {
-        let (w, h, rgb, a) = image_streams(png)?;
-        return Some((w, h, rgb, false, a));
+/// A picture as PDF takes it: width, height, data, samples to a pixel (None: a JPEG), and the
+/// packed rows of its opacity, if it is not opaque. Resampled to `fit` pixels and/or stored as
+/// JPEG (`jpeg` quality, 0 = no). Greys stay one sample to a pixel if `greys`.
+type Streams = (u32, u32, Vec<u8>, Option<usize>, Option<Vec<u8>>);
+fn image_streams(png: &[u8], fit: Option<(u32, u32)>, jpeg: u8, greys: bool) -> Option<Streams> {
+    use curvexa_trace::pack;
+    // Nothing to change: its rows go in as they are.
+    if fit.is_none()
+        && jpeg == 0
+        && let Some((w, h, n, data)) = pack::rows(png).filter(|r| r.2 == 3 || r.2 == 1 && greys)
+    {
+        return Some((w, h, data, Some(n), None));
     }
     let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
     let mut img = image::RgbaImage::new(pm.width(), pm.height());
@@ -75,18 +61,23 @@ fn image_streams_with(png: &[u8], fit: Option<(u32, u32)>, jpeg: u8) -> Option<(
     let (w, h) = img.dimensions();
     let rgb: Vec<u8> = img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
     let alpha: Vec<u8> = img.pixels().map(|p| p[3]).collect();
-    let zip = |data: &[u8]| {
-        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        e.write_all(data).ok()?;
-        e.finish().ok()
-    };
-    let alpha = if alpha.iter().all(|&a| a == 255) { None } else { Some(zip(&alpha)?) };
+    let alpha = alpha.iter().any(|&a| a != 255).then(|| pack::packed(w, h, 1, &alpha));
+    let data = pack::packed(w, h, 3, &rgb);
     if jpeg > 0 {
         let mut out = vec![];
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, jpeg.min(100)).encode(&rgb, w, h, image::ExtendedColorType::Rgb8).ok()?;
-        return Some((w, h, out, true, alpha));
+        // (Flat drawings are smaller without loss.)
+        if out.len() < data.len() {
+            return Some((w, h, out, None, alpha));
+        }
     }
-    Some((w, h, zip(&rgb)?, false, alpha))
+    Some((w, h, data, Some(3), alpha))
+}
+
+/// Says that an image's data are the packed rows of a PNG, `n` samples to a pixel.
+fn png_rows(img: &mut pdf_writer::writers::ImageXObject<'_>, w: u32, n: usize) {
+    img.filter(pdf_writer::Filter::FlateDecode);
+    img.decode_parms().predictor(pdf_writer::types::Predictor::PngOptimum).colors(n as i32).bits_per_component(8).columns(w as i32);
 }
 
 /// A PNG's pixel size, from its header.
@@ -660,6 +651,33 @@ fn lighter_cuts_only_fine_bitmaps() {
     assert_eq!(size(&v[0]), (200, 100));
 }
 
+#[test]
+fn pictures_keep_every_pixel_in_pdf_and_eps() {
+    use curvexa_core::{Geometry, Shape};
+    use curvexa_trace::bitmap::Bitmap;
+    // Greys, colours, and colours with opacity.
+    for (kind, dot) in [(0, (|v| [v, v, v, 255]) as fn(u8) -> [u8; 4]), (2, |v| [v, 255 - v, v / 2, 255]), (6, |v| [v, 90, 200, if v % 2 == 0 { 255 } else { 0 }])] {
+        let b = Bitmap { w: 90, h: 70, rgba: (0..6300u32).flat_map(|i| dot((i * i / 11 % 253) as u8)).collect() };
+        let png = b.png();
+        assert_eq!(png[25], kind);
+        let mut doc = Document::new(90.0, 70.0);
+        let mut s = Shape::new(Geometry::Image { w: 90.0, h: 70.0, png: png.into() }, kurbo::Affine::IDENTITY);
+        s.stroke = None;
+        doc.pages[0].layers[0].shapes.push(s);
+        let mut back = vec![pdf_import::import(&to_pdf(&doc)).unwrap().0];
+        // (EPS has no opacity: the picture is laid on the paper.)
+        if kind != 6 {
+            back.push(ps_import::import(ps::to_eps(&doc, 0, "x").unwrap().as_bytes()).unwrap().0);
+        }
+        for d in back {
+            let r = d.shapes().find_map(Bitmap::of).unwrap();
+            assert_eq!((r.w, r.h), (90, 70));
+            let seen = |b: &Bitmap| b.rgba.chunks(4).map(|p| if p[3] == 0 { [0; 4] } else { [p[0], p[1], p[2], p[3]] }).collect::<Vec<_>>();
+            assert!(seen(&r) == seen(&b), "{kind}");
+        }
+    }
+}
+
 /// The bitmap `png` as a PDF image (with its alpha), written once however often it is used.
 /// `placed` is its width on the page in points, for the resolution limit.
 fn embed_image(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut std::collections::HashMap<*const u8, Ref>, png: &[u8], placed: f64, opts: &press::PressOptions, srgb_icc: Option<Ref>) -> Option<Ref> {
@@ -671,21 +689,27 @@ fn embed_image(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut st
         let want = (placed / 72.0 * opts.max_dpi).round() as u32;
         (want > 0 && want < pw).then(|| (want, ((ph as f64) * want as f64 / pw as f64).round().max(1.0) as u32))
     });
-    let (pw, ph, rgb, is_jpeg, alpha) = image_streams_with(png, fit, opts.jpeg_quality)?;
+    let (pw, ph, data, parts, alpha) = image_streams(png, fit, opts.jpeg_quality, srgb_icc.is_none())?;
     let id = alloc();
     let mask = alpha.map(|a| {
         let mid = alloc();
         let mut m = pdf.image_xobject(mid, &a);
-        m.filter(pdf_writer::Filter::FlateDecode);
+        png_rows(&mut m, pw, 1);
         m.width(pw as i32).height(ph as i32).bits_per_component(8);
         m.color_space().device_gray();
         mid
     });
-    let mut img = pdf.image_xobject(id, &rgb);
-    img.filter(if is_jpeg { pdf_writer::Filter::DctDecode } else { pdf_writer::Filter::FlateDecode });
+    let mut img = pdf.image_xobject(id, &data);
+    match parts {
+        None => {
+            img.filter(pdf_writer::Filter::DctDecode);
+        }
+        Some(n) => png_rows(&mut img, pw, n),
+    }
     img.width(pw as i32).height(ph as i32).bits_per_component(8);
     match srgb_icc {
         Some(icc) => img.color_space().icc_based(icc),
+        None if parts == Some(1) => img.color_space().device_gray(),
         None => img.color_space().device_rgb(),
     }
     if let Some(m) = mask {

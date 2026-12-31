@@ -110,7 +110,8 @@ mod tests {
     fn smaller_pdfs_resample_and_jpeg_bitmaps() {
         let mut d = curvexa_core::Document::default();
         let mut png = vec![];
-        let img = image::RgbaImage::from_fn(1000, 500, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255]));
+        // Grainy, as photos are.
+        let img = image::RgbaImage::from_fn(1000, 500, |x, y| image::Rgba([(x * x * 31 / 7 + y * 91) as u8, (y * y * 13 / 5 + x * 57) as u8, 90, 255]));
         image::codecs::png::PngEncoder::new(&mut png).write_image(img.as_raw(), 1000, 500, image::ExtendedColorType::Rgba8).unwrap();
         // 1000 px across 72 pt: 1000 dpi.
         let mut s = curvexa_core::Shape::new(curvexa_core::Geometry::Image { w: 72.0, h: 36.0, png: png.into() }, kurbo::Affine::translate((50.0, 50.0)));

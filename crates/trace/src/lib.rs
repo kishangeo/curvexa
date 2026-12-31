@@ -9,7 +9,7 @@ mod filters_extra;
 pub mod mosaic;
 mod centreline;
 pub mod outline;
-mod pack;
+pub mod pack;
 pub mod read;
 mod regions;
 mod smooth;

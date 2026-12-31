@@ -54,6 +54,19 @@ fn differ(how: u8, n: usize, row: &[u8], up: &[u8], to: &mut [u8]) {
     }
 }
 
+/// `data` packed; more can follow it, unless it is the `last`.
+fn deflate(data: &[u8], last: bool) -> Vec<u8> {
+    let (mut out, mut pack) = (vec![], Compress::new(Compression::default(), false));
+    loop {
+        out.reserve(data.len() / 3 + 1024);
+        let s = pack.compress_vec(&data[pack.total_in() as usize..], &mut out, if last { FlushCompress::Finish } else { FlushCompress::Sync });
+        // It is through when it leaves room unused.
+        if !matches!(s, Ok(Status::Ok | Status::BufError)) || !last && pack.total_in() as usize == data.len() && out.len() < out.capacity() {
+            return out;
+        }
+    }
+}
+
 /// A PNG of 8-bit samples, `n` to a pixel (1 grey, 2 grey and opacity, 3 RGB, 4 RGB and opacity).
 /// `row` fills in the samples of a row.
 pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut [u8]) + Sync)) -> Vec<u8> {
@@ -66,6 +79,7 @@ pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut
             row(from - 1, &mut up);
         }
         let mut plain = Vec::with_capacity((wide + 1) * (to - from));
+        let mut bare = plain.clone();
         let (mut best, mut other) = (vec![0; wide], vec![0; wide]);
         for y in from..to {
             row(y, &mut now);
@@ -81,20 +95,18 @@ pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut
             }
             plain.push(least.1);
             plain.extend(&best);
+            bare.push(0);
+            bare.extend(&now);
             std::mem::swap(&mut up, &mut now);
+        }
+        // Flat drawings pack better as they are: the start of the strip tells.
+        let start = plain.len().min(100_000);
+        if deflate(&bare[..start], true).len() < deflate(&plain[..start], true).len() {
+            plain = bare;
         }
         // (The stream's own two bytes come before the first strip.)
         let mut out = if k == 0 { vec![0x78, 1] } else { vec![] };
-        let mut pack = Compress::new(Compression::default(), false);
-        let how = if to == high { FlushCompress::Finish } else { FlushCompress::Sync };
-        loop {
-            out.reserve(plain.len() / 3 + 1024);
-            let s = pack.compress_vec(&plain[pack.total_in() as usize..], &mut out, how);
-            // A strip is through when it leaves room unused.
-            if !matches!(s, Ok(Status::Ok | Status::BufError)) || to < high && pack.total_in() as usize == plain.len() && out.len() < out.capacity() {
-                break;
-            }
-        }
+        out.extend(deflate(&plain, to == high));
         (chunk(b"IDAT", &out), sums(&plain), plain.len() as u64)
     };
     let count = high.div_ceil(rows);
@@ -114,6 +126,36 @@ pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut
     out.extend(chunk(b"IDAT", &((b << 16 | a) as u32).to_be_bytes()));
     out.extend(chunk(b"IEND", &[]));
     out
+}
+
+/// The rows of a PNG as they are packed in it, which PDF and PostScript take as they are
+/// (FlateDecode with predictor 15): width, height, 8-bit samples to a pixel, and the stream.
+/// None for the kinds they do not take: other depths, palettes, interlaced, a colour left out.
+pub fn rows(png: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let (mut head, mut data) = (None, vec![]);
+    loop {
+        let len = u32::from_be_bytes(*rest.first_chunk()?) as usize;
+        let (name, body) = (rest.get(4..8)?, rest.get(8..8 + len)?);
+        match name {
+            b"IHDR" => {
+                let &[a, b, c, d, e, f, g, h, 8, kind, 0, 0, 0] = body else { return None };
+                let parts = [1, 0, 3, 0, 2, 0, 4].get(kind as usize).copied().filter(|n| *n > 0)?;
+                head = Some((u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]), parts));
+            }
+            b"tRNS" => return None,
+            b"IDAT" => data.extend_from_slice(body),
+            b"IEND" => return head.map(|(w, h, n)| (w, h, n, data)),
+            _ => {}
+        }
+        rest = rest.get(12 + len..)?;
+    }
+}
+
+/// `data`, `n` samples to a pixel, packed as [`rows`] gives it.
+pub fn packed(w: u32, h: u32, n: usize, data: &[u8]) -> Vec<u8> {
+    let file = png(w, h, n, None, &|y, to| to.copy_from_slice(&data[y * to.len()..][..to.len()]));
+    rows(&file).map_or(vec![], |r| r.3)
 }
 
 #[cfg(test)]
@@ -140,6 +182,8 @@ mod tests {
             r.next_frame(&mut back).unwrap();
             r.finish().unwrap();
             assert!(back == px, "{n}");
+            let (rw, rh, rn, _) = super::rows(&file).unwrap();
+            assert_eq!((rw, rh, rn), (w as u32, h as u32, n));
             assert!(file.len() < px.len() * 6 / 10, "{n}: {} of {}", file.len(), px.len());
         }
     }
