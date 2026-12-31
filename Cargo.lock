@@ -1045,6 +1045,7 @@ dependencies = [
  "base64 0.23.1",
  "curvexa-core",
  "curvexa-render",
+ "curvexa-trace",
  "dxf",
  "flate2",
  "getrandom",

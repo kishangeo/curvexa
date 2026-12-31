@@ -257,7 +257,8 @@ impl App {
     /// Adds a picture file as a bitmap object, selected.
     fn add_picture(&mut self, bytes: Vec<u8>) {
         match crate::image_shape(bytes, &self.engine.doc.pages[self.page]) {
-            Ok(s) => {
+            Ok((s, note)) => {
+                self.status = note;
                 let ids = self.apply(Command::AddShape { page: self.page, layer: self.layer, shape: s });
                 if !ids.is_empty() {
                     self.sel = ids;

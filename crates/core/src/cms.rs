@@ -100,6 +100,37 @@ impl Cms {
     }
 }
 
+/// The pixels of a picture with an ICC profile of its own, as sRGB: `n` bytes each in (1 grey,
+/// 3 RGB, 4 CMYK), three out. None if the profile is not for such pixels or its colours are sRGB's.
+pub fn to_srgb(icc: &[u8], n: usize, px: &[u8]) -> Option<Vec<u8>> {
+    use moxcms::DataColorSpace;
+    let own = ColorProfile::new_from_slice(icc).ok()?;
+    let layout = match (own.color_space, n) {
+        (DataColorSpace::Gray, 1) => Layout::Gray,
+        (DataColorSpace::Rgb, 3) => Layout::Rgb,
+        // CMYK samples use the 4-channel layout.
+        (DataColorSpace::Cmyk, 4) => Layout::Rgba,
+        _ => return None,
+    };
+    let t = own.create_transform_8bit(layout, &ColorProfile::new_srgb(), Layout::Rgb, TransformOptions::default()).ok()?;
+    if n < 4 {
+        let some: Vec<u8> = if n == 1 { (0..=255).collect() } else { (0..216u32).flat_map(|i| [i / 36, i / 6 % 6, i % 6].map(|v| v as u8 * 51)).collect() };
+        let mut to = vec![0; some.len() / n * 3];
+        t.transform(&some, &mut to).ok()?;
+        if to.iter().enumerate().all(|(i, v)| v.abs_diff(some[if n == 1 { i / 3 } else { i }]) <= 2) {
+            return None;
+        }
+    }
+    let mut to = vec![0; px.len() / n * 3];
+    // On all processors: each a stretch of the picture.
+    let step = (px.len() / n).div_ceil(std::thread::available_parallelism().map_or(1, |p| p.get())).max(4096);
+    let fine = std::thread::scope(|s| {
+        let parts: Vec<_> = px.chunks(step * n).zip(to.chunks_mut(step * 3)).map(|(a, b)| { let t = &t; s.spawn(move || t.transform(a, b).is_ok()) }).collect();
+        parts.into_iter().all(|p| p.join().unwrap_or(false))
+    });
+    fine.then_some(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

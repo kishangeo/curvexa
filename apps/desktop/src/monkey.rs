@@ -68,6 +68,9 @@ impl FileDialog {
         note(format!("  picked {p:?}"));
         p
     }
+    pub fn pick_files(self) -> Option<Vec<PathBuf>> {
+        self.pick_file().map(|p| vec![p])
+    }
     pub fn pick_folder(self) -> Option<PathBuf> {
         (random(3) > 0).then(folder)
     }

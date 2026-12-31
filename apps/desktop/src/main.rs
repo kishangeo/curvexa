@@ -42,6 +42,7 @@ mod shapes_ui;
 mod text_ui;
 mod files_ui;
 mod export_ui;
+mod import_ui;
 mod welcome_ui;
 mod library_ui;
 mod colour;
@@ -90,32 +91,17 @@ fn shot_script() -> Vec<String> {
     std::env::var("CURVEXA_SHOT_CLICKS").map_or(vec![], |s| s.split(';').map(str::to_string).collect())
 }
 
-/// Pictures a file can be.
-pub const PICTURES: [&str; 17] = ["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "tga", "ico", "pbm", "pgm", "ppm", "jp2", "j2k", "j2c", "jpf"];
+pub use curvexa_io::PICTURES;
 
 /// Reads any drawing Curvexa opens: the document, the path Save should use
 /// (None for other formats, so Save never overwrites them) and a status note.
 fn load_any(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), String> {
     let fail = |e: String| format!("Could not open {}: {e}", p.display());
     let ext = p.extension().map_or(String::new(), |e| e.to_string_lossy().to_ascii_lowercase());
-    if is_corel(p) {
-        let (doc, report) = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::cdr::import(&b)).map_err(fail)?;
-        return Ok((doc, None, report.summary()));
-    }
-    if !matches!(ext.as_str(), "cvx" | "odraw") && curvexa_io::LOADABLE.contains(&ext.as_str()) {
+    if !matches!(ext.as_str(), "cvx" | "odraw") && (curvexa_io::LOADABLE.contains(&ext.as_str()) || PICTURES.contains(&ext.as_str())) {
         let (doc, notes) = curvexa_io::load(p).map_err(fail)?;
-        let note = notes.first().cloned().unwrap_or_else(|| format!("Opened {}", p.display()));
+        let note = notes.into_iter().next().unwrap_or_else(|| format!("Opened {}", p.display()));
         return Ok((doc, None, note));
-    }
-    if PICTURES.contains(&ext.as_str()) {
-        // On a page of its own size.
-        let mut s = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| image_shape(b, &Document::default().pages[0])).map_err(fail)?;
-        let Geometry::Image { w, h, .. } = s.geometry else { return Err(fail("not a readable image".into())) };
-        let mut doc = Document::new(w, h);
-        (s.id, s.transform) = (doc.next_id, Affine::IDENTITY);
-        doc.next_id += 1;
-        doc.pages[0].layers[0].shapes.push(s);
-        return Ok((doc, None, format!("Opened {}", p.display())));
     }
     let doc = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::read_cvx(&b)).map_err(fail)?;
     Ok((doc, Some(p.to_path_buf()), String::new()))
@@ -373,6 +359,8 @@ pub struct App {
     clipboard: Vec<curvexa_core::Shape>,
     /// The inks of the document the clipboard came from.
     clipboard_inks: Vec<curvexa_core::Ink>,
+    /// Files being read to be placed on the page.
+    importing: Vec<import_ui::Importing>,
     pub snap_grid: bool,
     pub snap_guides: bool,
     pub snap_objects: bool,
@@ -458,6 +446,7 @@ impl Default for App {
             close_when_back: None,
             clipboard: vec![],
             clipboard_inks: vec![],
+            importing: vec![],
             snap_grid: false,
             snap_guides: true,
             snap_objects: true,
@@ -638,20 +627,19 @@ fn load_opened(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String
     r
 }
 
-fn is_corel(p: &std::path::Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cdr") || e.eq_ignore_ascii_case("cmx"))
+/// A picture file as a pattern's tile, at its own size.
+fn picture_tile(bytes: Vec<u8>) -> Result<curvexa_core::pattern::Pattern, String> {
+    match curvexa_io::picture(bytes)?.0.geometry {
+        Geometry::Image { w, h, png } => Ok(curvexa_core::pattern::Pattern::new(curvexa_core::pattern::Tile::Bitmap { png }, w, h)),
+        _ => Err("not a readable image".into()),
+    }
 }
 
-/// A bitmap (PNG, JPEG, BMP, GIF, WebP, TIFF; stored as PNG) as an image object at 96 dpi, centred on the page.
-// Limitation: assumes 96 dpi; read the file's resolution if users need true physical size.
-fn image_shape(bytes: Vec<u8>, page: &curvexa_core::Page) -> Result<curvexa_core::Shape, String> {
-    let png = if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) { bytes } else { curvexa_trace::Bitmap::decode(&bytes)?.png() };
-    let pm = tiny_skia::Pixmap::decode_png(&png).map_err(|e| format!("not a readable image: {e}"))?;
-    let (w, h) = (pm.width() as f64 * 0.75, pm.height() as f64 * 0.75);
-    let at = Affine::translate(((page.width - w) / 2.0, (page.height - h) / 2.0));
-    let mut s = curvexa_core::Shape::new(Geometry::Image { w, h, png: png.into() }, at);
-    s.stroke = None;
-    Ok(s)
+/// A picture file as an image object at its own size, centred on the page, and what to say about it.
+fn image_shape(bytes: Vec<u8>, page: &curvexa_core::Page) -> Result<(curvexa_core::Shape, String), String> {
+    let (mut s, note) = curvexa_io::picture(bytes)?;
+    s.transform = Affine::translate(kurbo::Point::new(page.width / 2.0, page.height / 2.0) - s.bbox().center());
+    Ok((s, note))
 }
 
 pub fn color32(c: Color) -> Color32 {
@@ -891,30 +879,10 @@ impl App {
 
     /// Pastes in place on the active layer, like CorelDRAW.
     fn paste(&mut self) {
-        // Spot inks travel with the objects: matched by name, or added to this document.
-        let mut map = std::collections::HashMap::new();
-        let mut adds = vec![];
-        let mut next = self.engine.doc.inks.iter().map(|i| i.id + 1).max().unwrap_or(1);
-        for ink in &self.clipboard_inks {
-            match self.engine.doc.inks.iter().find(|i| i.name.eq_ignore_ascii_case(&ink.name)) {
-                Some(here) => drop(map.insert(ink.id, here.id)),
-                None => {
-                    map.insert(ink.id, next);
-                    adds.push(Command::AddInk { name: ink.name.clone(), cmyk: ink.cmyk });
-                    next += 1;
-                }
-            }
-        }
-        let mut shapes = self.clipboard.clone();
-        curvexa_core::remap_inks(&mut shapes, &map);
-        let n_adds = adds.len(); // each added ink returns its id first
-        let cmds = adds.into_iter().chain(shapes.into_iter().map(|s| Command::AddShape { page: self.page, layer: self.layer, shape: s })).collect();
-        let ids = self.apply(Command::Batch(cmds));
-        // The batch also returns the new inks' ids; select only the objects.
-        let objects: Vec<ShapeId> = ids.into_iter().skip(n_adds).collect();
-        if !objects.is_empty() {
-            self.sel = objects;
-        }
+        let mut from = Document::new(1.0, 1.0);
+        from.pages[0].layers[0].shapes = self.clipboard.clone();
+        let inks = self.clipboard_inks.clone();
+        self.place(from.pages, &inks, None);
     }
 
     fn group(&mut self) {
@@ -1682,7 +1650,8 @@ impl App {
 
     fn open_dialog(&mut self) {
         if self.confirm_discard() {
-            let pick = rfd::FileDialog::new().add_filter("Drawings", &curvexa_io::LOADABLE).add_filter("Curvexa", &["cvx", "odraw"]).add_filter("Pictures", &PICTURES).pick_file();
+            let all = [&curvexa_io::LOADABLE[..], &PICTURES].concat();
+            let pick = rfd::FileDialog::new().add_filter("Drawings and pictures", &all).add_filter("Curvexa", &["cvx", "odraw"]).add_filter("Drawings", &curvexa_io::LOADABLE).add_filter("Pictures", &PICTURES).pick_file();
             if let Some(p) = pick {
                 self.open_path_bg(p);
             }
@@ -1794,12 +1763,8 @@ impl App {
                 });
             }
             if let Some(f) = pick {
-                match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| curvexa_trace::Bitmap::decode(&b)) {
-                    Ok(b) => {
-                        // 96 dpi, as imported bitmaps.
-                        (p.w, p.h) = (b.w as f64 * 0.75, b.h as f64 * 0.75);
-                        p.tile = Tile::Bitmap { png: b.png().into() };
-                    }
+                match std::fs::read(&f).map_err(|e| e.to_string()).and_then(picture_tile) {
+                    Ok(made) => (p.w, p.h, p.tile) = (made.w, made.h, made.tile),
                     Err(e) => self.status = format!("Could not read {}: {e}", f.display()),
                 }
             }
@@ -1830,83 +1795,6 @@ impl App {
         ui.checkbox(&mut p.shift_columns, "Columns").on_hover_text("Offset the columns instead of the rows");
         ui.checkbox(&mut p.mirror_x, "Mirror ↔").on_hover_text("Flip every second column");
         ui.checkbox(&mut p.mirror_y, "Mirror ↕").on_hover_text("Flip every second row");
-    }
-
-    fn import_dialog(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Importable", &["cdr", "cmx", "dxf", "emf", "wmf", "psd", "vsdx", "cgm", "pdf", "ai", "svg", "svgz", "txt", "rtf", "docx", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "tga", "ico", "pbm", "pgm", "ppm", "jp2", "j2k", "j2c", "jpf"]).pick_file() else { return };
-        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let metafile = match ext.as_str() {
-            "emf" | "wmf" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::emf::import(&b)).map(|(d, r)| (d, r.summary()))),
-            "svg" | "svgz" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|s| curvexa_io::svg_import::import(&s)).map(|(d, r)| (d, r.summary()))),
-            "txt" | "rtf" | "docx" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| {
-                let text = match ext.as_str() {
-                    "rtf" => curvexa_io::text_import::rtf(&String::from_utf8_lossy(&b))?,
-                    "docx" => curvexa_io::text_import::docx(&b)?,
-                    _ => curvexa_io::text_import::plain(&b),
-                };
-                let pg = &self.engine.doc.pages[self.page];
-                // Paragraph text across the page inside 20 mm margins.
-                let geometry = Geometry::Text { text, font: self.font.clone(), size: 11.0, spans: vec![], align: Default::default(), wrap: Some(pg.width - 40.0 * MM), para: Default::default() };
-                let mut s = curvexa_core::Shape::new(geometry, Affine::translate((20.0 * MM, 20.0 * MM + 11.0)));
-                (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
-                let mut d = Document::new(pg.width, pg.height);
-                d.pages[0].layers[0].shapes.push(s);
-                Ok((d, "Text imported as paragraph text".to_string()))
-            })),
-            "cgm" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::cgm::import(&b)).map(|(d, r)| (d, r.summary()))),
-            "vsdx" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::vsdx::import(&b)).map(|(d, r)| (d, r.summary()))),
-            "pdf" | "ai" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::pdf_import::import(&b)).map(|(d, r)| (d, r.summary()))),
-            "psd" => Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::psd::import(&b)).map(|d| (d, "Photoshop layers imported as bitmaps".to_string()))),
-            _ => None,
-        };
-        let shapes = if let Some(r) = metafile {
-            match r {
-                Ok((doc, summary)) => {
-                    self.status = summary;
-                    doc.pages.into_iter().flat_map(|pg| pg.layers).flat_map(|l| l.shapes).collect()
-                }
-                Err(e) => {
-                    self.status = format!("Could not import {}: {e}", p.display());
-                    return;
-                }
-            }
-        } else if ext == "dxf" {
-            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::dxf::import(&b)) {
-                Ok((doc, report)) => {
-                    self.status = report.summary();
-                    doc.pages.into_iter().flat_map(|pg| pg.layers).flat_map(|l| l.shapes).collect()
-                }
-                Err(e) => {
-                    self.status = format!("Could not import {}: {e}", p.display());
-                    return;
-                }
-            }
-        } else if is_corel(&p) {
-            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| curvexa_io::cdr::import(&b)) {
-                Ok((doc, report)) => {
-                    self.status = report.summary();
-                    // Every page's objects, in order, keeping their positions.
-                    doc.pages.into_iter().flat_map(|pg| pg.layers).flat_map(|l| l.shapes).collect()
-                }
-                Err(e) => {
-                    self.status = format!("Could not import {}: {e}", p.display());
-                    return;
-                }
-            }
-        } else {
-            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| image_shape(b, &self.engine.doc.pages[self.page])) {
-                Ok(s) => vec![s],
-                Err(e) => {
-                    self.status = format!("Could not import {}: {e}", p.display());
-                    return;
-                }
-            }
-        };
-        let cmds = shapes.into_iter().map(|shape| Command::AddShape { page: self.page, layer: self.layer, shape }).collect();
-        let ids = self.apply(Command::Batch(cmds));
-        if !ids.is_empty() {
-            self.sel = ids;
-        }
     }
 
     /// File > Revert: the saved file again, after asking.
@@ -3601,7 +3489,7 @@ impl App {
                 many => format!("{} objects selected", many.len()),
             };
             ui.label(egui::RichText::new(what).size(11.5).color(TEXT));
-            if self.opening.is_some() || self.tracing.is_some() {
+            if self.opening.is_some() || self.tracing.is_some() || !self.importing.is_empty() {
                 sep(ui);
                 ui.spinner();
             }
@@ -3707,7 +3595,18 @@ impl eframe::App for App {
         if n < 4 {
             return;
         }
+        // "drop:<file>": a file dropped where the mouse is; "hover:<file>" at the end: held over the window.
+        if let Some(held) = script.last().and_then(|l| l.strip_prefix("hover:")).filter(|_| (n - 4) / 6 + 1 >= script.len() as u64) {
+            raw.hovered_files = vec![egui::HoveredFile { path: Some(held.into()), ..Default::default() }];
+            return;
+        }
         let Some(item) = script.get(((n - 4) / 6) as usize) else { return };
+        if let Some(file) = item.strip_prefix("drop:") {
+            if (n - 4) % 6 == 1 {
+                raw.dropped_files = vec![std::sync::Arc::new(import_ui::Dropped(file.into()))];
+            }
+            return;
+        }
         // "key:ctrl+1", "key:alt+2", "key:delete": a key press (letters, digits, delete, escape).
         if let Some(chord) = item.strip_prefix("key:") {
             if (n - 4) % 6 == 1 {
@@ -3810,6 +3709,7 @@ impl eframe::App for App {
         ui_style::set_centre(ctx.content_rect().center());
         screenshot_tick(&ctx);
         self.poll_open(&ctx);
+        self.poll_import(&ctx);
         self.poll_trace(&ctx);
         // Screenshot mode: CURVEXA_SHOT_SELECT=<object id> selects it first (to show the property bar).
         if ctx.cumulative_frame_nr() == 2 {
@@ -3884,7 +3784,11 @@ impl eframe::App for App {
             let docker = if self.view.workspace.docker_left { egui::Panel::left("objects") } else { egui::Panel::right("objects") };
             docker.default_size(240.0).frame(bar(PANEL, 8, 8)).show(ui, |ui| self.objects_docker(ui));
         }
-        egui::CentralPanel::no_frame().show(ui, |ui| self.canvas_ui(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            self.canvas_ui(ui);
+            self.drops(ui, rect);
+        });
         self.ink_dialog_ui(&ctx);
         self.shades_popup(&ctx);
         self.fill_dialog_ui(&ctx);

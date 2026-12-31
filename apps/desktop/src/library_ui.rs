@@ -371,13 +371,13 @@ impl App {
                 let (r, c) = (m.0.min(m.2).clamp(1, t.rows.len()) - 1, m.1.min(m.3).clamp(1, t.cols.len()) - 1);
                 ui.label("Picture in that cell");
                 if ui.button("Place...").on_hover_text("A bitmap fitted inside the cell, keeping its proportions").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"]).pick_file() {
-                        let png = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| if b.starts_with(&[0x89, 0x50, 0x4e, 0x47]) { Ok(b) } else { curvexa_trace::Bitmap::decode(&b).map(|b| b.png()) });
-                        match png.and_then(|png| tiny_skia::Pixmap::decode_png(&png).map(|pm| (pm.width(), pm.height(), png)).map_err(|e| e.to_string())) {
-                            Ok((w, h, png)) => {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Pictures", &crate::PICTURES).pick_file() {
+                        match std::fs::read(&p).map_err(|e| e.to_string()).and_then(curvexa_io::picture).map(|(s, _)| s.geometry) {
+                            Ok(Geometry::Image { w, h, png }) => {
                                 t.images.retain(|i| (i.row, i.col) != (r, c));
-                                t.images.push(curvexa_core::library::CellImage { row: r, col: c, w: w as f64, h: h as f64, png: png.into() });
+                                t.images.push(curvexa_core::library::CellImage { row: r, col: c, w, h, png });
                             }
+                            Ok(_) => {}
                             Err(e) => self.status = format!("Could not read the picture: {e}"),
                         }
                     }

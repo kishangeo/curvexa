@@ -14,20 +14,9 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
-    /// From PNG, JPEG, BMP, GIF, WebP or TIFF bytes.
+    /// From the bytes of any picture file `read` knows.
     pub fn decode(bytes: &[u8]) -> Result<Bitmap, String> {
-        if bytes.starts_with(&[0, 0, 0, 12, b'j', b'P', b' ', b' ']) || bytes.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
-            return jpeg2000(bytes);
-        }
-        // TGA has no signature: tried last.
-        let img = match image::load_from_memory(bytes) {
-            Ok(i) => i,
-            // Uncompressed 8-bit palette TIFFs (CorelDRAW's own textures) are not read by the image crate.
-            Err(e) if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") => return palette_tiff(bytes).ok_or(format!("not a readable image: {e}")),
-            Err(e) => image::load_from_memory_with_format(bytes, image::ImageFormat::Tga).map_err(|_| e).map_err(|e| format!("not a readable image: {e}"))?,
-        }
-        .to_rgba8();
-        Ok(Bitmap { w: img.width(), h: img.height(), rgba: img.into_raw() })
+        crate::read::read(bytes).map(|r| r.bitmap)
     }
 
     /// As PNG (how Curvexa stores bitmaps).
@@ -673,77 +662,6 @@ fn tiff_as<C: tiff::encoder::colortype::ColorType<Inner = u8>>(w: u32, h: u32, d
     };
     write(&mut out).map_err(|e| e.to_string())?;
     Ok(out.into_inner())
-}
-
-/// An uncompressed 8-bit palette TIFF (first image only).
-fn palette_tiff(b: &[u8]) -> Option<Bitmap> {
-    let le = b.starts_with(b"II");
-    let u16_at = |o: usize| b.get(o..o + 2).map(|x| if le { u16::from_le_bytes([x[0], x[1]]) } else { u16::from_be_bytes([x[0], x[1]]) });
-    let u32_at = |o: usize| b.get(o..o + 4).map(|x| if le { u32::from_le_bytes([x[0], x[1], x[2], x[3]]) } else { u32::from_be_bytes([x[0], x[1], x[2], x[3]]) });
-    let ifd = u32_at(4)? as usize;
-    let n = u16_at(ifd)? as usize;
-    // Tag -> (type, count, value or offset).
-    let mut tags = std::collections::HashMap::new();
-    for i in 0..n {
-        let e = ifd + 2 + i * 12;
-        tags.insert(u16_at(e)?, (u16_at(e + 2)?, u32_at(e + 4)? as usize, e + 8));
-    }
-    // One value (short or long) or the `k`th of several.
-    let val = |tag: u16, k: usize| -> Option<usize> {
-        let &(ty, count, at) = tags.get(&tag)?;
-        let size = if ty == 3 { 2 } else { 4 };
-        let base = if count * size <= 4 { at } else { u32_at(at)? as usize };
-        if ty == 3 { u16_at(base + k * 2).map(|v| v as usize) } else { u32_at(base + k * 4).map(|v| v as usize) }
-    };
-    let (w, h) = (val(256, 0)?, val(257, 0)?);
-    if val(259, 0).unwrap_or(1) != 1 || val(262, 0)? != 3 || val(258, 0)? != 8 || w == 0 || h == 0 || w * h > 100_000_000 {
-        return None;
-    }
-    let map = |c: usize, i: usize| val(320, c * 256 + i).map(|v| (v >> 8) as u8);
-    let rows = val(278, 0).unwrap_or(h).max(1);
-    let strips = tags.get(&273)?.1;
-    let mut idx = Vec::with_capacity(w * h);
-    for k in 0..strips {
-        let (off, len) = (val(273, k)?, val(279, k).unwrap_or(w * rows));
-        idx.extend_from_slice(b.get(off..off + len.min(w * rows))?);
-    }
-    idx.truncate(w * h);
-    if idx.len() < w * h {
-        return None;
-    }
-    let pal: Vec<[u8; 3]> = (0..256).map(|i| Some([map(0, i)?, map(1, i)?, map(2, i)?])).collect::<Option<_>>()?;
-    let rgba = idx.iter().flat_map(|&i| { let c = pal[i as usize]; [c[0], c[1], c[2], 255] }).collect();
-    Some(Bitmap { w: w as u32, h: h as u32, rgba })
-}
-
-/// JPEG 2000 (.jp2 or a raw .j2k/.j2c codestream) through hayro-jpeg2000.
-// Limitation: CMYK and ICC colours are converted naively (no profile), which is close enough to place and trace.
-fn jpeg2000(bytes: &[u8]) -> Result<Bitmap, String> {
-    use hayro_jpeg2000::{ColorSpace, DecodeSettings, DecoderContext, Image};
-    let img = Image::new(bytes, &DecodeSettings::default()).map_err(|e| format!("JPEG 2000: {e:?}"))?;
-    let (w, h, alpha) = (img.width(), img.height(), img.has_alpha());
-    let n = img.color_space().num_channels() as usize;
-    let space = img.color_space().clone();
-    let mut ctx = DecoderContext::default();
-    let data = img.decode(&mut ctx).map_err(|e| format!("JPEG 2000: {e:?}"))?.data_u8();
-    let stride = n + alpha as usize;
-    if stride == 0 || data.len() < (w * h) as usize * stride {
-        return Err("JPEG 2000: unexpected channel layout".into());
-    }
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for px in data.chunks_exact(stride).take((w * h) as usize) {
-        let a = if alpha { px[n] } else { 255 };
-        let rgb = match (&space, n) {
-            (ColorSpace::CMYK, _) | (_, 4) => {
-                let k = 255 - px[3] as u32;
-                [0, 1, 2].map(|i| ((255 - px[i] as u32) * k / 255) as u8)
-            }
-            (_, 1) | (_, 2) => [px[0]; 3],
-            _ => [px[0], px[1], px[2]],
-        };
-        rgba.extend([rgb[0], rgb[1], rgb[2], a]);
-    }
-    Ok(Bitmap { w, h, rgba })
 }
 
 /// At most `colours` colours chosen for this image, optionally dithered

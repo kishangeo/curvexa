@@ -925,9 +925,8 @@ impl App {
                     }
                 });
                 if let Some(f) = pick {
-                    match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| curvexa_trace::Bitmap::decode(&b)) {
-                        // 96 dpi, as imported bitmaps.
-                        Ok(b) => d.fill = Fill::Pattern(Box::new(Pattern::new(Tile::Bitmap { png: b.png().into() }, b.w as f64 * 0.75, b.h as f64 * 0.75))),
+                    match std::fs::read(&f).map_err(|e| e.to_string()).and_then(crate::picture_tile) {
+                        Ok(p) => d.fill = Fill::Pattern(Box::new(p)),
                         Err(e) => self.status = format!("Could not read {}: {e}", f.display()),
                     }
                 }

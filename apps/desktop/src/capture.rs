@@ -60,17 +60,22 @@ pub fn screen() -> Result<Vec<u8>, String> {
     Err(if cfg!(target_os = "macos") { "allow Curvexa under System Settings > Privacy & Security > Screen Recording" } else { "install gnome-screenshot, spectacle, grim or scrot" }.into())
 }
 
+/// Where the mouse is on the screen, in pixels.
+#[cfg(windows)]
+pub fn cursor() -> Option<(i32, i32)> {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p).ok()? };
+    Some((p.x, p.y))
+}
+
 /// The colour of the screen pixel under the mouse, wherever it is (Edit Fill's eyedropper).
 #[cfg(windows)]
 pub fn pixel_under_cursor() -> Option<[u8; 3]> {
-    use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let (x, y) = cursor()?;
     unsafe {
-        let mut p = POINT::default();
-        GetCursorPos(&mut p).ok()?;
         let dc = GetDC(None);
-        let c = GetPixel(dc, p.x, p.y).0;
+        let c = GetPixel(dc, x, y).0;
         ReleaseDC(None, dc);
         (c != 0xFFFF_FFFF).then_some([c as u8, (c >> 8) as u8, (c >> 16) as u8])
     }

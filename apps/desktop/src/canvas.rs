@@ -291,7 +291,7 @@ impl App {
         Affine::translate(((rect.min.x + self.pan.x) as f64, (rect.min.y + self.pan.y) as f64)) * Affine::scale(self.zoom)
     }
 
-    fn to_page(&self, rect: ERect, p: Pos2) -> Point {
+    pub fn to_page(&self, rect: ERect, p: Pos2) -> Point {
         self.view(rect).inverse() * Point::new(p.x as f64, p.y as f64)
     }
 

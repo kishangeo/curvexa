@@ -1536,6 +1536,14 @@ mod tests {
 /// Drawing files `load` reads, by extension.
 pub const LOADABLE: [&str; 14] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "vsdx", "psd", "dxf", "svg", "svgz"];
 
+/// Pictures `load` and `picture` read, by extension.
+pub use curvexa_trace::read::PICTURES;
+
+/// A picture file as an image object at its own size, and what to say about it.
+pub fn picture(bytes: Vec<u8>) -> Result<(curvexa_core::Shape, String), String> {
+    guarded(|| curvexa_trace::read::shape(bytes))
+}
+
 /// Runs a file reader; one that crashes on a damaged file gives an error, so the drawing
 /// already open is not lost with it.
 pub(crate) fn guarded<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -1561,6 +1569,16 @@ pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
         "psd" => (psd::import(&bytes()?)?, vec![]),
         "dxf" => dxf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         "svg" | "svgz" => svg_import::import(bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        e if PICTURES.contains(&e) => {
+            // On a page of its own size.
+            let (mut s, note) = picture(bytes()?)?;
+            let curvexa_core::Geometry::Image { w, h, .. } = s.geometry else { return Err("not a readable image".into()) };
+            let mut doc = Document::new(w, h);
+            s.id = doc.next_id;
+            doc.next_id += 1;
+            doc.pages[0].layers[0].shapes.push(s);
+            (doc, vec![note])
+        }
         _ => (read_cvx(&bytes()?)?, vec![]),
     })
 }

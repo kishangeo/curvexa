@@ -11,6 +11,7 @@ flate2 = "1.1.11"
 kurbo = "0.13.1"
 curvexa-core = { version = "0.2.0", path = "../core" }
 curvexa-render = { version = "0.2.0", path = "../render" }
+curvexa-trace = { version = "0.2.0", path = "../trace" }
 dxf = "0.6"
 pdf-writer = "0.15.0"
 tiny-skia = "0.12.0"
