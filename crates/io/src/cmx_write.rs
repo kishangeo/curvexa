@@ -376,43 +376,44 @@ fn plain_fills(s: &Shape, rep: &mut Report) -> Shape {
 /// A bitmap as CMX image data (`LIST imag`: `info`, then `data` holding a
 /// 24-bit "RI" block, rows bottom first, blue green red), transparency
 /// laid over white.
-fn image_data(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let b = curvexa_trace_free_decode(png)?;
-    let (w, h) = (b.0, b.1);
-    let row = (w as usize * 3).div_ceil(4) * 4;
-    let mut px = Vec::with_capacity(row * h as usize);
-    for y in (0..h as usize).rev() {
-        let mut line = Vec::with_capacity(row);
-        for x in 0..w as usize {
-            let p = &b.2[(y * w as usize + x) * 4..][..4];
-            let a = p[3] as u32;
-            let over = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
-            line.extend([over(p[2]), over(p[1]), over(p[0])]);
+fn image_data(png: &[u8]) -> Option<Vec<u8>> {
+    let (w, h, px) = tracedraw_cdr::write::bgr_rows(png).or_else(|| {
+        let (w, h, rgba) = curvexa_trace_free_decode(png)?;
+        let mut px = vec![0; (w as usize * 3).div_ceil(4) * 4 * h as usize];
+        for (to, row) in px.chunks_exact_mut((w as usize * 3).div_ceil(4) * 4).rev().zip(rgba.chunks_exact(w as usize * 4)) {
+            for (t, [r, g, b, a]) in to.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                *t = [b, g, r].map(|c| ((*c as u32 * *a as u32 + 255 * (255 - *a as u32)) / 255) as u8);
+            }
         }
-        line.resize(row, 0);
-        px.extend(line);
-    }
+        Some((w, h, px))
+    })?;
+    // "RI", its length and nothing, then the header.
+    let size = 78 + px.len() as u32;
     let mut ri = b"RI".to_vec();
-    ri.extend(((78 + px.len()) as u32).to_le_bytes());
-    ri.extend([0; 4]);
-    let mut header = vec![78u32, 1, 1, w, h, 1, 24, row as u32, px.len() as u32];
-    header.resize(17, 0);
-    for v in header {
-        ri.extend(v.to_le_bytes());
-    }
+    let row = px.len() as u32 / h;
+    ri.extend([size, 0, 78, 1, 1, w, h, 1, 24, row, px.len() as u32].iter().flat_map(|v| v.to_le_bytes()));
     ri.resize(78, 0);
-    ri.extend(px);
     // The resolution, pixels a metre (72 dpi; the placement gives the size).
     ri[10 + 40..10 + 48].copy_from_slice(&le(&[2835 * 1000; 2]));
     ri[10 + 52] = 64; // CorelDRAW drops the image without this
-    let size = ri.len() as i32;
-    let mut data = vec![2u8];
-    data.extend(((ri.len() + 5) as u32).to_le_bytes());
-    data.extend(ri);
-    data.push(0xff); // the end of the fields: without it CorelDRAW drops the image
-    let mut list = b"imag".to_vec();
-    list.extend([chunk(b"info", &flist(&[fld(1, &[u16s(&[16, 1]), le(&[size, size])].concat()), fld(4, &[0, 0, 0xff])])), chunk(b"data", &data)].concat());
-    Some((w, h, chunk(b"LIST", &list)))
+    let info = chunk(b"info", &flist(&[fld(1, &[u16s(&[16, 1]), le(&[size as i32; 2])].concat()), fld(4, &[0, 0, 0xff])]));
+    // The one field of the data, and the end of the fields: without it CorelDRAW drops the image.
+    let data = size + 6;
+    // Large ones are put together in one go.
+    let mut list = Vec::with_capacity(px.len() + 200);
+    list.extend(b"LIST");
+    list.extend((4 + info.len() as u32 + 8 + data + data % 2).to_le_bytes());
+    list.extend(b"imag");
+    list.extend(info);
+    list.extend(b"data");
+    list.extend(data.to_le_bytes());
+    list.push(2);
+    list.extend((size + 5).to_le_bytes());
+    list.extend(ri);
+    list.extend(px);
+    list.push(0xff);
+    list.resize(list.len() + data as usize % 2, 0);
+    Some(list)
 }
 
 /// PNG pixels as (width, height, RGBA), through the PNG decoder Curvexa's renderer uses.
@@ -634,7 +635,7 @@ impl Writer<'_> {
             let data = match known {
                 Some(_) => None,
                 None => match image_data(png) {
-                    Some(d) => Some(d.2),
+                    Some(d) => Some(d),
                     None => {
                         self.rep.note("unreadable bitmaps left out");
                         return 0;
@@ -867,7 +868,12 @@ pub fn export(doc: &Document) -> (Vec<u8>, Report) {
         if pi == 0 {
             page_count = count;
         }
-        page_at.push(f.push(&chunk(b"page", &ins)));
+        // (Not by `chunk`: pages can be large.)
+        page_at.push(f.push(b"page"));
+        f.push(&(ins.len() as u32).to_le_bytes());
+        f.bytes.reserve_exact(ins.len() + 4096);
+        f.push(&ins);
+        f.bytes.resize(f.bytes.len() + ins.len() % 2, 0);
         layer_names.push(names);
     }
     // Tables (CorelDRAW leaves out the outline tables when nothing has an outline).

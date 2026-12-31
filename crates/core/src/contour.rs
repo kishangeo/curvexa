@@ -97,7 +97,7 @@ fn grow(closed: &BezPath, d: f64, corners: Corners) -> BezPath {
         Corners::Bevel => kurbo::Join::Bevel,
     };
     let pen = kurbo::Stroke::new(2.0 * d.abs()).with_join(join).with_miter_limit(4.0);
-    let ring = kurbo::stroke(closed.iter(), &pen, &Default::default(), (d.abs() * 0.01).clamp(0.01, 0.25));
+    let ring = outline::swept(closed, &pen, (d.abs() * 0.01).clamp(0.01, 0.25));
     boolean(closed, &ring, if d > 0.0 { BoolOp::Union } else { BoolOp::Difference }).unwrap_or_default()
 }
 
@@ -177,6 +177,50 @@ fn compute(base: &Shape, dir: Direction, steps: u32, gap: f64, fill: Option<Colo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contours, checked point by point: what lies nearer than the offset is in it.
+    #[test]
+    fn offsets_are_right_everywhere() {
+        use crate::tests::{drawn, inside, lines, random, seeds};
+        use kurbo::{Point, Shape as _};
+        let (first, many) = seeds(40);
+        let mut wrong = vec![];
+        for seed in first..first + many {
+            let mut rnd = random(seed);
+            let mut a = drawn(&mut rnd);
+            for _ in 0..(rnd() * 3.0) as usize {
+                a.extend(drawn(&mut rnd));
+            }
+            let a = area(crate::close_subpaths(&a), false);
+            if a.elements().is_empty() {
+                continue; // no such font on this machine
+            }
+            let size = a.bounding_box().width().min(a.bounding_box().height());
+            let d = size * [0.01, 0.05, 0.2, 0.5][(rnd() * 4.0) as usize] * if rnd() < 0.5 { 1.0 } else { -1.0 };
+            let r = offset(&a, d, Corners::Round, false);
+            let (la, lr) = (lines(&a, 0.002), lines(&r, 0.002));
+            let all = a.bounding_box().inflate(d.abs() * 1.3, d.abs() * 1.3);
+            let mut off = vec![];
+            for _ in 0..400 {
+                let p = Point::new(all.x0 + rnd() * all.width(), all.y0 + rnd() * all.height());
+                let far = la.iter().map(|(a, b)| kurbo::ParamCurveNearest::nearest(&kurbo::Line::new(*a, *b), p, 1e-9).distance_sq).fold(f64::MAX, f64::min).sqrt();
+                let far = if inside(&la, p) { -far } else { far };
+                if (far - d).abs() > 0.03 * d.abs() + 0.05 && inside(&lr, p) != (far < d) {
+                    off.push(p);
+                }
+            }
+            if !off.is_empty() {
+                wrong.push(format!("{seed} by {d:.2}: {} points", off.len()));
+                if let Ok(to) = std::env::var("SHAPING_SVG") {
+                    let svg = [(&a, "#00f"), (&r, "#f00")].iter().map(|(p, c)| format!("<path d='{}' fill='{c}' fill-opacity='.25' stroke='{c}' stroke-width='.1'/>", p.to_svg())).collect::<String>();
+                    let marks = off.iter().map(|p| format!("<circle cx='{}' cy='{}' r='.4'/>", p.x, p.y)).collect::<String>();
+                    std::fs::write(format!("{to}/c{seed}.svg"), format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}' width='600' height='600'>{svg}{marks}</svg>", all.x0, all.y0, all.width(), all.height())).unwrap();
+                }
+            }
+        }
+        println!("{} wrong {:?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+        assert!(wrong.is_empty());
+    }
     use kurbo::Shape as _;
 
     #[test]

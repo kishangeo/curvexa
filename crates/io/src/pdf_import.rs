@@ -7,7 +7,7 @@
 use crate::art::{self, Grad, Line};
 use curvexa_core::{Blend, Color, Document, Fill, Geometry, Layer, Page, Shape, Stroke, text};
 use hayro_interpret::encode::EncodedShadingType;
-use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
+use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph, StandardFont};
 use hayro_interpret::gradient::SvgGradientKind;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, object};
@@ -93,30 +93,36 @@ struct Spots {
     known: OnceLock<Vec<(String, [f64; 4], [[f32; 3]; 2])>>,
     /// Numbered by their place in `known`, so that pages read side by side agree.
     used: Mutex<BTreeMap<u32, curvexa_core::Ink>>,
-    /// Names of the fonts in the file, by the key the reader has for each.
-    fonts: OnceLock<HashMap<u128, String>>,
+    /// Names of the fonts in the file, by the key the reader has for each, and whether a font
+    /// that is built in stands in for it: the file only names it.
+    fonts: OnceLock<HashMap<u128, (String, bool)>>,
 }
 
 impl Spots {
     /// The name of a font the reader gives none for (all Type 1 ones).
-    fn font(&self, g: &OutlineGlyph) -> Option<&str> {
+    fn font(&self, g: &OutlineGlyph) -> Option<(&str, bool)> {
         use siphasher::sip128::{Hasher128, SipHasher13};
         use std::hash::Hash;
         let names = self.fonts.get_or_init(|| {
-            let mut names = HashMap::new();
+            let key = |b: &[u8]| {
+                let mut key = SipHasher13::new();
+                (b, 0u32).hash(&mut key);
+                key.finish128().as_u128()
+            };
+            use StandardFont::*;
+            let ours = [Helvetica, HelveticaBold, HelveticaOblique, HelveticaBoldOblique, Courier, CourierBold, CourierOblique, CourierBoldOblique, TimesRoman, TimesBold, TimesItalic, TimesBoldItalic, ZapfDingBats, Symbol];
+            let mut names: HashMap<_, _> = ours.iter().map(|f| (key((*f.get_font_data().0).as_ref()), (f.postscript_name().to_string(), true))).collect();
             let Ok(pdf) = Pdf::new(self.file.clone()) else { return names };
             for o in pdf.objects() {
                 let object::Object::Dict(d) = o else { continue };
                 let file = d.get::<object::Stream<'_>>("FontFile3").or_else(|| d.get::<object::Stream<'_>>("FontFile"));
                 if let (Some(n), Some(b)) = (d.get::<object::Name<'_>>("FontName"), file.and_then(|f| f.decoded().ok())) {
-                    let mut key = SipHasher13::new();
-                    (&b[..], 0u32).hash(&mut key);
-                    names.insert(key.finish128().as_u128(), n.as_str().to_string());
+                    names.insert(key(&b), (n.as_str().to_string(), false));
                 }
             }
             names
         });
-        names.get(&g.identifier().font_key()).map(String::as_str)
+        names.get(&g.identifier().font_key()).map(|n| (n.0.as_str(), n.1))
     }
 
     /// The ink of `space` at each of `tints`.
@@ -355,6 +361,19 @@ struct Faces {
     asked: HashSet<(String, bool, bool)>,
 }
 
+/// The serif font, if it has all these letters.
+fn serif_with(letters: impl Iterator<Item = char>) -> Option<Face> {
+    use usvg::fontdb::{Family, Query};
+    let db = text::fonts();
+    let id = db.query(&Query { families: &[Family::Serif], ..Default::default() })?;
+    let all = db.with_face_data(id, |data, i| {
+        let f = text::ttf_parser::Face::parse(data, i).ok()?;
+        letters.filter(|c| !c.is_whitespace()).all(|c| f.glyph_index(c).is_some()).then_some(())
+    });
+    all??;
+    Some(Face { family: db.family_name(&Family::Serif).to_string(), bold: false, italic: false })
+}
+
 /// Whether a font's name says that it is bold, and slanted.
 fn says(name: Option<&str>) -> (bool, bool) {
     let any = |w: &[&str]| name.is_some_and(|n| w.iter().any(|w| n.contains(w)));
@@ -374,7 +393,7 @@ impl Faces {
         if name.is_some_and(|n| self.unlike.contains(n) || self.ruled_out(n)) {
             return None;
         }
-        let found = self.look(name, |style| style == says(name), glyphs);
+        let found = self.look(name, |style| style == says(name), glyphs, 25.0);
         if let Some(n) = name {
             if found.is_some() {
                 self.found.insert(n.to_string());
@@ -392,11 +411,11 @@ impl Faces {
     /// (AdvTT5235d5a9), so text that looks alike is enough. A letter or two do by chance: they
     /// count where the name is a well-known one, or a longer text of the font was alike.
     fn find_unnamed(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
-        let Some(n) = name.map(|n| n.split_once('+').map_or(n, |x| x.1)) else { return self.look(None, |_| true, glyphs) };
+        let Some(n) = name.map(|n| n.split_once('+').map_or(n, |x| x.1)) else { return self.look(None, |_| true, glyphs, 25.0) };
         let (heavy, slanted) = says(Some(n));
         let letters: HashSet<&str> = glyphs.iter().map(|g| g.1.trim()).filter(|c| !c.is_empty()).collect();
         if letters.len() > 3 {
-            let f = self.look(Some(n), |(bold, italic)| (bold || !heavy) && (italic || !slanted), glyphs)?;
+            let f = self.look(Some(n), |(bold, italic)| (bold || !heavy) && (italic || !slanted), glyphs, 25.0)?;
             self.proven.lock().unwrap().insert((n.to_string(), f.bold, f.italic));
             return Some(f);
         }
@@ -409,10 +428,11 @@ impl Faces {
             }
             yes
         });
-        self.look(Some(n), |(bold, italic)| proven[bold as usize + 2 * italic as usize], glyphs)
+        self.look(Some(n), |(bold, italic)| proven[bold as usize + 2 * italic as usize], glyphs, 25.0)
     }
 
-    fn look(&mut self, name: Option<&str>, style: impl Fn((bool, bool)) -> bool, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
+    /// The installed face most like these glyphs, no further off than `most` thousandths of the size.
+    fn look(&mut self, name: Option<&str>, style: impl Fn((bool, bool)) -> bool, glyphs: &[(&OutlineGlyph, String)], most: f64) -> Option<Face> {
         let db = text::fonts();
         let mut all: Vec<Face> = db
             .faces()
@@ -421,7 +441,12 @@ impl Faces {
             .collect();
         // The PDF's own standard fonts have stand-ins.
         use usvg::fontdb::Family as F;
-        for f in [F::SansSerif, F::Serif, F::Monospace] {
+        let kinds = [(F::SansSerif, "Helvetica"), (F::Serif, "Times"), (F::Monospace, "Courier")];
+        let own = kinds.iter().position(|k| name.is_some_and(|n| n.contains(k.1)));
+        for (i, (f, _)) in kinds.into_iter().enumerate() {
+            if own.is_some_and(|o| o != i) {
+                continue;
+            }
             for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
                 if style((bold, italic)) {
                     all.push(Face { family: db.family_name(&f).to_string(), bold, italic });
@@ -456,8 +481,7 @@ impl Faces {
                 best = Some((off, f));
             }
         }
-        // In thousandths of the letter size.
-        best.filter(|b| b.0 < 25.0).map(|b| b.1)
+        best.filter(|b| b.0 < most).map(|b| b.1)
     }
 }
 
@@ -835,7 +859,15 @@ impl Art {
         let Some(first) = run.glyphs().first() else { return true };
         let face = match glyphs[0].0.font_data().and_then(|f| f.postscript_name) {
             Some(n) => self.faces.find(Some(&n), &glyphs),
-            None => self.faces.find_unnamed(self.spots.font(glyphs[0].0), &glyphs),
+            None => match self.spots.font(glyphs[0].0) {
+                // The file has no Symbol of its own to look like: Greek letters are as good in Times.
+                Some(("Symbol", true)) => serif_with(glyphs.iter().flat_map(|g| g.1.chars())),
+                // Signs, not letters of any text font: they stay shapes.
+                Some(("ZapfDingbats", true)) => None,
+                // Nor of these: a letter may differ more, as only its style and family are asked for.
+                Some((n, true)) => self.faces.look(Some(n), |style| style == says(Some(n)), &glyphs, 60.0),
+                n => self.faces.find_unnamed(n.map(|n| n.0), &glyphs),
+            },
         };
         let Some(face) = face else { return false };
         let place = props.transform * first.transform();
@@ -1130,6 +1162,23 @@ fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Pag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symbol_font_only_named_gives_text() {
+        let file = |font: &str, s: &str| {
+            let c = format!("BT /F 24 Tf 20 50 Td ({s}) Tj ET");
+            format!("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>endobj\n4 0 obj<</Length {}>>stream\n{c}\nendstream\nendobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/{font}>>endobj\ntrailer<</Root 1 0 R>>\n", c.len())
+        };
+        let text = |f: String| import(f.as_bytes()).unwrap().0.shapes().find_map(|s| if let Geometry::Text { text, spans, .. } = &s.geometry { Some((text.clone(), spans.iter().any(|s| s.italic))) } else { None });
+        if text(file("Times-Roman", "abc")).is_none() {
+            return; // no such font on this machine
+        }
+        assert_eq!(text(file("Symbol", "a = 5")), Some(("α = 5".into(), false)));
+        assert_eq!(text(file("Times-Italic", "7")), Some(("7".into(), true)));
+        // Scissors are no letter of any text font: they stay a shape.
+        let (doc, _) = import(file("ZapfDingbats", "!").as_bytes()).unwrap();
+        assert!(doc.shapes().any(|s| matches!(s.geometry, Geometry::Path(_))), "{:?}", doc.shapes().map(|s| &s.geometry).collect::<Vec<_>>());
+    }
 
     #[test]
     fn list_numbers_keep_their_distance() {

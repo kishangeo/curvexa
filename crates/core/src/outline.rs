@@ -132,6 +132,47 @@ impl Stroke {
     }
 }
 
+/// The area a line along `path` covers. Where a line is wider than what it goes round, its inner
+/// edge comes out inside out and would leave a hole. So an inner edge only counts where it is half
+/// the width away from the path: round a gap in the middle, or out where the other edge does not go.
+pub fn swept(path: &BezPath, pen: &kurbo::Stroke, fine: f64) -> BezPath {
+    use kurbo::{ParamCurve as _, ParamCurveNearest as _, Shape as _};
+    let near = (0.485 * pen.width).powi(2);
+    let mut out = BezPath::new();
+    for part in crate::edit::subpaths(path) {
+        let mut edges = crate::edit::subpaths(&kurbo::stroke(part.iter(), pen, &Default::default(), fine));
+        // A closed path without dashes has two.
+        if edges.len() == 2 && pen.dash_pattern.is_empty() {
+            edges.sort_by(|a, b| a.bounding_box().area().total_cmp(&b.bounding_box().area()));
+            let mut flat = BezPath::new();
+            kurbo::flatten(part.iter(), fine, |e| flat.push(e));
+            let lines: Vec<_> = flat.segments().map(|s| kurbo::Line::new(s.start(), s.end())).collect();
+            // From the line that was near last time: the next point is mostly near it too.
+            let mut last = 0;
+            let mut counts = |p: Point| {
+                let mut nearest = (f64::MAX, p);
+                for i in (last..lines.len()).chain(0..last) {
+                    let l = &lines[i];
+                    let n = l.nearest(p, 1e-9);
+                    if n.distance_sq < near {
+                        last = i;
+                        return false;
+                    }
+                    if n.distance_sq < nearest.0 {
+                        nearest = (n.distance_sq, l.eval(n.t));
+                    }
+                }
+                flat.winding(p) != 0 || edges[1].winding(p.lerp(nearest.1, 0.04)) == 0
+            };
+            if !edges[0].segments().any(|s| counts(s.eval(0.5)) || counts(s.end())) {
+                edges.remove(0);
+            }
+        }
+        out.extend(edges.into_iter().flatten());
+    }
+    out
+}
+
 /// Only the closed subpaths: open curves outline but never fill (as in CorelDRAW).
 pub fn closed_only(p: &BezPath) -> BezPath {
     let mut out = BezPath::new();

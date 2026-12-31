@@ -758,7 +758,7 @@ impl Ps {
             return Ok(());
         }
         if self.out.letter.is_some() {
-            let p = m * kurbo::stroke((m.inverse() * &*path).iter(), &self.style(), &Default::default(), 0.1 / size);
+            let p = m * curvexa_core::outline::swept(&(m.inverse() * &*path), &self.style(), 0.1 / size);
             self.out.letter.as_mut().unwrap().path.extend(p.iter());
             return Ok(());
         }
@@ -1402,7 +1402,7 @@ pub(super) const DRAWING: &[(&str, F)] = &[
         if long * style.dash_pattern.len() as f64 > 1e6 * style.dash_pattern.iter().sum::<f64>() {
             return Err(E::Err("limitcheck"));
         }
-        let s = m * kurbo::stroke(path.iter(), &style, &Default::default(), 0.5 / size);
+        let s = m * curvexa_core::outline::swept(&path, &style, 0.5 / size);
         (p.g.path, p.g.going) = (Rc::new(s), false);
         Ok(())
     }),

@@ -30,7 +30,7 @@ pub fn outline_to_object(s: &Shape) -> Option<Shape> {
     if !dashes.is_empty() {
         pen = pen.with_dashes(st.dash_offset(), dashes);
     }
-    let mut out = kurbo::stroke(line.iter(), &pen, &Default::default(), (width * 0.01).clamp(0.005, 0.1));
+    let mut out = outline::swept(&line, &pen, (width * 0.01).clamp(0.005, 0.1));
     heads.iter().flat_map(|h| h.iter()).for_each(|e| out.push(e));
     let mut o = Shape::new(Geometry::Path(out), Affine::IDENTITY);
     (o.fill, o.stroke, o.opacity, o.blend) = (Fill::Solid(st.color), None, s.opacity, s.blend);
@@ -1011,6 +1011,61 @@ mod tests {
         p.move_to(a);
         p.line_to(b);
         p
+    }
+
+    /// Outlines as objects, checked point by point: what lies within half the width of the line is in.
+    #[test]
+    fn outlines_are_right_everywhere() {
+        use crate::tests::{drawn, inside, lines, random, seeds};
+        let (first, many) = seeds(60);
+        let mut wrong = vec![];
+        for seed in first..first + many {
+            let mut rnd = random(seed);
+            let mut p = drawn(&mut rnd);
+            let open = rnd() < 0.5;
+            if open {
+                // A line of a few bends, some of them tight.
+                p = BezPath::new();
+                let mut at = || Point::new(rnd() * 60.0, rnd() * 60.0);
+                p.move_to(at());
+                for k in 0..4 {
+                    if (seed + k) % 3 == 0 { p.line_to(at()) } else { p.curve_to(at(), at(), at()) }
+                }
+            }
+            if p.elements().is_empty() {
+                continue; // no such font on this machine
+            }
+            let size = p.bounding_box().width().min(p.bounding_box().height());
+            let half = size * [0.01, 0.05, 0.2, 0.6][(rnd() * 4.0) as usize];
+            let mut s = Shape::new(Geometry::Path(p.clone()), Affine::IDENTITY);
+            let mut st = Stroke::solid(Color::BLACK, 2.0 * half);
+            (st.join, st.cap) = (outline::Join::Round, outline::Cap::Round);
+            s.stroke = Some(st);
+            let r = outline_to_object(&s).unwrap().to_path();
+            let lr = lines(&r, 0.002);
+            // The line itself, not closed.
+            let mut flat = BezPath::new();
+            kurbo::flatten(p.iter(), 0.002, |e| flat.push(e));
+            let line: Vec<_> = flat.segments().collect();
+            let all = p.bounding_box().inflate(half * 1.3, half * 1.3);
+            let mut off = vec![];
+            for _ in 0..400 {
+                let q = Point::new(all.x0 + rnd() * all.width(), all.y0 + rnd() * all.height());
+                let far = line.iter().map(|l| kurbo::ParamCurveNearest::nearest(l, q, 1e-9).distance_sq).fold(f64::MAX, f64::min).sqrt();
+                if (far - half).abs() > 0.03 * half + 0.05 && inside(&lr, q) != (far < half) {
+                    off.push(q);
+                }
+            }
+            if !off.is_empty() {
+                wrong.push(format!("{seed}{} by {half:.2}: {} points", if open { " open" } else { "" }, off.len()));
+                if let Ok(to) = std::env::var("SHAPING_SVG") {
+                    let marks = off.iter().map(|p| format!("<circle cx='{}' cy='{}' r='.4'/>", p.x, p.y)).collect::<String>();
+                    std::fs::write(format!("{to}/o{seed}.svg"), format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}' width='600' height='600'><path d='{}' fill='#f00' fill-opacity='.25' stroke='#f00' stroke-width='.1'/><path d='{}' fill='none' stroke='#00f' stroke-width='.3'/>{marks}</svg>", all.x0, all.y0, all.width(), all.height(), r.to_svg(), p.to_svg())).unwrap();
+                }
+            }
+        }
+        println!("{} wrong {:?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+        assert!(wrong.is_empty());
     }
 
     #[test]

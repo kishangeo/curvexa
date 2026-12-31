@@ -3371,7 +3371,7 @@ struct WrittenImage {
 /// The rows of a picture without opacity as a `bmp ` record holds them: from the
 /// bottom, blue first, padded to 4 bytes. Read row by row, so that a large one is
 /// never held twice. None if it is of another kind.
-fn bgr_rows(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub fn bgr_rows(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut from = png::Decoder::new(std::io::Cursor::new(png));
     from.set_transformations(png::Transformations::normalize_to_color8());
     let mut from = from.read_info().ok()?;

@@ -2771,7 +2771,7 @@ pub fn sample() -> Document {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3109,6 +3109,120 @@ mod tests {
         assert_eq!(e.doc.find(1).unwrap().transform, Affine::translate((45.0, 40.0)));
         while e.undo() {}
         assert_eq!(e.doc, start);
+    }
+
+    /// The random outlines to check: `SHAPING=<first>,<how many>`, or the first `many`.
+    pub(crate) fn seeds(many: u64) -> (u64, u64) {
+        std::env::var("SHAPING").ok().and_then(|s| s.split_once(',').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, many))
+    }
+
+    /// Numbers from 0 to 1.
+    pub(crate) fn random(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678_9ABC_DEF1;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// An outline as people draw them: often on a grid, often not turned.
+    pub(crate) fn drawn(rnd: &mut dyn FnMut() -> f64) -> BezPath {
+        use kurbo::{Circle, Ellipse, Rect, Shape as _, Vec2};
+        let grid = |v: f64| (v * 10.0).floor() * 10.0;
+        let at = if rnd() < 0.5 { Vec2::new(grid(rnd()), grid(rnd())) } else { Vec2::new(rnd() * 90.0, rnd() * 90.0) };
+        let size = if rnd() < 0.5 { 10.0 + grid(rnd() * 0.6) } else { 5.0 + 60.0 * rnd() };
+        let turn = if rnd() < 0.6 { 0.0 } else { rnd() * 6.3 };
+        let p: BezPath = match (rnd() * 6.0) as usize {
+            0 => Rect::new(0.0, 0.0, size, size * 0.5).to_path(0.01),
+            1 => Circle::new((0.0, 0.0), size / 2.0).to_path(0.001),
+            2 => Ellipse::new((0.0, 0.0), (size, size * 0.4), 0.0).to_path(0.001),
+            3 => Rect::new(0.0, 0.0, size, size).to_rounded_rect(size * 0.2).to_path(0.001),
+            4 => (0..10).map(|i| Vec2::from_angle(i as f64 * 0.62831853) * size * if i % 2 == 0 { 0.5 } else { 0.2 }).enumerate().map(|(i, v)| if i == 0 { PathEl::MoveTo(v.to_point()) } else { PathEl::LineTo(v.to_point()) }).chain([PathEl::ClosePath]).collect(),
+            _ => {
+                let letter = "aegBQS8&%gthR".chars().nth((rnd() * 13.0) as usize).unwrap();
+                Geometry::Text { text: letter.into(), font: "Times New Roman".into(), size, spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() }.to_local_path()
+            }
+        };
+        Affine::translate(at) * Affine::rotate(turn) * p
+    }
+
+    /// An outline as fine lines.
+    pub(crate) fn lines(p: &BezPath, fine: f64) -> Vec<(Point, Point)> {
+        use kurbo::ParamCurve as _;
+        let mut out = BezPath::new();
+        kurbo::flatten(p.iter(), fine, |e| out.push(e));
+        close_subpaths(&out).segments().map(|s| (s.start(), s.end())).collect()
+    }
+
+    /// Whether they go round a point (`winding` of curves errs now and then).
+    pub(crate) fn inside(l: &[(Point, Point)], p: Point) -> bool {
+        let turn = |(a, b): &(Point, Point)| {
+            let right = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+            i32::from(a.y <= p.y && b.y > p.y && right > 0.0) - i32::from(a.y > p.y && b.y <= p.y && right < 0.0)
+        };
+        l.iter().map(turn).sum::<i32>() != 0
+    }
+
+    /// Weld, trim, intersect and the rest, checked point by point on outlines as people draw them:
+    /// letters, shapes on a grid that share edges and corners, circles that touch, near copies.
+    /// `SHAPING=<first>,<how many>` tries others.
+    #[test]
+    fn shaping_is_right_everywhere() {
+        use kurbo::Shape as _;
+        let (first, many) = seeds(60);
+        let (mut wrong, mut refused) = (vec![], vec![]);
+        for seed in first..first + many {
+            let mut rnd = random(seed);
+            let mut a = drawn(&mut rnd);
+            // What an earlier step left.
+            for _ in 0..(rnd() * 4.0) as usize {
+                let next = drawn(&mut rnd);
+                a = boolean(&a, &next, if rnd() < 0.5 { BoolOp::Union } else { BoolOp::Difference }).unwrap();
+            }
+            let b = match (rnd() * 6.0) as usize {
+                // The same again: in its place, a hair away, or a little turned.
+                0 => a.clone(),
+                1 => Affine::translate((1e-6 * rnd(), 1e-4 * rnd())) * a.clone(),
+                2 => Affine::rotate_about(0.02 * rnd(), a.bounding_box().center()) * a.clone(),
+                _ => drawn(&mut rnd),
+            };
+            // From a tenth of a millimetre to a wall.
+            let big = [1.0, 1.0, 0.003, 100.0][(rnd() * 4.0) as usize];
+            let (a, b) = (close_subpaths(&(Affine::scale(big) * a)), close_subpaths(&(Affine::scale(big) * b)));
+            if a.elements().is_empty() || b.elements().is_empty() {
+                continue; // no such font on this machine
+            }
+            let all = a.bounding_box().union(b.bounding_box());
+            let edges: Vec<kurbo::PathSeg> = a.segments().chain(b.segments()).collect();
+            let near = |p: Point| edges.iter().any(|s| kurbo::ParamCurveNearest::nearest(s, p, 1e-6).distance_sq < (0.02 * big).powi(2));
+            let points: Vec<Point> = (0..400).map(|_| Point::new(all.x0 + rnd() * all.width(), all.y0 + rnd() * all.height())).filter(|p| !near(*p)).collect();
+            let (la, lb) = (lines(&a, 0.002 * big), lines(&b, 0.002 * big));
+            for (k, op) in [BoolOp::Union, BoolOp::Intersect, BoolOp::Difference, BoolOp::Xor].into_iter().enumerate() {
+                let want = |p: Point| {
+                    let (a, b) = (inside(&la, p), inside(&lb, p));
+                    [a || b, a && b, a && !b, a != b][k]
+                };
+                match boolean(&a, &b, op) {
+                    Err(e) => refused.push(format!("{seed}/{k}: {e}")),
+                    Ok(r) => {
+                        let lr = lines(&r, 0.002 * big);
+                        let off = points.iter().filter(|p| inside(&lr, **p) != want(**p)).count();
+                        if off > 0 {
+                            if let Ok(to) = std::env::var("SHAPING_SVG") {
+                                let svg = [(&a, "#00f"), (&b, "#080"), (&r, "#f00")].iter().map(|(p, c)| format!("<path d='{}' fill='{c}' fill-opacity='.25' stroke='{c}' stroke-width='.1'/>", p.to_svg())).collect::<String>();
+                                let marks = points.iter().filter(|p| inside(&lr, **p) != want(**p)).map(|p| format!("<circle cx='{}' cy='{}' r='.4'/>", p.x, p.y)).collect::<String>();
+                                std::fs::write(format!("{to}/{seed}-{k}.svg"), format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}' width='600' height='600'>{svg}{marks}</svg>", all.x0 - 2.0, all.y0 - 2.0, all.width() + 4.0, all.height() + 4.0)).unwrap();
+                            }
+                            wrong.push(format!("{seed}/{k}: {off} of {} points", points.len()));
+                        }
+                    }
+                }
+            }
+        }
+        println!("{} wrong {:?}\n{} refused {:?}", wrong.len(), &wrong[..wrong.len().min(40)], refused.len(), &refused[..refused.len().min(40)]);
+        assert!(wrong.is_empty() && refused.is_empty());
     }
 
     #[test]

@@ -5,10 +5,12 @@
 use super::draw::{G, Letter, matrix, matrix_obj, turned};
 use super::{Dict, E, F, Key, Obj, Ps, R, RANGE, Slice, TYPE, V, decrypt, num};
 use curvexa_core::text::{self, fontdb, ttf_parser};
+use hayro_interpret::font::StandardFont;
 use kurbo::{Affine, BezPath, PathEl, Point, Shape as _, Vec2};
 use lopdf::{Object, Stream, dictionary};
 use read_fonts::ps::{PredefinedEncoding, agl, charstring};
-use read_fonts::{model::Error, types::Fixed};
+use read_fonts::ps::cff::CffFontRef;
+use read_fonts::{model::Error, types::{Fixed, GlyphId}};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -36,12 +38,20 @@ pub(super) struct Fonts {
     glyphs: HashMap<From, Rc<Glyph>>,
     outlines: HashMap<usize, Rc<Type1>>,
     files: HashMap<usize, Rc<Vec<u8>>>,
-    /// Those installed here that stand in for named ones.
-    faces: Vec<fontdb::ID>,
+    /// Those that stand in for named ones.
+    faces: Vec<Face>,
     /// Fonts whose letters are known: they stay, so that nothing else gets their place in memory.
     pub kept: Vec<Rc<Dict>>,
     made: Vec<Made>,
     codes: HashMap<From, (usize, u8)>,
+}
+
+/// A font that stands in for one only named: installed here, or built in (Symbol and
+/// ZapfDingbats, which few computers have).
+#[derive(Clone, Copy)]
+enum Face {
+    Here(fontdb::ID),
+    Ours(StandardFont),
 }
 
 struct Type1 {
@@ -108,6 +118,19 @@ impl ttf_parser::OutlineBuilder for Pen {
 /// Codes 32 to 126 and 160 to 254 of the Symbol font.
 const SYMBOL: &str = "space exclam universal numbersign existential percent ampersand suchthat parenleft parenright asteriskmath plus comma minus period slash zero one two three four five six seven eight nine colon semicolon less equal greater question congruent Alpha Beta Chi Delta Epsilon Phi Gamma Eta Iota theta1 Kappa Lambda Mu Nu Omicron Pi Theta Rho Sigma Tau Upsilon sigma1 Omega Xi Psi Zeta bracketleft therefore bracketright perpendicular underscore radicalex alpha beta chi delta epsilon phi gamma eta iota phi1 kappa lambda mu nu omicron pi theta rho sigma tau upsilon omega1 omega xi psi zeta braceleft bar braceright similar Euro Upsilon1 minute lessequal fraction infinity florin club diamond heart spade arrowboth arrowleft arrowup arrowright arrowdown degree plusminus second greaterequal multiply proportional partialdiff bullet divide notequal equivalence approxequal ellipsis arrowvertex arrowhorizex carriagereturn aleph Ifraktur Rfraktur weierstrass circlemultiply circleplus emptyset intersection union propersuperset reflexsuperset notsubset propersubset reflexsubset element notelement angle gradient registerserif copyrightserif trademarkserif product radical dotmath logicalnot logicaland logicalor arrowdblboth arrowdblleft arrowdblup arrowdblright arrowdbldown lozenge angleleft registersans copyrightsans trademarksans summation parenlefttp parenleftex parenleftbt bracketlefttp bracketleftex bracketleftbt bracelefttp braceleftmid braceleftbt braceex .notdef angleright integral integraltp integralex integralbt parenrighttp parenrightex parenrightbt bracketrighttp bracketrightex bracketrightbt bracerighttp bracerightmid bracerightbt";
 
+/// Codes 32 to 126, 128 to 141 and 161 to 254 of ZapfDingbats.
+const DINGBATS: &str = "space a1 a2 a202 a3 a4 a5 a119 a118 a117 a11 a12 a13 a14 a15 a16 a105 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a6 a7 a8 a9 a10 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 a39 a40 a41 a42 a43 a44 a45 a46 a47 a48 a49 a50 a51 a52 a53 a54 a55 a56 a57 a58 a59 a60 a61 a62 a63 a64 a65 a66 a67 a68 a69 a70 a71 a72 a73 a74 a203 a75 a204 a76 a77 a78 a79 a81 a82 a83 a84 a97 a98 a99 a100 a89 a90 a93 a94 a91 a92 a205 a85 a206 a86 a87 a88 a95 a96 a101 a102 a103 a104 a106 a107 a108 a112 a111 a110 a109 a120 a121 a122 a123 a124 a125 a126 a127 a128 a129 a130 a131 a132 a133 a134 a135 a136 a137 a138 a139 a140 a141 a142 a143 a144 a145 a146 a147 a148 a149 a150 a151 a152 a153 a154 a155 a156 a157 a158 a159 a160 a161 a163 a164 a196 a165 a192 a166 a167 a168 a169 a170 a171 a172 a173 a162 a174 a175 a176 a177 a178 a179 a193 a180 a199 a181 a200 a182 .notdef a201 a183 a184 a197 a185 a194 a198 a186 a195 a187 a188 a189 a190 a191";
+
+fn dingbat(code: u8) -> Option<&'static str> {
+    let i = match code {
+        32..=126 => code - 32,
+        128..=141 => code - 128 + 95,
+        161..=254 => code - 161 + 109,
+        _ => return None,
+    };
+    DINGBATS.split(' ').nth(i as usize)
+}
+
 fn symbol(code: u8) -> Option<&'static str> {
     let i = match code {
         32..=126 => code - 32,
@@ -148,6 +171,9 @@ fn own_name(s: &str) -> &str {
 /// What a letter says, from its name or, where that is only a number, its code.
 fn says(name: &str, code: u8, font: &str) -> Option<String> {
     let greek = letters_only(font).contains("symbol");
+    if letters_only(font).contains("dingbat") {
+        return dingbat(code).filter(|_| name.is_empty()).or(Some(name)).and_then(agl::name_to_char).map(String::from);
+    }
     let known = |n: &str| match (n, greek) {
         ("Delta", true) => Some("Δ".to_string()),
         ("Omega", true) => Some("Ω".into()),
@@ -159,7 +185,7 @@ fn says(name: &str, code: u8, font: &str) -> Option<String> {
     let digits = name.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
     let numbered = name.len() - digits.len() <= 1 && !digits.is_empty();
     let by_code = |c: u32| match c {
-        c @ 32..=254 if greek => known(symbol(c as u8)?),
+        c if greek => known(symbol(c as u8)?),
         128..=159 => WINDOWS.chars().nth(c as usize - 128).map(String::from),
         c => char::from_u32(c).filter(|c| !c.is_control()).map(String::from),
     };
@@ -179,6 +205,39 @@ enum To {
     Nowhere,
 }
 
+/// A letter from an installed font, or from one that has it if it does not.
+fn from_face(face: fontdb::ID, s: &str, code: u8) -> (BezPath, f64) {
+    let db = text::fonts();
+    let serif = db.query(&fontdb::Query { families: &[fontdb::Family::Serif], ..Default::default() });
+    for (id, own) in [(Some(face), true), (serif, false)] {
+        let found = db.with_face_data(id.unwrap_or(face), |data, i| {
+            let f = ttf_parser::Face::parse(data, i).ok()?;
+            // Symbol, Wingdings and the like have their letters by code, in a table of their own.
+            let by_code = |f: &ttf_parser::Face| f.tables().cmap?.subtables.into_iter().find(|t| t.platform_id == ttf_parser::PlatformId::Windows && t.encoding_id == 0)?.glyph_index(0xF000 + code as u32);
+            let g = Some(&f).filter(|_| own).and_then(by_code).or_else(|| f.glyph_index(s.chars().next()?))?;
+            let mut pen = Pen::default();
+            f.outline_glyph(g, &mut pen);
+            let k = 1000.0 / f.units_per_em() as f64;
+            Some((Affine::scale(k) * pen.0, f.glyph_hor_advance(g).unwrap_or(0) as f64 * k))
+        });
+        if let Some(Some(v)) = found {
+            return v;
+        }
+    }
+    (BezPath::new(), if s.is_empty() { 0.0 } else { 500.0 })
+}
+
+/// A letter of a font that is built in.
+fn built_in(font: StandardFont, name: &str) -> Option<(BezPath, f64)> {
+    let data = font.get_font_data().0;
+    let f = CffFontRef::new_cff((*data).as_ref(), 0, None).ok()?;
+    let names = f.charset()?;
+    let g = (0..f.num_glyphs()).map(GlyphId::new).find(|g| names.string_id(*g).and_then(|s| f.string(s)) == Some(name.as_bytes()))?;
+    let mut pen = Pen::default();
+    let wide = f.evaluate_charstring(&f.subfont(0, &[]).ok()?, g, &[], &mut pen).ok()??;
+    Some((pen.0, wide.to_f64()))
+}
+
 impl Ps {
     pub(super) fn encodings(&mut self) {
         for (n, e) in [("StandardEncoding", PredefinedEncoding::Standard), ("ISOLatin1Encoding", PredefinedEncoding::IsoLatin1)] {
@@ -189,6 +248,9 @@ impl Ps {
         }
         let v = (0..=255).map(|c| V::Name(self.name(symbol(c).unwrap_or(".notdef"))).into()).collect();
         let k = self.key("SymbolEncoding");
+        self.category("Encoding").put(k, V::Arr(Slice::new(v)).into());
+        let v = (0..=255).map(|c| V::Name(self.name(dingbat(c).unwrap_or(".notdef"))).into()).collect();
+        let k = self.key("ZapfDingbatsEncoding");
         self.category("Encoding").put(k, V::Arr(Slice::new(v)).into());
     }
 
@@ -229,24 +291,27 @@ impl Ps {
         let n = self.names[n as usize].to_string();
         let (low, db) = (n.to_lowercase(), text::fonts());
         let has = |w: &[&str]| w.iter().any(|w| low.contains(w));
-        let face = installed(own_name(&n)).map(|f| f.id).or_else(|| {
+        let (greek, dingbats) = (low.contains("symbol"), low.contains("dingbat"));
+        let face = installed(own_name(&n)).filter(|_| !dingbats).map(|f| Face::Here(f.id)).or_else(|| {
+            if greek || dingbats {
+                return Some(Face::Ours(if greek { StandardFont::Symbol } else { StandardFont::ZapfDingBats }));
+            }
             use fontdb::Family;
-            let family = if has(&["courier", "mono", "consol"]) { Family::Monospace } else if has(&["times", "roman", "serif", "garamond", "book", "palat", "cmr", "symbol"]) && !has(&["sans"]) { Family::Serif } else { Family::SansSerif };
+            let family = if has(&["courier", "mono", "consol"]) { Family::Monospace } else if has(&["times", "roman", "serif", "garamond", "book", "palat", "cmr"]) && !has(&["sans"]) { Family::Serif } else { Family::SansSerif };
             let own = own_name(&n).split(['-', ',']).next().unwrap_or("");
             let weight = if has(&["bold", "black", "heavy"]) { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL };
             let style = if has(&["italic", "oblique"]) { fontdb::Style::Italic } else { fontdb::Style::Normal };
-            db.query(&fontdb::Query { families: &[Family::Name(own), family], weight, style, ..Default::default() })
+            db.query(&fontdb::Query { families: &[Family::Name(own), family], weight, style, ..Default::default() }).map(Face::Here)
         });
         let face = face.ok_or(E::Err("invalidfont"))?;
         self.text.faces.push(face);
         let d: Rc<Dict> = Default::default();
-        let greek = low.contains("symbol");
-        let list = if greek { "SymbolEncoding" } else { "StandardEncoding" };
+        let list = if greek { "SymbolEncoding" } else if dingbats { "ZapfDingbatsEncoding" } else { "StandardEncoding" };
         let k_list = self.key(list);
         let codes = self.category("Encoding").get(k_list).ok_or(TYPE)?;
         // The names programs ask for.
         let all: Rc<Dict> = Default::default();
-        for e in if greek { &["SymbolEncoding"][..] } else { &["StandardEncoding", "ISOLatin1Encoding"] } {
+        for e in [list, if greek || dingbats { list } else { "ISOLatin1Encoding" }] {
             let e = self.key(e);
             if let Some(Obj { v: V::Arr(a), .. }) = self.category("Encoding").get(e) {
                 a.vec().iter().for_each(|n| {
@@ -368,7 +433,10 @@ impl Ps {
         let (path, mut wide, drawn) = match (self.at(font, "\0face"), kind, what.map(|o| o.v)) {
             (Some(f), ..) => {
                 let face = self.text.faces[num(&f)? as usize];
-                let (p, w) = self.from_face(face, said.as_deref().unwrap_or(""), called.contains("ymbol").then_some(code));
+                let (p, w) = match face {
+                    Face::Here(id) => from_face(id, said.as_deref().unwrap_or(""), code),
+                    Face::Ours(f) => built_in(f, &word).unwrap_or_default(),
+                };
                 (p, Vec2::new(w, 0.0), false)
             }
             (_, 3, _) => {
@@ -406,33 +474,14 @@ impl Ps {
 
     fn called(&mut self, font: &Rc<Dict>) -> String {
         // One that stands in goes by its own name.
-        if let Some(f) = self.at(font, "\0face").and_then(|o| num(&o).ok()).and_then(|i| text::fonts().face(self.text.faces[i as usize])) {
-            return f.post_script_name.clone();
+        match self.at(font, "\0face").and_then(|o| num(&o).ok()).map(|i| self.text.faces[i as usize]) {
+            Some(Face::Here(id)) => return text::fonts().face(id).map_or(String::new(), |f| f.post_script_name.clone()),
+            Some(Face::Ours(f)) => return f.postscript_name().to_string(),
+            None => {}
         }
         let n = self.at(font, "FontName").and_then(|o| self.as_name(&o));
         let n = n.map_or("Font".to_string(), |n| self.names[n as usize].to_string());
         own_name(&n).to_string()
-    }
-
-    /// From an installed font, or one that has the letter if it does not.
-    fn from_face(&mut self, face: fontdb::ID, s: &str, greek: Option<u8>) -> (BezPath, f64) {
-        let db = text::fonts();
-        let serif = db.query(&fontdb::Query { families: &[fontdb::Family::Serif], ..Default::default() });
-        let Some(c) = s.chars().next() else { return (BezPath::new(), 0.0) };
-        for id in [Some(face), serif].into_iter().flatten() {
-            let found = db.with_face_data(id, |data, i| {
-                let f = ttf_parser::Face::parse(data, i).ok()?;
-                let g = f.glyph_index(c).or_else(|| f.glyph_index(char::from_u32(0xF000 + greek? as u32)?))?;
-                let mut pen = Pen::default();
-                f.outline_glyph(g, &mut pen);
-                let k = 1000.0 / f.units_per_em() as f64;
-                Some((Affine::scale(k) * pen.0, f.glyph_hor_advance(g).unwrap_or(0) as f64 * k))
-            });
-            if let Some(Some(v)) = found {
-                return v;
-            }
-        }
-        (BezPath::new(), 500.0)
     }
 
     /// From the TrueType file inside the font, in parts of the type size.
@@ -895,5 +944,22 @@ impl Ps {
         if let Some(l) = &mut self.out.letter {
             l.wide = v;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_fonts_have_every_letter() {
+        assert_eq!((dingbat(33), dingbat(141), dingbat(254), symbol(97)), (Some("a1"), Some("a96"), Some("a191"), Some("alpha")));
+        for (font, code_to_name) in [(StandardFont::Symbol, symbol as fn(u8) -> _), (StandardFont::ZapfDingBats, dingbat)] {
+            for name in (33..=255).filter_map(code_to_name).filter(|n| *n != ".notdef") {
+                let (path, wide) = built_in(font, name).unwrap_or_else(|| panic!("no {name}"));
+                assert!(wide > 0.0 && !path.elements().is_empty(), "{name}");
+            }
+        }
+        assert_eq!((says("a20", 52, "ZapfDingbats"), says("", 52, "ZapfDingbats")), (Some("✔".into()), Some("✔".into())));
     }
 }
