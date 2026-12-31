@@ -21,6 +21,7 @@ pub mod hpgl;
 pub mod press;
 pub mod pdf_fonts;
 pub mod ps;
+pub mod ps_import;
 pub mod collect;
 
 use kurbo::{BezPath, PathEl, Shape as _};
@@ -1534,7 +1535,7 @@ mod tests {
 }
 
 /// Drawing files `load` reads, by extension.
-pub const LOADABLE: [&str; 14] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "vsdx", "psd", "dxf", "svg", "svgz"];
+pub const LOADABLE: [&str; 16] = ["cvx", "odraw", "cdr", "cmx", "emf", "wmf", "cgm", "pdf", "ai", "eps", "ps", "vsdx", "psd", "dxf", "svg", "svgz"];
 
 /// Pictures `load` and `picture` read, by extension.
 pub use curvexa_trace::read::PICTURES;
@@ -1564,7 +1565,12 @@ pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
         }
         "emf" | "wmf" => emf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         "cgm" => cgm::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
-        "pdf" | "ai" => pdf_import::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
+        "pdf" | "ai" | "eps" | "ps" => {
+            // (Illustrator files are PDF since version 9 and PostScript before it.)
+            let b = bytes()?;
+            let read = if b[..b.len().min(1024)].windows(5).any(|w| w == b"%PDF-") { pdf_import::import } else { ps_import::import };
+            read(&b).map(|(d, r)| (d, vec![r.summary().replacen("PDF", &lower.to_uppercase(), 1)]))?
+        }
         "vsdx" => vsdx::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         "psd" => (psd::import(&bytes()?)?, vec![]),
         "dxf" => dxf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,

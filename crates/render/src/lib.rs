@@ -267,20 +267,42 @@ fn skia_ts(a: Affine) -> Transform {
     Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5])
 }
 
-/// Decoded image, cached by the identity of its shared bytes. The cache holds
+/// Half as wide and high, each pixel the mean of four.
+fn half(p: &Pixmap) -> Option<Pixmap> {
+    let (w, h, px) = (p.width() as usize, p.height() as usize, p.data());
+    let mut to = Pixmap::new(w.div_ceil(2) as u32, h.div_ceil(2) as u32)?;
+    for (y, row) in to.data_mut().chunks_exact_mut(w.div_ceil(2) * 4).enumerate() {
+        let line = |y: usize| &px[y.min(h - 1) * w * 4..][..w * 4];
+        let (a, b) = (line(2 * y), line(2 * y + 1));
+        for (x, t) in row.chunks_exact_mut(4).enumerate() {
+            let (l, r) = (x * 8, (2 * x + 1).min(w - 1) * 4);
+            for c in 0..4 {
+                t[c] = ((a[l + c] as u16 + a[r + c] as u16 + b[l + c] as u16 + b[r + c] as u16 + 2) / 4) as u8;
+            }
+        }
+    }
+    Some(to)
+}
+
+/// Decoded image and its copies, each half the one before: drawn much smaller, the full one
+/// would skip over thin lines. Cached by the identity of its shared bytes. The cache holds
 /// an `Arc` clone so the address cannot be reused by other bytes while cached.
 // Limitation: unbounded until 32 entries, then cleared wholesale; use an LRU if documents hold many images.
-fn decoded(png: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<Pixmap>> {
+fn decoded(png: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<Vec<Pixmap>>> {
     use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}};
     // One for all threads: the canvas's bands are drawn on new threads each time.
-    type Images = HashMap<usize, (Arc<[u8]>, Arc<Pixmap>)>;
+    type Images = HashMap<usize, (Arc<[u8]>, Arc<Vec<Pixmap>>)>;
     static CACHE: LazyLock<Mutex<Images>> = LazyLock::new(Default::default);
     let key = png.as_ptr() as usize;
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, pm)) = c.get(&key) {
         return Some(pm.clone());
     }
-    let pm = Arc::new(Pixmap::decode_png(png).ok()?);
+    let mut sizes = vec![Pixmap::decode_png(png).ok()?];
+    while let Some(p) = sizes.last().filter(|p| p.width().max(p.height()) > 32).and_then(half) {
+        sizes.push(p);
+    }
+    let pm = Arc::new(sizes);
     if c.len() >= 32 {
         c.clear();
     }
@@ -425,10 +447,13 @@ fn clip_mask(w: u32, h: u32, clips: &[(BezPath, bool)], ts: Transform) -> Option
 
 fn draw_shape(pm: &mut Pixmap, shape: &curvexa_core::Shape, ts: Transform, mask: Option<&tiny_skia::Mask>) {
     if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
-        if let Some(img) = decoded(png) {
+        if let Some(sizes) = decoded(png) {
+            let at = ts.pre_concat(skia_ts(shape.transform));
+            let (wide, high) = (at.sx.hypot(at.ky) as f64 * w.abs(), at.kx.hypot(at.sy) as f64 * h.abs());
+            let img = sizes.iter().rev().find(|p| p.width() as f64 >= wide && p.height() as f64 >= high).unwrap_or(&sizes[0]);
             let fit = Affine::scale_non_uniform(w / img.width() as f64, h / img.height() as f64);
             let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-            pm.draw_pixmap(0, 0, img.as_ref().as_ref(), &paint, ts.pre_concat(skia_ts(shape.transform * fit)), mask);
+            pm.draw_pixmap(0, 0, img.as_ref(), &paint, ts.pre_concat(skia_ts(shape.transform * fit)), mask);
         }
         return;
     }
@@ -701,6 +726,26 @@ mod tests {
         assert_eq!(at(&op, 50, 50), [0, 255, 0]);
         assert_eq!(at(&op, 10, 10), [0, 255, 255]);
         assert_eq!(at(&op, 90, 90), [255, 255, 0]);
+    }
+
+    #[test]
+    fn pictures_drawn_small_keep_thin_lines() {
+        // Black and white columns, one pixel each: grey from afar, at any size.
+        let mut img = tiny_skia::Pixmap::new(401, 300).unwrap();
+        for (i, p) in img.pixels_mut().iter_mut().enumerate() {
+            let v = if i % 401 % 2 == 0 { 0 } else { 255 };
+            *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v, v, 255).unwrap();
+        }
+        let geometry = curvexa_core::Geometry::Image { w: 80.0, h: 60.0, png: img.encode_png().unwrap().into() };
+        let mut doc = curvexa_core::Document::new(80.0, 60.0);
+        doc.pages[0].layers[0].shapes.push(curvexa_core::Shape::new(geometry, kurbo::Affine::IDENTITY));
+        for dpi in [72.0, 50.0, 23.0] {
+            let pm = super::render_page(&doc, 0, dpi).unwrap();
+            let (w, h) = (pm.width(), pm.height());
+            for p in (2..w - 2).map(|x| pm.pixel(x, h / 2).unwrap()) {
+                assert!((110..=145).contains(&p.red()), "{dpi} {p:?}");
+            }
+        }
     }
 
     #[test]

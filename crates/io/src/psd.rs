@@ -31,12 +31,7 @@ fn resolution(b: &[u8]) -> f64 {
 
 /// PNG of straight-alpha RGBA pixels.
 pub(crate) fn png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let mut pre = rgba.to_vec();
-    for p in pre.chunks_mut(4) {
-        let a = p[3] as u16;
-        (0..3).for_each(|c| p[c] = ((p[c] as u16 * a + 127) / 255) as u8);
-    }
-    tiny_skia::Pixmap::from_vec(pre, tiny_skia::IntSize::from_wh(w, h)?)?.encode_png().ok()
+    (w > 0 && h > 0 && rgba.len() == w as usize * h as usize * 4).then(|| curvexa_trace::bitmap::png(w, h, rgba))
 }
 
 /// A bitmap object of the canvas-sized `rgba` cut to `x0..x1, y0..y1`, placed at that spot.

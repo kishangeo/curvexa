@@ -10,7 +10,7 @@ use hayro_interpret::encode::EncodedShadingType;
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::gradient::SvgGradientKind;
 use hayro_interpret::hayro_cmap::BfString;
-use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, object};
 use hayro_interpret::pattern::Pattern;
 use hayro_interpret::{Function, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, LumaData, MaskType, Paint, SoftMask, StrokeProps, TransformExt, interpret_page};
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
@@ -27,13 +27,14 @@ pub struct Report {
 
 impl Report {
     pub fn summary(&self) -> String {
-        let mut s = format!("PDF: {} pages, {} objects", self.pages, self.objects);
+        let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let mut s = format!("PDF: {}, {}", some(self.pages, "page"), some(self.objects, "object"));
         for (k, n) in &self.skipped {
             s.push_str(&format!("; {n} {k}"));
         }
         s
     }
-    fn note(&mut self, what: &str) {
+    pub(crate) fn note(&mut self, what: &str) {
         *self.skipped.entry(what.to_string()).or_default() += 1;
     }
 }
@@ -83,8 +84,8 @@ fn ink_look(s: &hayro_interpret::color::ColorSpace, tint: f32) -> Option<[f32; 3
     (s.num_components() == 1 && at(0.0).iter().all(|v| *v > 0.98)).then(|| at(tint))
 }
 
-/// The spot inks of the file being read. The reader hands over what a spot colour looks like but
-/// not its name, so on the first one the file's inks are listed with how each looks.
+/// The spot inks of the file being read, and its fonts. The reader hands over what a spot colour
+/// looks like but not its name, so on the first one the file's inks are listed with how each looks.
 #[derive(Default)]
 struct Spots {
     file: Arc<Vec<u8>>,
@@ -92,9 +93,32 @@ struct Spots {
     known: OnceLock<Vec<(String, [f64; 4], [[f32; 3]; 2])>>,
     /// Numbered by their place in `known`, so that pages read side by side agree.
     used: Mutex<BTreeMap<u32, curvexa_core::Ink>>,
+    /// Names of the fonts in the file, by the key the reader has for each.
+    fonts: OnceLock<HashMap<u128, String>>,
 }
 
 impl Spots {
+    /// The name of a font the reader gives none for (all Type 1 ones).
+    fn font(&self, g: &OutlineGlyph) -> Option<&str> {
+        use siphasher::sip128::{Hasher128, SipHasher13};
+        use std::hash::Hash;
+        let names = self.fonts.get_or_init(|| {
+            let mut names = HashMap::new();
+            let Ok(pdf) = Pdf::new(self.file.clone()) else { return names };
+            for o in pdf.objects() {
+                let object::Object::Dict(d) = o else { continue };
+                let file = d.get::<object::Stream<'_>>("FontFile3").or_else(|| d.get::<object::Stream<'_>>("FontFile"));
+                if let (Some(n), Some(b)) = (d.get::<object::Name<'_>>("FontName"), file.and_then(|f| f.decoded().ok())) {
+                    let mut key = SipHasher13::new();
+                    (&b[..], 0u32).hash(&mut key);
+                    names.insert(key.finish128().as_u128(), n.as_str().to_string());
+                }
+            }
+            names
+        });
+        names.get(&g.identifier().font_key()).map(String::as_str)
+    }
+
     /// The ink of `space` at each of `tints`.
     fn inks(&self, space: &hayro_interpret::color::ColorSpace, tints: &[f64]) -> Option<Vec<Color>> {
         let look = [ink_look(space, 1.0)?, ink_look(space, 0.5)?];
@@ -325,6 +349,16 @@ struct Faces {
     page: usize,
     /// Names of fonts found on this page.
     found: HashSet<String>,
+    /// Fonts a longer text in the file was found alike in: which one, bold, slanted. And those
+    /// that a short text on this page would have needed.
+    proven: Arc<Mutex<HashSet<(String, bool, bool)>>>,
+    asked: HashSet<(String, bool, bool)>,
+}
+
+/// Whether a font's name says that it is bold, and slanted.
+fn says(name: Option<&str>) -> (bool, bool) {
+    let any = |w: &[&str]| name.is_some_and(|n| w.iter().any(|w| n.contains(w)));
+    (any(&["Bold", "Black", "Heavy"]), any(&["Italic", "Oblique"]))
 }
 
 impl Faces {
@@ -340,7 +374,7 @@ impl Faces {
         if name.is_some_and(|n| self.unlike.contains(n) || self.ruled_out(n)) {
             return None;
         }
-        let found = self.look(name, glyphs);
+        let found = self.look(name, |style| style == says(name), glyphs);
         if let Some(n) = name {
             if found.is_some() {
                 self.found.insert(n.to_string());
@@ -354,20 +388,42 @@ impl Faces {
         found
     }
 
-    fn look(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
+    /// The same for a font the reader has no name for, but the file: such names often say little
+    /// (AdvTT5235d5a9), so text that looks alike is enough. A letter or two do by chance: they
+    /// count where the name is a well-known one, or a longer text of the font was alike.
+    fn find_unnamed(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
+        let Some(n) = name.map(|n| n.split_once('+').map_or(n, |x| x.1)) else { return self.look(None, |_| true, glyphs) };
+        let (heavy, slanted) = says(Some(n));
+        let letters: HashSet<&str> = glyphs.iter().map(|g| g.1.trim()).filter(|c| !c.is_empty()).collect();
+        if letters.len() > 3 {
+            let f = self.look(Some(n), |(bold, italic)| (bold || !heavy) && (italic || !slanted), glyphs)?;
+            self.proven.lock().unwrap().insert((n.to_string(), f.bold, f.italic));
+            return Some(f);
+        }
+        let known = ["Arial", "Helvetica", "Times", "Courier", "Symbol", "Nimbus", "Liberation"].iter().any(|w| n.contains(w));
+        let proven = [(false, false), (true, false), (false, true), (true, true)].map(|(b, i)| {
+            let key = (n.to_string(), b, i);
+            let yes = known && (b, i) == (heavy, slanted) || self.proven.lock().unwrap().contains(&key);
+            if !yes {
+                self.asked.insert(key);
+            }
+            yes
+        });
+        self.look(Some(n), |(bold, italic)| proven[bold as usize + 2 * italic as usize], glyphs)
+    }
+
+    fn look(&mut self, name: Option<&str>, style: impl Fn((bool, bool)) -> bool, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
         let db = text::fonts();
         let mut all: Vec<Face> = db
             .faces()
             .filter(|f| Some(f.post_script_name.as_str()) == name)
             .filter_map(|f| Some(Face { family: f.families.first()?.0.clone(), bold: f.weight.0 >= 600, italic: f.style != usvg::fontdb::Style::Normal }))
             .collect();
-        // The PDF's own standard fonts have stand-ins; the name says whether bold or slanted.
+        // The PDF's own standard fonts have stand-ins.
         use usvg::fontdb::Family as F;
-        let says = |w: &[&str]| name.is_none_or(|n| w.iter().any(|w| n.contains(w)));
-        let (heavy, slanted) = (says(&["Bold", "Black", "Heavy"]), says(&["Italic", "Oblique"]));
         for f in [F::SansSerif, F::Serif, F::Monospace] {
             for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
-                if name.is_none() || (bold, italic) == (heavy, slanted) {
+                if style((bold, italic)) {
                     all.push(Face { family: db.family_name(&f).to_string(), bold, italic });
                 }
             }
@@ -378,6 +434,9 @@ impl Faces {
                 let p = g.outline();
                 seen.push((c, p.bounding_box(), p.area().abs()));
             }
+        }
+        if all.is_empty() {
+            return None;
         }
         // Nothing but spaces: any font will do.
         if seen.is_empty() {
@@ -774,8 +833,11 @@ impl Art {
             glyphs.push((o, word));
         }
         let Some(first) = run.glyphs().first() else { return true };
-        let name = glyphs[0].0.font_data().and_then(|f| f.postscript_name);
-        let Some(face) = self.faces.find(name.as_deref(), &glyphs) else { return false };
+        let face = match glyphs[0].0.font_data().and_then(|f| f.postscript_name) {
+            Some(n) => self.faces.find(Some(&n), &glyphs),
+            None => self.faces.find_unnamed(self.spots.font(glyphs[0].0), &glyphs),
+        };
+        let Some(face) = face else { return false };
         let place = props.transform * first.transform();
         if place.determinant().abs() < 1e-12 {
             return true;
@@ -862,8 +924,20 @@ impl Art {
 
 fn rgba(img: &ImageData, alpha: Option<&LumaData>) -> Vec<u8> {
     let (w, h) = (img.width(), img.height());
-    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-    for i in 0..w as usize * h as usize {
+    let mut out = vec![255; w as usize * h as usize * 4];
+    let px = out.as_chunks_mut::<4>().0;
+    match (img, alpha) {
+        (ImageData::Rgb(d), None) => {
+            px.iter_mut().zip(d.data.as_chunks::<3>().0).for_each(|(p, c)| *p = [c[0], c[1], c[2], 255]);
+            return out;
+        }
+        (ImageData::Luma(d), None) => {
+            px.iter_mut().zip(&d.data).for_each(|(p, c)| *p = [*c, *c, *c, 255]);
+            return out;
+        }
+        _ => {}
+    }
+    for (i, p) in px.iter_mut().enumerate() {
         let c = match img {
             ImageData::Rgb(d) => [d.data[i * 3], d.data[i * 3 + 1], d.data[i * 3 + 2]],
             ImageData::Luma(d) => [d.data[i]; 3],
@@ -872,7 +946,7 @@ fn rgba(img: &ImageData, alpha: Option<&LumaData>) -> Vec<u8> {
             let (x, y) = (i as u64 % w as u64, i as u64 / w as u64);
             a.data[((y * a.height as u64 / h as u64) * a.width as u64 + x * a.width as u64 / w as u64) as usize]
         });
-        out.extend([c[0], c[1], c[2], a]);
+        *p = [c[0], c[1], c[2], a];
     }
     out
 }
@@ -984,21 +1058,22 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
     doc.next_id = 1;
     let spots = Arc::new(Spots { file, ..Default::default() });
     let mut report = Report::default();
-    // Several pages at a time. One read before an earlier page ruled out one of its fonts is read
-    // again, so that a file always reads the same, as if page by page.
+    // Several pages at a time. One read before an earlier page ruled out one of its fonts, or
+    // before a page showed what one is, is read again: a file always reads the same.
     let pages: Vec<_> = pdf.pages().iter().map(|p| (p, Mutex::new(None::<Read>))).collect();
     let first = Arc::new(Mutex::new(HashMap::new()));
+    let proven = Arc::new(Mutex::new(HashSet::new()));
     for again in [false, true] {
         let next = AtomicUsize::new(0);
         let work = || {
             let cache = InterpreterCache::new();
             let mut art = Art { spots: spots.clone(), ..Default::default() };
-            art.faces.first = first.clone();
+            (art.faces.first, art.faces.proven) = (first.clone(), proven.clone());
             loop {
                 art.faces.page = next.fetch_add(1, Ordering::Relaxed);
                 let Some((page, done)) = pages.get(art.faces.page) else { break };
                 let mut done = done.lock().unwrap();
-                if !again || done.as_ref().is_some_and(|r| r.found.iter().any(|n| art.faces.ruled_out(n))) {
+                if !again || done.as_ref().is_some_and(|r| r.found.iter().any(|n| art.faces.ruled_out(n)) || !r.asked.is_disjoint(&proven.lock().unwrap())) {
                     *done = Some(one_page(&pdf, page, &cache, &mut art));
                 }
             }
@@ -1035,6 +1110,7 @@ struct Read {
     page: Page,
     skipped: BTreeMap<String, usize>,
     found: HashSet<String>,
+    asked: HashSet<(String, bool, bool)>,
 }
 
 fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Page<'a>, cache: &InterpreterCache<'a>, art: &mut Art) -> Read {
@@ -1048,7 +1124,7 @@ fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Pag
     let mut layer = Layer::new("Layer 1");
     layer.shapes = std::mem::take(&mut art.out);
     let page = Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() };
-    Read { page, skipped: std::mem::take(&mut art.report.skipped), found: std::mem::take(&mut art.faces.found) }
+    Read { page, skipped: std::mem::take(&mut art.report.skipped), found: std::mem::take(&mut art.faces.found), asked: std::mem::take(&mut art.faces.asked) }
 }
 
 #[cfg(test)]

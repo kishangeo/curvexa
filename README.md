@@ -54,7 +54,7 @@ Drawings are saved as `.cvx` files: a ZIP holding the document as JSON (`documen
 
 - `crates/core` — document model, commands, undo, geometry and every live effect; barcodes and QR codes, dimensions, connectors and symmetry (`technical.rs`), CutContour, box dielines and nesting (`cutting.rs`), perspective (`perspective.rs`), 3D revolve and OBJ export (`revolve.rs`)
 - `crates/render` — CPU renderer (tiny-skia) for the canvas and PNG export
-- `crates/io` — SVG, PDF, PostScript/EPS, DXF, HPGL and Illustrator export; CDR import and export (via TraceDraw's reader and writer)
+- `crates/io` — SVG, PDF, PostScript/EPS, DXF, HPGL and Illustrator export; PDF, PostScript/EPS and CDR import, and CDR export (via TraceDraw's reader and writer)
 - `crates/trace` — bitmap tracing (outline and centreline) and bitmap tools (colour modes, dithers, adjustments, effects, resampling, masks)
 - `crates/script` — Rhai scripting, macros and plugins; optional AI Draw (`ai.rs`, with your own Anthropic API key: Claude writes a script you review before it runs)
 - `apps/desktop` — the editor (egui); `apps/cli` — the command-line renderer and converter

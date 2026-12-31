@@ -21,10 +21,7 @@ impl Bitmap {
 
     /// As PNG (how Curvexa stores bitmaps).
     pub fn png(&self) -> Vec<u8> {
-        let mut out = vec![];
-        let enc = image::codecs::png::PngEncoder::new(&mut out);
-        let _ = image::ImageEncoder::write_image(enc, &self.rgba, self.w, self.h, image::ExtendedColorType::Rgba8);
-        out
+        png(self.w, self.h, &self.rgba)
     }
 
     /// The bitmap of an image object.
@@ -48,6 +45,27 @@ impl Bitmap {
         }
         b
     }
+}
+
+/// A PNG of straight-alpha RGBA pixels: in greys or without opacity where they are all it has.
+pub fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    use image::{ExtendedColorType as C, codecs::png::{CompressionType, FilterType, PngEncoder}};
+    let px = rgba.as_chunks::<4>().0;
+    let plain = px.iter().all(|p| p[3] == 255);
+    let (kind, less): (C, Vec<u8>) = if plain && px.iter().all(|p| p[0] == p[1] && p[1] == p[2]) {
+        (C::L8, px.iter().map(|p| p[0]).collect())
+    } else if plain {
+        let mut to = vec![0; px.len() * 3];
+        to.as_chunks_mut::<3>().0.iter_mut().zip(px).for_each(|(t, p)| *t = [p[0], p[1], p[2]]);
+        (C::Rgb8, to)
+    } else {
+        (C::Rgba8, vec![])
+    };
+    // Big photos are packed fast, the rest small.
+    let (how, filter) = if px.len() > 4_000_000 { (CompressionType::Fast, FilterType::Paeth) } else { (CompressionType::Default, FilterType::Adaptive) };
+    let mut out = vec![];
+    let _ = image::ImageEncoder::write_image(PngEncoder::new_with_quality(&mut out, how, filter), if less.is_empty() { rgba } else { &less }, w, h, kind);
+    out
 }
 
 fn clamp8(v: f64) -> u8 {
@@ -1006,6 +1024,15 @@ mod tests {
 #[cfg(test)]
 mod encode_tests {
     use super::*;
+
+    #[test]
+    fn png_keeps_the_kind_of_picture() {
+        // Greys, colours and opacity: the kind is the 26th byte.
+        for (kind, px) in [(0, [9, 9, 9, 255, 200, 200, 200, 255]), (2, [9, 9, 9, 255, 200, 0, 7, 255]), (6, [9, 9, 9, 255, 200, 200, 200, 90])] {
+            let b = png(2, 1, &px);
+            assert_eq!((b[25], Bitmap::decode(&b).unwrap().rgba), (kind, px.to_vec()));
+        }
+    }
 
     #[test]
     fn every_format_round_trips() {

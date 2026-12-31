@@ -1055,13 +1055,16 @@ dependencies = [
  "lopdf",
  "pdf-writer",
  "psd",
+ "read-fonts 0.47.0",
  "resvg",
  "roxmltree 0.21.2",
+ "siphasher",
  "subsetter",
  "tiny-skia 0.12.0",
  "tracedraw-cdr",
  "tracedraw-core",
  "usvg",
+ "weezl 0.1.12",
  "zip",
 ]
 
