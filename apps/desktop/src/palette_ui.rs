@@ -68,7 +68,7 @@ impl App {
             "Thesaurus" => self.open_thesaurus(),
             "Calendar Wizard" => self.open_calendar(),
             "Colour Chart Creator" => self.extras.chart = Some(6),
-            "File Converter" => self.extras.converter = Some((None, None, 0, 300.0)),
+            "File Converter" => self.extras.converter = Some(crate::wizards_ui::Converter::new()),
             "Project Timer" => self.extras.timer.open = true,
             "Page Number Settings" => self.extras.numbering = Some(self.engine.doc.page_numbering),
             "Encode Text" => self.extras.encode = Some(0),

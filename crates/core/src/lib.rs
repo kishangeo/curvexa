@@ -1363,7 +1363,10 @@ impl Document {
             let line: usize = fixed.split_inclusive('\n').take(e.line().max(1) - 1).map(str::len).sum();
             let end = line + e.column();
             if !e.to_string().contains("null, expected f") || end < 4 || fixed.get(end - 4..end) != Some("null") {
-                return Err(e.to_string());
+                return Err(match serde_json::from_str::<serde::de::IgnoredAny>(s) {
+                    Ok(_) => format!("it holds something this version does not know; a newer Curvexa may open it ({e})"),
+                    Err(_) => format!("the file is damaged or incomplete ({e})"),
+                });
             }
             fixed.to_mut().replace_range(end - 4..end, "0.0 ");
         }
@@ -2781,7 +2784,8 @@ mod tests {
         let back = Document::from_json(&doc.to_json()).unwrap();
         assert_eq!(back.pages[0].layers[0].shapes[0].transform.as_coeffs(), [1.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
         assert_eq!(back.pages[0].layers[0].shapes[1], ok);
-        assert!(Document::from_json(r#"{"format": null}"#).is_err());
+        assert!(Document::from_json(r#"{"format": null}"#).is_err_and(|e| e.contains("newer")));
+        assert!(Document::from_json("not a drawing").is_err_and(|e| e.contains("damaged")));
     }
 
     #[test]

@@ -5,12 +5,17 @@
 
 use crate::{App, MM};
 use curvexa_core::wizards;
-use curvexa_core::Command;
+use curvexa_core::{Command, Document};
+use curvexa_io::PICTURES;
 use eframe::egui::{self};
 use crate::ui_style::DragValue;
 use kurbo::Rect;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 /// Calendar Wizard: year, month (0 = the whole year), one month per page, Monday first, cell lines.
@@ -41,32 +46,150 @@ pub struct Timer {
 /// Formats the File Converter writes.
 const CONVERT_TO: [&str; 10] = ["pdf", "jpg", "png", "tif", "svg", "eps", "dxf", "cdr", "cmx", "cvx"];
 
-/// Converts every readable drawing in `src` into `dst` as `ext`; a one-line report.
-// Limitation: runs on the UI thread; a folder of large files freezes the window until done.
-pub fn convert_folder(src: &std::path::Path, dst: &std::path::Path, ext: &str, dpi: f64) -> String {
-    let Ok(dir) = std::fs::read_dir(src) else { return format!("Cannot read {}", src.display()) };
-    let (mut done, mut failed) = (0, vec![]);
-    for p in dir.flatten().map(|e| e.path()) {
-        let Some(e) = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()) else { continue };
-        if !curvexa_io::LOADABLE.contains(&e.as_str()) {
-            continue;
-        }
-        let out = dst.join(p.file_stem().unwrap_or_default()).with_extension(ext);
-        let r = curvexa_io::load(&p).and_then(|(doc, _)| {
-            let bytes = match ext {
-                "cvx" => curvexa_io::save_cvx(&doc),
-                _ => crate::export_ui::convert(&doc, ext, dpi)?,
-            };
-            std::fs::write(&out, bytes).map_err(|e| e.to_string())
-        });
-        match r {
-            Ok(()) => done += 1,
-            Err(e) => failed.push(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy())),
-        }
+/// Tools > File Converter: what to convert, and how.
+#[derive(Clone, Default)]
+pub struct Converter {
+    from: Option<PathBuf>,
+    to: Option<PathBuf>,
+    /// Place in `CONVERT_TO`.
+    format: usize,
+    dpi: f64,
+    /// Folders inside the folder too.
+    inside: bool,
+    /// Each page in a file of its own, also in formats that hold several.
+    split: bool,
+    /// Files already there make way; else the new ones get a number.
+    replace: bool,
+    /// What the last run did.
+    report: Option<Report>,
+}
+
+#[derive(Clone, Default)]
+struct Report {
+    read: usize,
+    written: usize,
+    stopped: bool,
+    failed: Vec<String>,
+}
+
+/// A folder being converted on a worker thread.
+pub struct Converting {
+    news: Receiver<News>,
+    stop: Arc<AtomicBool>,
+    /// Which file of how many, and its name.
+    at: (usize, usize, String),
+}
+
+enum News {
+    At(usize, usize, String),
+    Done(Report),
+}
+
+impl Converter {
+    pub fn new() -> Converter {
+        Converter { dpi: 300.0, ..Default::default() }
     }
-    match failed.first() {
-        None => format!("File Converter: {done} converted into {}", dst.display()),
-        Some(f) => format!("File Converter: {done} converted, {} failed (first: {f})", failed.len()),
+
+    pub fn between(from: PathBuf, to: PathBuf) -> Converter {
+        Converter { from: Some(from), to: Some(to), ..Converter::new() }
+    }
+
+    /// The files to convert, in order of their names.
+    fn files(&self, src: &Path, dst: &Path) -> Vec<PathBuf> {
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let (top, out) = (real(src), real(dst));
+        let (mut folders, mut files) = (vec![top.clone()], vec![]);
+        while let Some(f) = folders.pop() {
+            for e in std::fs::read_dir(&f).into_iter().flatten().flatten() {
+                let (p, kind) = (e.path(), e.file_type());
+                if kind.is_ok_and(|k| k.is_dir()) {
+                    // (What an earlier run wrote is not converted again.)
+                    if self.inside && p != out {
+                        folders.push(p);
+                    }
+                } else if p.extension().is_some_and(|e| {
+                    let e = e.to_string_lossy().to_ascii_lowercase();
+                    curvexa_io::LOADABLE.contains(&e.as_str()) || PICTURES.contains(&e.as_str())
+                }) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// Converts every readable file of the folder. `step` hears which file of how many comes
+    /// next, and says whether to go on.
+    fn run(&self, mut step: impl FnMut(usize, usize, &Path) -> bool) -> Report {
+        let mut r = Report::default();
+        let (Some(src), Some(dst)) = (&self.from, &self.to) else { return r };
+        if let Err(e) = std::fs::read_dir(src) {
+            r.failed.push(format!("{}: {e}", src.display()));
+            return r;
+        }
+        let (files, ext) = (self.files(src, dst), CONVERT_TO[self.format]);
+        let top = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        // Never written over: what is converted, and what this run made (a.cdr and a.svg are both a.pdf).
+        let mut keep: HashSet<PathBuf> = files.iter().cloned().collect();
+        for (i, p) in files.iter().enumerate() {
+            if !step(i, files.len(), p) {
+                r.stopped = true;
+                break;
+            }
+            let folder = dst.join(p.parent().and_then(|f| f.strip_prefix(&top).ok()).unwrap_or(Path::new("")));
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let mut one = || -> Result<usize, String> {
+                let (doc, _) = curvexa_io::load(p)?;
+                std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+                let pages = doc.pages.len();
+                let each = pages > 1 && (self.split || crate::export_ui::one_page(ext));
+                for page in 0..if each { pages } else { 1 } {
+                    let own = each && !crate::export_ui::one_page(ext);
+                    let alone = own.then(|| Document { pages: vec![curvexa_core::library::composed(&doc, page)], master: vec![], ..doc.clone() });
+                    let (doc, page_in) = alone.as_ref().map_or((&doc, page), |d| (d, 0));
+                    let bytes = match ext {
+                        "cvx" => curvexa_io::save_cvx(doc),
+                        _ => crate::export_ui::convert(doc, page_in, ext, self.dpi, &stem)?,
+                    };
+                    let name = if each { format!("{stem}-{}", page + 1) } else { stem.clone() };
+                    let file = free(&folder, &name, ext, self.replace, &keep);
+                    crate::files_ui::replace_file(&file, &bytes).map_err(|e| e.to_string())?;
+                    keep.insert(std::fs::canonicalize(&file).unwrap_or(file));
+                }
+                Ok(if each { pages } else { 1 })
+            };
+            // A fault in a reader or a writer costs one file, not the rest.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut one)).unwrap_or(Err("this drawing could not be written in that format".into())) {
+                Ok(n) => (r.read, r.written) = (r.read + 1, r.written + n),
+                Err(e) => r.failed.push(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy())),
+            }
+        }
+        r
+    }
+}
+
+/// Where a file called `name` can go: where it is not in the way of one to `keep`, nor of any
+/// other unless those are replaced.
+fn free(folder: &Path, name: &str, ext: &str, replace: bool, keep: &HashSet<PathBuf>) -> PathBuf {
+    let at = |n: usize| folder.join(if n == 1 { format!("{name}.{ext}") } else { format!("{name} ({n}).{ext}") });
+    (1..).map(at).find(|p| match std::fs::canonicalize(p) {
+        Ok(there) => replace && !keep.contains(&there),
+        Err(_) => !p.exists(),
+    }).unwrap_or_else(|| at(1))
+}
+
+impl Report {
+    fn line(&self) -> String {
+        let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let mut s = format!("File Converter: {} converted into {}", some(self.read, "file"), some(self.written, "file"));
+        if !self.failed.is_empty() {
+            s.push_str(&format!(", {} failed", self.failed.len()));
+        }
+        if self.stopped {
+            s.push_str(", then stopped");
+        }
+        s
     }
 }
 
@@ -156,7 +279,7 @@ impl App {
             self.extras.chart = Some(6);
         }
         if ui.button("File Converter...").on_hover_text("Every drawing in a folder saved in one format").clicked() {
-            self.extras.converter = Some((None, None, 0, 300.0));
+            self.extras.converter = Some(Converter::new());
         }
         if ui.button("Project Timer...").on_hover_text("Logs the time spent on each project; pauses when you stop working").clicked() {
             self.extras.timer.open = true;
@@ -255,38 +378,95 @@ impl App {
     }
 
     fn converter_window(&mut self, ctx: &egui::Context) {
-        let Some((mut from, mut to, mut fmt, mut dpi)) = self.extras.converter.take() else { return };
-        let (mut open, mut go) = (true, false);
-        crate::ui_style::window("File Converter").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            let pick = |ui: &mut egui::Ui, label: &str, dir: &mut Option<PathBuf>| {
-                ui.horizontal(|ui| {
-                    if ui.button(label).clicked() {
-                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                            *dir = Some(d);
-                        }
-                    }
-                    ui.label(dir.as_ref().map_or("(none)".into(), |d| d.display().to_string()));
-                });
-            };
-            pick(ui, "Drawings in...", &mut from);
-            pick(ui, "Save to...", &mut to);
-            ui.horizontal(|ui| {
-                for (i, f) in CONVERT_TO.iter().enumerate() {
-                    ui.selectable_value(&mut fmt, i, f.to_uppercase());
+        while let Some(job) = &mut self.extras.converting {
+            let done = match job.news.try_recv() {
+                Ok(News::At(i, n, name)) => {
+                    self.status = format!("Converting {} of {n}: {name}", i + 1);
+                    job.at = (i, n, name);
+                    continue;
                 }
-            });
-            if matches!(CONVERT_TO[fmt], "png" | "jpg" | "tif") {
-                ui.add(DragValue::new(&mut dpi).range(10.0..=1200.0).suffix(" dpi"));
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    break;
+                }
+                Ok(News::Done(r)) => r,
+                Err(_) => Report { stopped: true, ..Default::default() },
+            };
+            self.status = done.line();
+            self.extras.converting = None;
+            if let Some(c) = &mut self.extras.converter {
+                c.report = Some(done);
             }
-            ui.weak(format!("Reads {}. Pictures, SVG, EPS and DXF take page 1.", curvexa_io::LOADABLE.join(", ")));
-            go = ui.add_enabled(from.is_some() && to.is_some(), egui::Button::new("Convert")).clicked();
+        }
+        let Some(mut c) = self.extras.converter.take() else { return };
+        let (mut open, mut go) = (true, false);
+        let running = self.extras.converting.as_ref();
+        crate::ui_style::window("File Converter").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.add_enabled_ui(running.is_none(), |ui| {
+                let pick = |ui: &mut egui::Ui, label: &str, dir: &mut Option<PathBuf>| {
+                    ui.horizontal(|ui| {
+                        if ui.button(label).clicked() {
+                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                *dir = Some(d);
+                            }
+                        }
+                        ui.label(dir.as_ref().map_or("(none)".into(), |d| d.display().to_string()));
+                    });
+                };
+                pick(ui, "Files in...", &mut c.from);
+                ui.checkbox(&mut c.inside, "Folders inside it too");
+                pick(ui, "Save to...", &mut c.to);
+                ui.horizontal(|ui| {
+                    for (i, f) in CONVERT_TO.iter().enumerate() {
+                        ui.selectable_value(&mut c.format, i, f.to_uppercase());
+                    }
+                });
+                let ext = CONVERT_TO[c.format];
+                if matches!(ext, "png" | "jpg" | "tif") {
+                    ui.add(DragValue::new(&mut c.dpi).range(10.0..=1200.0).suffix(" dpi"));
+                }
+                if crate::export_ui::one_page(ext) {
+                    ui.weak("Drawings with several pages give a file for each: name-1, name-2, ...");
+                } else {
+                    ui.checkbox(&mut c.split, "Each page in a file of its own");
+                }
+                ui.checkbox(&mut c.replace, "Replace files already there").on_hover_text("Otherwise the new file gets a number. The files being converted are never replaced.");
+                ui.weak(format!("Reads {} and pictures ({}).", curvexa_io::LOADABLE.join(", "), PICTURES.join(", ")));
+            });
+            if let Some(job) = running {
+                let (i, n, name) = &job.at;
+                ui.add(egui::ProgressBar::new(*i as f32 / (*n).max(1) as f32).text(format!("{} of {n}: {name}", i + 1)));
+                if job.stop.load(Relaxed) {
+                    ui.label("Stopping after this file...");
+                } else if ui.button("Stop").clicked() {
+                    job.stop.store(true, Relaxed);
+                }
+            } else {
+                go = ui.add_enabled(c.from.is_some() && c.to.is_some(), egui::Button::new("Convert")).clicked();
+            }
+            if let Some(r) = c.report.as_ref().filter(|_| running.is_none()) {
+                ui.label(r.line().replace("File Converter: ", ""));
+                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                    r.failed.iter().for_each(|f| {
+                        ui.weak(f);
+                    });
+                });
+            }
         });
         if go {
-            let (Some(src), Some(dst)) = (&from, &to) else { return };
-            self.status = convert_folder(src, dst, CONVERT_TO[fmt], dpi);
+            let (tx, news) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (work, halt) = (c.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let r = work.run(|i, n, p| tx.send(News::At(i, n, p.file_name().unwrap_or_default().to_string_lossy().into_owned())).is_ok() && !halt.load(Relaxed));
+                let _ = tx.send(News::Done(r));
+            });
+            self.extras.converting = Some(Converting { news, stop, at: (0, 0, String::new()) });
+            c.report = None;
+            ctx.request_repaint();
         }
         if open {
-            self.extras.converter = Some((from, to, fmt, dpi));
+            self.extras.converter = Some(c);
         }
     }
 
@@ -391,16 +571,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converter_writes_each_drawing() {
+    fn converter_writes_each_drawing_and_keeps_the_old() {
         let base = std::env::temp_dir().join(format!("cvx_conv_{}", std::process::id()));
-        let (src, dst) = (base.join("in"), base.join("out"));
-        std::fs::create_dir_all(&src).unwrap();
+        let (src, dst) = (base.join("in"), base.join("in/out"));
+        std::fs::create_dir_all(src.join("more")).unwrap();
         std::fs::create_dir_all(&dst).unwrap();
-        std::fs::write(src.join("a.cvx"), curvexa_core::sample().to_json()).unwrap();
+        let mut two = curvexa_core::sample();
+        two.pages.push(two.pages[0].clone());
+        std::fs::write(src.join("a.cvx"), two.to_json()).unwrap();
+        std::fs::write(src.join("a.svg"), curvexa_io::to_svg(&two, 0).unwrap()).unwrap();
+        std::fs::write(src.join("more/b.cvx"), curvexa_core::sample().to_json()).unwrap();
+        std::fs::write(src.join("bad.cvx"), "not a drawing").unwrap();
         std::fs::write(src.join("notes.txt"), "not a drawing").unwrap();
-        let r = convert_folder(&src, &dst, "svg", 96.0);
-        assert!(r.contains("1 converted"), "{r}");
-        assert!(std::fs::read_to_string(dst.join("a.svg")).unwrap().contains("<svg"));
+        let to = |ext: &str| CONVERT_TO.iter().position(|e| *e == ext).unwrap();
+        let mut c = Converter { from: Some(src.clone()), to: Some(dst.clone()), format: to("svg"), ..Converter::new() };
+        let has = |names: &[&str]| names.iter().all(|n| dst.join(n).exists());
+        let r = c.run(|_, _, _| true);
+        assert_eq!((r.read, r.written, r.failed.len()), (2, 3, 1), "{:?}", r.failed);
+        assert!(has(&["a-1.svg", "a-2.svg", "a.svg"]) && !has(&["b.svg"]));
+        // Again: the old ones stay, or make way. Folders inside keep their place, the results are left out.
+        c.inside = true;
+        assert_eq!(c.run(|_, _, _| true).written, 4);
+        assert!(has(&["a-1 (2).svg", "a (2).svg", "more/b.svg"]));
+        c.replace = true;
+        c.run(|_, _, _| true);
+        assert!(!has(&["a (3).svg"]) && !has(&["more/b (2).svg"]));
+        // Into the same folder, in the same format: the drawings themselves are not written over.
+        let was = std::fs::read(src.join("a.cvx")).unwrap();
+        (c.to, c.format, c.inside, c.split) = (Some(src.clone()), to("cvx"), false, true);
+        c.run(|_, _, _| true);
+        assert_eq!(std::fs::read(src.join("a.cvx")).unwrap(), was);
+        assert!(src.join("a-2.cvx").exists() && src.join("a (2).cvx").exists());
+        assert_eq!(curvexa_io::load(&src.join("a-2.cvx")).unwrap().0.pages.len(), 1);
+        assert!(c.run(|i, _, _| i < 1).stopped);
         let _ = std::fs::remove_dir_all(&base);
     }
 

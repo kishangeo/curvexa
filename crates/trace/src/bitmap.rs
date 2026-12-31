@@ -49,23 +49,23 @@ impl Bitmap {
 
 /// A PNG of straight-alpha RGBA pixels: in greys or without opacity where they are all it has.
 pub fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    use image::{ExtendedColorType as C, codecs::png::{CompressionType, FilterType, PngEncoder}};
     let px = rgba.as_chunks::<4>().0;
-    let plain = px.iter().all(|p| p[3] == 255);
-    let (kind, less): (C, Vec<u8>) = if plain && px.iter().all(|p| p[0] == p[1] && p[1] == p[2]) {
-        (C::L8, px.iter().map(|p| p[0]).collect())
-    } else if plain {
-        let mut to = vec![0; px.len() * 3];
-        to.as_chunks_mut::<3>().0.iter_mut().zip(px).for_each(|(t, p)| *t = [p[0], p[1], p[2]]);
-        (C::Rgb8, to)
+    if px.is_empty() {
+        return vec![];
+    }
+    let row = |y: usize| &px[y * w as usize..][..w as usize];
+    let parts = if px.iter().any(|p| p[3] != 255) {
+        4
+    } else if px.iter().any(|p| p[0] != p[1] || p[1] != p[2]) {
+        3
     } else {
-        (C::Rgba8, vec![])
+        1
     };
-    // Big photos are packed fast, the rest small.
-    let (how, filter) = if px.len() > 4_000_000 { (CompressionType::Fast, FilterType::Paeth) } else { (CompressionType::Default, FilterType::Adaptive) };
-    let mut out = vec![];
-    let _ = image::ImageEncoder::write_image(PngEncoder::new_with_quality(&mut out, how, filter), if less.is_empty() { rgba } else { &less }, w, h, kind);
-    out
+    crate::pack::png(w, h, parts, None, &|y, to| match parts {
+        1 => to.iter_mut().zip(row(y)).for_each(|(t, p)| *t = p[0]),
+        3 => to.as_chunks_mut::<3>().0.iter_mut().zip(row(y)).for_each(|(t, p)| *t = [p[0], p[1], p[2]]),
+        _ => to.copy_from_slice(row(y).as_flattened()),
+    })
 }
 
 fn clamp8(v: f64) -> u8 {
@@ -635,16 +635,8 @@ pub fn encode(b: &Bitmap, format: &str, quality: u8, dpi: f64, grey: bool) -> Re
         "webp" => image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&b.rgba, w, h, T::Rgba8).map_err(|e| text(&e))?,
         _ => {
             let (data, t) = samples(clear);
-            let mut e = png::Encoder::new(&mut out, w, h);
-            e.set_depth(png::BitDepth::Eight);
-            e.set_color(match t {
-                T::L8 => png::ColorType::Grayscale,
-                T::La8 => png::ColorType::GrayscaleAlpha,
-                T::Rgb8 => png::ColorType::Rgb,
-                _ => png::ColorType::Rgba,
-            });
-            e.set_pixel_dims(Some(png_dims(dpi)));
-            e.write_header().and_then(|mut wr| wr.write_image_data(&data)).map_err(|e| text(&e))?;
+            let n = t.channel_count() as usize;
+            return Ok(crate::pack::png(w, h, n, Some(dpi), &|y, to| to.copy_from_slice(&data[y * to.len()..][..to.len()])));
         }
     }
     Ok(out.into_inner())

@@ -3,6 +3,8 @@
 
 use kurbo::{Affine, BezPath, PathEl};
 use curvexa_core::{Color, Document, Fill, Geometry, Page, Shape, gradient_line};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}};
 use tiny_skia::{FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Transform};
 
 pub fn to_skia(path: &BezPath) -> Option<tiny_skia::Path> {
@@ -284,30 +286,144 @@ fn half(p: &Pixmap) -> Option<Pixmap> {
     Some(to)
 }
 
-/// Decoded image and its copies, each half the one before: drawn much smaller, the full one
-/// would skip over thin lines. Cached by the identity of its shared bytes. The cache holds
-/// an `Arc` clone so the address cannot be reused by other bytes while cached.
-// Limitation: unbounded until 32 entries, then cleared wholesale; use an LRU if documents hold many images.
-fn decoded(png: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<Vec<Pixmap>>> {
-    use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}};
-    // One for all threads: the canvas's bands are drawn on new threads each time.
-    type Images = HashMap<usize, (Arc<[u8]>, Arc<Vec<Pixmap>>)>;
-    static CACHE: LazyLock<Mutex<Images>> = LazyLock::new(Default::default);
-    let key = png.as_ptr() as usize;
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, pm)) = c.get(&key) {
-        return Some(pm.clone());
+/// The picture made smaller `k` times by half, never holding it in full.
+fn shrunk(png: &[u8], k: u32) -> Option<Pixmap> {
+    fn add<const N: usize>(sum: &mut [[u32; 4]], row: &[u8], n: usize) {
+        for (s, block) in sum.iter_mut().zip(row.as_chunks::<N>().0.chunks(n)) {
+            for p in block {
+                match N {
+                    1 => s[0] += p[0] as u32,
+                    3 => (0..3).for_each(|c| s[c] += p[c] as u32),
+                    // Straight opacity: colours count by it.
+                    _ => {
+                        let a = p[N - 1] as u32;
+                        (0..N - 1).for_each(|c| s[c] += p[c] as u32 * a);
+                        s[3] += a;
+                    }
+                }
+            }
+        }
     }
-    let mut sizes = vec![Pixmap::decode_png(png).ok()?];
+    let mut from = png::Decoder::new(std::io::Cursor::new(png));
+    from.set_transformations(png::Transformations::normalize_to_color8());
+    let mut from = from.read_info().ok()?;
+    if from.info().interlaced {
+        return None;
+    }
+    let (w, h, n) = (from.info().width as usize, from.info().height as usize, 1usize << k);
+    let parts = from.output_color_type().0.samples();
+    let mut to = Pixmap::new(w.div_ceil(n) as u32, h.div_ceil(n) as u32)?;
+    let mut sum = vec![[0u32; 4]; w.div_ceil(n)];
+    for (y, out) in to.data_mut().chunks_exact_mut(w.div_ceil(n) * 4).enumerate() {
+        let rows = n.min(h - y * n);
+        sum.fill([0; 4]);
+        for _ in 0..rows {
+            let row = from.next_row().ok()??;
+            match parts {
+                1 => add::<1>(&mut sum, row.data(), n),
+                2 => add::<2>(&mut sum, row.data(), n),
+                3 => add::<3>(&mut sum, row.data(), n),
+                _ => add::<4>(&mut sum, row.data(), n),
+            }
+        }
+        for (x, (s, t)) in sum.iter().zip(out.as_chunks_mut::<4>().0).enumerate() {
+            let count = (rows * n.min(w - x * n)) as u32;
+            let mean = |v: u32, one: u32| ((v + count * one / 2) / (count * one)) as u8;
+            *t = match parts {
+                1 => [mean(s[0], 1), mean(s[0], 1), mean(s[0], 1), 255],
+                3 => [mean(s[0], 1), mean(s[1], 1), mean(s[2], 1), 255],
+                2 => [mean(s[0], 255), mean(s[0], 255), mean(s[0], 255), mean(s[3], 1)],
+                _ => [mean(s[0], 255), mean(s[1], 255), mean(s[2], 255), mean(s[3], 1)],
+            };
+        }
+    }
+    Some(to)
+}
+
+/// Pictures with more pixels than this are held smaller until they are drawn larger.
+const HELD: u64 = 40_000_000;
+
+/// What the unpacked pictures may take together, in bytes; those not drawn for longest go first.
+const ALL_HELD: usize = 1_500_000_000;
+
+/// Unpacked image and its copies, each half the one before: drawn much smaller, the full one
+/// would skip over thin lines. The first is large enough for `wide` x `high` pixels, if the
+/// image is. Known by the address of its shared bytes, which are kept, so that no others get it.
+fn unpacked(png: &Arc<[u8]>, wide: f64, high: f64) -> Option<Arc<Vec<Pixmap>>> {
+    #[derive(Default)]
+    struct Slot {
+        used: AtomicU64,
+        bytes: AtomicUsize,
+        /// How many times the first is halved, and all of them. (None at all: damaged.)
+        sizes: Mutex<Option<(u32, Arc<Vec<Pixmap>>)>>,
+    }
+    type Slots = HashMap<usize, (Arc<[u8]>, Arc<Slot>)>;
+    // One for all threads: the canvas's bands are drawn on new threads each time.
+    static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(Default::default);
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    let side = |at: usize| png.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let (w, h) = (side(16)?, side(20)?);
+    let key = png.as_ptr() as usize;
+    let slot = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| (png.clone(), Default::default())).1.clone();
+    slot.used.store(CLOCK.fetch_add(1, Relaxed), Relaxed);
+    let size = |k: u32| (w.div_ceil(1 << k), h.div_ceil(1 << k));
+    let most = (0..16).find(|k| size(*k).0 as u64 * size(*k).1 as u64 <= HELD).unwrap_or(16);
+    let k = (0..=most).rev().find(|k| size(*k).0 as f64 >= wide && size(*k).1 as f64 >= high).unwrap_or(0);
+    // Other pictures can be unpacked meanwhile; whoever wants this one waits for it.
+    let mut held = slot.sizes.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((first, sizes)) = &*held
+        && *first <= k
+    {
+        return Some(sizes.clone());
+    }
+    let (k, first) = match (k > 0).then(|| shrunk(png, k)).flatten() {
+        Some(p) => (k, Some(p)),
+        None => (0, Pixmap::decode_png(png).ok()),
+    };
+    let mut sizes: Vec<Pixmap> = first.into_iter().collect();
     while let Some(p) = sizes.last().filter(|p| p.width().max(p.height()) > 32).and_then(half) {
         sizes.push(p);
     }
-    let pm = Arc::new(sizes);
-    if c.len() >= 32 {
-        c.clear();
+    slot.bytes.store(sizes.iter().map(|p| p.data().len()).sum(), Relaxed);
+    let sizes = Arc::new(sizes);
+    *held = Some((k, sizes.clone()));
+    drop(held);
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    while slots.values().map(|s| s.1.bytes.load(Relaxed)).sum::<usize>() > ALL_HELD
+        && let Some(old) = slots.iter().filter(|s| *s.0 != key).min_by_key(|s| s.1.1.used.load(Relaxed)).map(|s| *s.0)
+    {
+        slots.remove(&old);
     }
-    c.insert(key, (png.clone(), pm.clone()));
-    Some(pm)
+    Some(sizes)
+}
+
+/// Unpacks the page's pictures, several at a time, so that drawing it does not wait for each.
+pub fn unpack(page: &Page) {
+    fn find<'a>(shapes: &'a [Shape], out: &mut HashMap<usize, &'a Arc<[u8]>>) {
+        for s in shapes {
+            match &s.geometry {
+                Geometry::Image { png, .. } => {
+                    out.insert(png.as_ptr() as usize, png);
+                }
+                Geometry::Group(kids) => find(kids, out),
+                Geometry::Clip { contents, .. } => find(contents, out),
+                _ => {}
+            }
+        }
+    }
+    let mut all = HashMap::new();
+    page.layers.iter().filter(|l| l.visible).for_each(|l| find(&l.shapes, &mut all));
+    let all: Vec<_> = all.into_values().collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..all.len().min(4) {
+            sc.spawn(|| {
+                while let Some(png) = all.get(next.fetch_add(1, Relaxed)) {
+                    unpacked(png, 0.0, 0.0);
+                }
+            });
+        }
+    });
 }
 
 fn blend_mode(b: curvexa_core::Blend) -> tiny_skia::BlendMode {
@@ -447,10 +563,10 @@ fn clip_mask(w: u32, h: u32, clips: &[(BezPath, bool)], ts: Transform) -> Option
 
 fn draw_shape(pm: &mut Pixmap, shape: &curvexa_core::Shape, ts: Transform, mask: Option<&tiny_skia::Mask>) {
     if let curvexa_core::Geometry::Image { w, h, png } = &shape.geometry {
-        if let Some(sizes) = decoded(png) {
-            let at = ts.pre_concat(skia_ts(shape.transform));
-            let (wide, high) = (at.sx.hypot(at.ky) as f64 * w.abs(), at.kx.hypot(at.sy) as f64 * h.abs());
-            let img = sizes.iter().rev().find(|p| p.width() as f64 >= wide && p.height() as f64 >= high).unwrap_or(&sizes[0]);
+        let at = ts.pre_concat(skia_ts(shape.transform));
+        let (wide, high) = (at.sx.hypot(at.ky) as f64 * w.abs(), at.kx.hypot(at.sy) as f64 * h.abs());
+        let sizes = unpacked(png, wide, high).unwrap_or_default();
+        if let Some(img) = sizes.iter().rev().find(|p| p.width() as f64 >= wide && p.height() as f64 >= high).or(sizes.first()) {
             let fit = Affine::scale_non_uniform(w / img.width() as f64, h / img.height() as f64);
             let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
             pm.draw_pixmap(0, 0, img.as_ref(), &paint, ts.pre_concat(skia_ts(shape.transform * fit)), mask);
@@ -544,6 +660,7 @@ pub fn render_page(doc: &Document, page: usize, dpi: f64) -> Result<Pixmap, Stri
     let h = (pg.height * dpi / 72.0).ceil() as u32;
     let mut pm = Pixmap::new(w, h).ok_or(format!("bad page size {w}x{h} px"))?;
     pm.fill(tiny_skia::Color::WHITE);
+    unpack(pg);
     draw_page(&mut pm, pg, Affine::scale(dpi / 72.0));
     Ok(pm)
 }
@@ -745,6 +862,25 @@ mod tests {
             for p in (2..w - 2).map(|x| pm.pixel(x, h / 2).unwrap()) {
                 assert!((110..=145).contains(&p.red()), "{dpi} {p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn large_pictures_come_smaller_right_away() {
+        // In every kind of picture: as if made half as large, again and again.
+        for parts in [1u8, 2, 3, 4] {
+            let (w, h) = (64usize, 48usize);
+            let px: Vec<u8> = (0..w * h * parts as usize).map(|i| (i * i / 7 % 251) as u8).collect();
+            let mut file = vec![];
+            let mut e = png::Encoder::new(&mut file, w as u32, h as u32);
+            e.set_color([png::ColorType::Grayscale, png::ColorType::GrayscaleAlpha, png::ColorType::Rgb, png::ColorType::Rgba][parts as usize - 1]);
+            e.write_header().unwrap().write_image_data(&px).unwrap();
+            let slow = (0..2).fold(tiny_skia::Pixmap::decode_png(&file).unwrap(), |p, _| super::half(&p).unwrap());
+            let quick = super::shrunk(&file, 2).unwrap();
+            assert_eq!((quick.width(), quick.height()), (16, 12));
+            assert!(quick.data().iter().zip(slow.data()).all(|(a, b)| a.abs_diff(*b) <= 2), "{parts}");
+            // Sides that do not come out even.
+            assert_eq!(super::shrunk(&file, 5).map(|p| (p.width(), p.height())), Some((2, 2)));
         }
     }
 

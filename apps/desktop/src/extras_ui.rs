@@ -42,8 +42,8 @@ pub struct ExtrasState {
     pub clip_edit: Option<(ShapeId, Vec<ShapeId>)>,
     /// Copy PowerClip From: waiting for a click on the PowerClip to copy.
     pub copy_clip: bool,
-    /// File Converter: source folder, target folder, format, PNG resolution.
-    pub converter: Option<(Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize, f64)>,
+    pub converter: Option<crate::wizards_ui::Converter>,
+    pub converting: Option<crate::wizards_ui::Converting>,
     /// Arrowheads drawn with Tools > Create > Arrowhead (made for a 1 pt line).
     pub arrows: Vec<curvexa_core::Arrow>,
     /// Layout > Page Number Settings window: start number and style.
@@ -74,6 +74,7 @@ impl Default for ExtrasState {
             clip_edit: None,
             copy_clip: false,
             converter: None,
+            converting: None,
             arrows: vec![],
             numbering: None,
             encode: None,

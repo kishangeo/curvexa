@@ -253,11 +253,16 @@ fn make(doc: &Document, page: usize, o: &Options, title: &str) -> Result<(Vec<u8
     }
 }
 
-/// `doc` as a file of the format `ext`, page 1 for formats of one page (File Converter).
-pub fn convert(doc: &Document, ext: &str, dpi: f64) -> Result<Vec<u8>, String> {
+/// `doc` as a file of the format `ext`: this page for formats of one page (File Converter).
+pub fn convert(doc: &Document, page: usize, ext: &str, dpi: f64, title: &str) -> Result<Vec<u8>, String> {
     let mut o = Options { format: ext.into(), dpi, ..Default::default() };
     o.tidy();
-    make(doc, 0, &o, "Curvexa").map(|r| r.0)
+    make(doc, page, &o, title).map(|r| r.0)
+}
+
+/// Whether files of this format hold one page only.
+pub fn one_page(ext: &str) -> bool {
+    FORMATS.iter().any(|f| f.0 == ext && f.2 != Pages)
 }
 
 /// A file size as people read it.

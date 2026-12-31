@@ -289,7 +289,7 @@ fn a_monkey_cannot_crash_it() {
             crate::ui_style::apply_theme(&ctx);
             let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()) };
             if seed % 2 == 0 {
-                k.app.open_path(sample("packaging/store/demo/poster.cvx"));
+                k.app.open_path(sample("packaging/store/demo/poster.cvx"), std::time::Duration::from_secs(60));
             }
             for _ in 0..steps {
                 if check {

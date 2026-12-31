@@ -8,7 +8,7 @@ const USAGE: &str = "usage:
   curvexa-cli sample <out.cvx>                         write a demo document
   curvexa-cli render <in> <out.png|svg|pdf|eps|ps|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page] [--text]   (--text: SVG text stays text)
   curvexa-cli convert <folder> <out-folder> <png|svg|pdf|...> [dpi]   every drawing in a folder (page 1 for one-page formats)
-                                                         export (PDF, PS, AI and CDR all pages; the rest one page). Inputs: .cvx, .cdr, .cmx, .dxf, .emf, .wmf, .psd, .vsdx, .cgm, .pdf, .ai
+                                                         export (PDF, PS, AI and CDR all pages; the rest one page). Inputs: .cvx, .cdr, .cmx, .dxf, .svg, .emf, .wmf, .psd, .vsdx, .cgm, .pdf, .ai, .eps, .ps
   curvexa-cli info <in.cvx|cdr>                          list pages, layers and shapes
   curvexa-cli press <in.cvx|cdr> <out.pdf> [--bleed mm] [--marks] [--overprint-black] [--trap pt] [--pdfx profile.icc] [--max-dpi n] [--jpeg q] [--bookmarks] [--password p] [--text-as-fonts]
                                                          press-ready PDF (PDF/X-4 with --pdfx), after a preflight report
@@ -284,7 +284,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 if !curvexa_io::LOADABLE.contains(&e.as_str()) {
                     continue;
                 }
-                let out = std::path::Path::new(out_dir).join(p.file_stem().unwrap()).with_extension(ext);
+                // (Not with_extension: "fig 1.2.svg" is "fig 1.2.pdf" then.)
+                let out = std::path::Path::new(out_dir).join(format!("{}.{ext}", p.file_stem().unwrap_or_default().to_string_lossy()));
                 let mut a = vec!["render".to_string(), p.to_string_lossy().into_owned(), out.to_string_lossy().into_owned()];
                 a.extend(rest.iter().map(|s| s.to_string()));
                 match run(&a) {

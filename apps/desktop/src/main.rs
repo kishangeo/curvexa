@@ -167,7 +167,9 @@ fn main() -> eframe::Result {
                 app.check_for_updates_quietly();
             }
             if let Some(p) = std::env::args().nth(1) {
-                app.open_path(PathBuf::from(p));
+                // (Screenshots are of the drawing, however long it takes.)
+                let wait = if std::env::var_os("CURVEXA_SHOT").is_some() { 60_000 } else { 400 };
+                app.open_path(PathBuf::from(p), std::time::Duration::from_millis(wait));
             } else {
                 // Screenshots show it only when asked for (CURVEXA_SHOT_OPEN=welcome).
                 let shot = std::env::var_os("CURVEXA_SHOT").is_some();
@@ -1599,9 +1601,13 @@ impl App {
         }
     }
 
-    fn open_path(&mut self, p: PathBuf) {
-        let r = load_opened(&p);
-        self.opened(r);
+    /// The same, but small drawings are there at once: it waits this long for them.
+    fn open_path(&mut self, p: PathBuf, wait: std::time::Duration) {
+        self.open_path_bg(p);
+        if let Some(r) = self.opening.as_ref().and_then(|(rx, _)| rx.recv_timeout(wait).ok()) {
+            self.opening = None;
+            self.opened(r);
+        }
     }
 
     /// Opens `p` on a worker thread, so a large drawing does not freeze the window;
@@ -1610,7 +1616,12 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.status = format!("Opening {}...", p.display());
         std::thread::spawn(move || {
-            let _ = tx.send(load_opened(&p));
+            let r = load_opened(&p);
+            // Its pictures are ready to draw when it appears.
+            if let Some(page) = r.as_ref().ok().and_then(|r| r.0.pages.first()) {
+                curvexa_render::unpack(page);
+            }
+            let _ = tx.send(r);
         });
         self.opening = Some((rx, self.engine.rev()));
     }
@@ -3489,7 +3500,7 @@ impl App {
                 many => format!("{} objects selected", many.len()),
             };
             ui.label(egui::RichText::new(what).size(11.5).color(TEXT));
-            if self.opening.is_some() || self.tracing.is_some() || !self.importing.is_empty() {
+            if self.opening.is_some() || self.tracing.is_some() || self.extras.converting.is_some() || !self.importing.is_empty() {
                 sep(ui);
                 ui.spinner();
             }
@@ -3695,6 +3706,10 @@ impl eframe::App for App {
                 // The files would be lost half-way.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.status = "Still exporting: close Curvexa when it is done".into();
+            } else if self.extras.converting.is_some() && !self.updates.closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.extras.converter.get_or_insert_with(wizards_ui::Converter::new);
+                self.status = "Still converting files: press Stop in the File Converter to end that".into();
             } else if self.updates.closing || self.confirm_discard() {
                 // A normal close: no recovery needed next time.
                 files_ui::closing();
@@ -3727,6 +3742,10 @@ impl eframe::App for App {
                 Ok("export") => self.export_any(),
                 Ok("new") => self.new_document(),
                 Ok("para") => self.text_tools.para_window = true,
+                // convert=<folder>|<folder>
+                Ok(v) if let Some((from, to)) = v.strip_prefix("convert=").and_then(|v| v.split_once('|')) => {
+                    self.extras.converter = Some(wizards_ui::Converter::between(from.into(), to.into()));
+                }
                 _ => {}
             }
         }
