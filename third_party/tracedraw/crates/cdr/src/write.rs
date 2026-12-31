@@ -812,47 +812,130 @@ fn serialize(nodes: &[Node], out: &mut Vec<u8>) {
     }
 }
 
-/// `nodes` as the inflated stream of a `cmpr` list: each chunk's size field
-/// holds the index of its size in a pool (every chunk and list in order,
-/// lists before their children), padding as in the plain stream.
-fn serialize_indexed(nodes: &[Node], out: &mut Vec<u8>, pool: &mut Vec<u32>) {
-    for n in nodes {
-        let index = pool.len();
-        pool.push(0);
-        let (id, start): (&[u8], usize) = match n {
-            Node::Chunk(id, _) => (id, out.len() + 8),
-            Node::List(..) | Node::RawList(..) => (b"LIST", out.len() + 8),
+/// A `CPng` block written piece by piece: the tag, `01 00 04 00` and the zlib
+/// stream of what is put in. The stream is packed in strips, several at a
+/// time, so that large pictures take neither its length in memory nor long.
+struct Packer {
+    out: Vec<u8>,
+    strips: Vec<Vec<u8>>,
+    len: usize,
+    /// The two sums the stream ends with.
+    sums: (u64, u64),
+}
+
+impl Packer {
+    const STRIP: usize = 1 << 20;
+    const ADLER: u64 = 65521;
+
+    fn new() -> Packer {
+        Packer {
+            out: b"CPng\x01\x00\x04\x00\x78\x9c".to_vec(),
+            strips: vec![Vec::new()],
+            len: 0,
+            sums: (1, 0),
+        }
+    }
+
+    fn put(&mut self, mut data: &[u8]) {
+        self.len += data.len();
+        while let Some(strip) = self.strips.last_mut() {
+            let n = data.len().min(Self::STRIP - strip.len());
+            let (now, rest) = data.split_at(n);
+            strip.extend_from_slice(now);
+            if rest.is_empty() {
+                return;
+            }
+            data = rest;
+            if self.strips.len() == 16 {
+                self.pack(false);
+            }
+            self.strips.push(Vec::with_capacity(Self::STRIP));
+        }
+    }
+
+    fn pack(&mut self, last: bool) {
+        let count = self.strips.len();
+        let one = |(i, data): (usize, &Vec<u8>)| {
+            use flate2::{Compress, Compression, FlushCompress, Status};
+            let how = if last && i + 1 == count { FlushCompress::Finish } else { FlushCompress::Sync };
+            let (mut out, mut z) = (Vec::new(), Compress::new(Compression::default(), false));
+            loop {
+                out.reserve(data.len() / 3 + 1024);
+                let all = data.get(z.total_in() as usize..).unwrap_or_default();
+                let r = z.compress_vec(all, &mut out, how);
+                // The strip is through when it leaves room unused.
+                let through = matches!(how, FlushCompress::Sync) && z.total_in() as usize == data.len() && out.len() < out.capacity();
+                if through || !matches!(r, Ok(Status::Ok | Status::BufError)) {
+                    break;
+                }
+            }
+            let sums = data.chunks(4096).fold((1, 0), |(mut a, mut b), part| {
+                for v in part {
+                    a += u64::from(*v);
+                    b += a;
+                }
+                (a % Self::ADLER, b % Self::ADLER)
+            });
+            (out, sums, data.len() as u64)
         };
-        out.extend_from_slice(id);
-        out.extend_from_slice(&(index as u32).to_le_bytes());
-        match n {
-            Node::Chunk(_, data) => out.extend_from_slice(data),
-            Node::List(kind, children) => {
-                out.extend_from_slice(kind);
-                serialize_indexed(children, out, pool);
-            }
-            Node::RawList(kind, data) => {
-                out.extend_from_slice(kind);
-                out.extend_from_slice(data);
-            }
+        let done: Vec<_> = if count == 1 {
+            self.strips.iter().enumerate().map(one).collect()
+        } else {
+            std::thread::scope(|sc| {
+                let jobs: Vec<_> = self.strips.iter().enumerate().map(|s| sc.spawn(move || one(s))).collect();
+                jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+            })
+        };
+        for (data, (a2, b2), len) in done {
+            self.out.extend_from_slice(&data);
+            let (a, b) = self.sums;
+            self.sums = (
+                (a + a2 + Self::ADLER - 1) % Self::ADLER,
+                (b + b2 + len % Self::ADLER * (a + Self::ADLER - 1)) % Self::ADLER,
+            );
         }
-        let size = out.len() - start;
-        pool[index] = size as u32;
-        if size % 2 == 1 {
-            out.push(0);
-        }
+        self.strips.clear();
+    }
+
+    fn done(mut self) -> Vec<u8> {
+        self.pack(true);
+        let (a, b) = self.sums;
+        self.out.extend_from_slice(&((b << 16 | a) as u32).to_be_bytes());
+        self.out
     }
 }
 
-/// A `CPng` block: the tag, `01 00 04 00` and the zlib stream of `data`.
-fn cpng(data: &[u8]) -> Vec<u8> {
-    use std::io::Write as _;
-    let mut b = b"CPng\x01\x00\x04\x00".to_vec();
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    // Writing to memory does not fail.
-    let _ = enc.write_all(data);
-    b.extend_from_slice(&enc.finish().unwrap_or_default());
-    b
+/// Puts `nodes` as the inflated stream of a `cmpr` list: each chunk's size field
+/// holds the index of its size in a pool (every chunk and list in order,
+/// lists before their children), padding as in the plain stream.
+fn serialize_indexed(nodes: &[Node], out: &mut Packer, pool: &mut Vec<u32>) {
+    for n in nodes {
+        let index = pool.len();
+        pool.push(0);
+        let id: &[u8] = match n {
+            Node::Chunk(id, _) => id,
+            Node::List(..) | Node::RawList(..) => b"LIST",
+        };
+        out.put(id);
+        out.put(&(index as u32).to_le_bytes());
+        let start = out.len;
+        match n {
+            Node::Chunk(_, data) => out.put(data),
+            Node::List(kind, children) => {
+                out.put(kind);
+                serialize_indexed(children, out, pool);
+            }
+            Node::RawList(kind, data) => {
+                out.put(kind);
+                out.put(data);
+            }
+        }
+        let size = out.len - start;
+        pool[index] = size as u32;
+        if size % 2 == 1 {
+            out.put(&[0]);
+        }
+    }
 }
 
 /// A `LIST cmpr` holding `nodes` compressed: the two (compressed,
@@ -860,13 +943,14 @@ fn cpng(data: &[u8]) -> Vec<u8> {
 /// pool's, as RIFF files (and version 14 and 15 RIFF streams) hold them.
 /// With no nodes both streams are empty.
 fn cmpr(nodes: &[Node]) -> Node {
-    let mut stream = Vec::new();
+    let (mut stream, mut sizes) = (Packer::new(), Packer::new());
     let mut pool = Vec::new();
     serialize_indexed(nodes, &mut stream, &mut pool);
-    let pool: Vec<u8> = pool.iter().flat_map(|s| s.to_le_bytes()).collect();
-    let (a, b) = (cpng(&stream), cpng(&pool));
+    pool.iter().for_each(|s| sizes.put(&s.to_le_bytes()));
+    let (stream_len, pool_len) = (stream.len, sizes.len);
+    let (a, b) = (stream.done(), sizes.done());
     let mut body = Vec::with_capacity(16 + a.len() + b.len());
-    for (c, u) in [(a.len(), stream.len()), (b.len(), pool.len())] {
+    for (c, u) in [(a.len(), stream_len), (b.len(), pool_len)] {
         body.extend_from_slice(&(c as u32).to_le_bytes());
         body.extend_from_slice(&(u as u32).to_le_bytes());
     }
@@ -3284,31 +3368,36 @@ struct WrittenImage {
     record: (u32, u32, u32),
 }
 
-/// `bmp `: a 24-bit image: id, a file-like header ("UI" block size, the
-/// "RI" block with its size and pixel offset), colour model 1, size,
-/// bits, row stride, pixel bytes, resolution, then rows bottom-up in
-/// B G R order padded to 4 bytes. An image with see-through pixels adds
-/// the transparency block files carry (byte 24 gives its place from byte
-/// 8): "RI", its length, 0, a 78-byte header (model 99, 1, size, 1 plane,
-/// 8 bits, stride, bytes, 64 at 62) and one byte per pixel, 255 opaque,
-/// rows bottom-up padded to 4 bytes.
-/// Returns the record and the image's width and height in pixels.
-#[cfg(test)]
-pub(crate) fn bmp_record(id: u32, png: &[u8], size_mm: (f64, f64)) -> Option<(Vec<u8>, u32, u32)> {
-    bmp_record_with(id, png, size_mm, None)
+/// The rows of a picture without opacity as a `bmp ` record holds them: from the
+/// bottom, blue first, padded to 4 bytes. Read row by row, so that a large one is
+/// never held twice. None if it is of another kind.
+fn bgr_rows(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut from = png::Decoder::new(std::io::Cursor::new(png));
+    from.set_transformations(png::Transformations::normalize_to_color8());
+    let mut from = from.read_info().ok()?;
+    let parts = from.output_color_type().0.samples();
+    let (w, h) = (from.info().width, from.info().height);
+    if from.info().interlaced || parts % 2 == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let stride = (w as usize * 3).div_ceil(4) * 4;
+    let mut pixels = vec![0u8; stride * h as usize];
+    for to in pixels.chunks_exact_mut(stride).rev() {
+        let row = from.next_row().ok()??;
+        let to = to.as_chunks_mut::<3>().0.iter_mut();
+        if parts == 1 {
+            to.zip(row.data()).for_each(|(t, v)| *t = [*v; 3]);
+        } else {
+            to.zip(row.data().as_chunks::<3>().0).for_each(|(t, [r, g, b])| *t = [*b, *g, *r]);
+        }
+    }
+    Some((w, h, pixels))
 }
 
-/// [`bmp_record`], or with `inks` (C, M, Y and K bytes for each pixel,
-/// rows from the top, 0 for no ink) a CMYK image: colour model 3, 32
-/// bits, the four ink bytes of each pixel in that order, as the reading
-/// table has the CMYK images of files (#3699). The transparency block is
-/// the same.
-pub(crate) fn bmp_record_with(
-    id: u32,
-    png: &[u8],
-    size_mm: (f64, f64),
-    inks: Option<&[u8]>,
-) -> Option<(Vec<u8>, u32, u32)> {
+/// Any other picture: its size, colour model and bits, its rows and, if it is
+/// see-through anywhere, the bytes of its transparency block.
+#[allow(clippy::type_complexity)]
+fn bmp_pixels(png: &[u8], inks: Option<&[u8]>) -> Option<(u32, u32, u32, u32, Vec<u8>, Vec<u8>)> {
     let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
     let (w, h) = (pm.width(), pm.height());
     if w == 0 || h == 0 {
@@ -3357,6 +3446,41 @@ pub(crate) fn bmp_record_with(
             }
         }
     }
+    Some((w, h, model, bpp, pixels, mask))
+}
+
+/// `bmp `: a 24-bit image: id, a file-like header ("UI" block size, the
+/// "RI" block with its size and pixel offset), colour model 1, size,
+/// bits, row stride, pixel bytes, resolution, then rows bottom-up in
+/// B G R order padded to 4 bytes. An image with see-through pixels adds
+/// the transparency block files carry (byte 24 gives its place from byte
+/// 8): "RI", its length, 0, a 78-byte header (model 99, 1, size, 1 plane,
+/// 8 bits, stride, bytes, 64 at 62) and one byte per pixel, 255 opaque,
+/// rows bottom-up padded to 4 bytes.
+/// Returns the record and the image's width and height in pixels.
+#[cfg(test)]
+pub(crate) fn bmp_record(id: u32, png: &[u8], size_mm: (f64, f64)) -> Option<(Vec<u8>, u32, u32)> {
+    bmp_record_with(id, png, size_mm, None)
+}
+
+/// [`bmp_record`], or with `inks` (C, M, Y and K bytes for each pixel,
+/// rows from the top, 0 for no ink) a CMYK image: colour model 3, 32
+/// bits, the four ink bytes of each pixel in that order, as the reading
+/// table has the CMYK images of files (#3699). The transparency block is
+/// the same.
+pub(crate) fn bmp_record_with(
+    id: u32,
+    png: &[u8],
+    size_mm: (f64, f64),
+    inks: Option<&[u8]>,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let (w, h, model, bpp, pixels, mask) = match inks.is_none().then(|| bgr_rows(png)).flatten() {
+        Some((w, h, pixels)) => (w, h, 1, 24, pixels, Vec::new()),
+        None => bmp_pixels(png, inks)?,
+    };
+    let see_through = !mask.is_empty();
+    let stride = pixels.len() / h as usize;
+    let mask_stride = mask.len() / h as usize;
     let per_km = |px: u32, mm: f64| {
         if mm > 1e-6 {
             (px as f64 / mm * 1_000_000.0)

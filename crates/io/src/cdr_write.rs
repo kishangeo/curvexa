@@ -793,6 +793,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn large_pictures_keep_every_pixel() {
+        use curvexa_trace::bitmap::Bitmap;
+        // More than one strip of the packed contents; opaque, and with holes in it.
+        for holes in [false, true] {
+            let (w, h) = (901u32, 700);
+            let rgba: Vec<u8> = (0..w * h).flat_map(|i| if holes && i % 5 == 0 { [0; 4] } else { [(i * 31 / 7) as u8, (i / 901) as u8, (i % 251) as u8, 255] }).collect();
+            let b = Bitmap { w, h, rgba };
+            let mut doc = curvexa_core::Document::new(300.0, 300.0);
+            let mut s = curvexa_core::Shape::new(curvexa_core::Geometry::Image { w: 90.0, h: 70.0, png: b.png().into() }, kurbo::Affine::IDENTITY);
+            s.stroke = None;
+            doc.pages[0].layers[0].shapes.push(s);
+            for version in [13, 14, 17] {
+                let back = crate::cdr::import(&super::export(&doc, version).0).unwrap().0;
+                let r = back.shapes().find_map(Bitmap::of).unwrap();
+                assert!((r.w, r.h) == (w, h) && r.rgba.chunks(4).zip(b.rgba.chunks(4)).all(|(a, b)| a[3] == b[3] && (a[3] == 0 || a == b)), "{version} {holes}");
+            }
+        }
+    }
+
+    #[test]
     fn gradients_round_trip() {
         for (version, free) in [(14, false), (20, true)] {
             // Squares as wide as the shape go out as pictures before version 17.

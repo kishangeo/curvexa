@@ -4745,6 +4745,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "log",
+ "png",
  "serde",
  "serde_json",
  "tiny-skia 0.12.0",

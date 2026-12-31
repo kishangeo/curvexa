@@ -14,6 +14,7 @@ log.workspace = true
 zip.workspace = true
 encoding_rs.workspace = true
 flate2 = "1"
+png = "0.18"
 ttf-parser.workspace = true
 tiny-skia.workspace = true
 web-time = "1"
