@@ -21,6 +21,7 @@ A free, open-source vector illustration and page-layout application written in R
 - **Fills and colour:** fountain, pattern, texture and mesh fills edited on the canvas; CMYK, RGB and spot colours, colour proofing and separations preview.
 - **Text:** artistic and paragraph text, columns, text on a path, drop caps, tabs, OpenType features, spell check and a thesaurus.
 - **Bitmaps:** tracing into vectors, colour adjustments with live previews, more than 30 effects.
+- **Microscope pictures:** the true scale is read from Zeiss, FEI/Thermo, JEOL, ImageJ and OME files; scale bars are made to it, and the print check warns when a picture was resized without its bar.
 - **Print:** PDF and PDF/X-4 with bleed, crop marks, overprint, trapping and imposition; real, searchable text with subset embedded fonts; live preflight.
 - **Files:** opens CDR (.cdr), CMX, SVG, PDF, AI, EPS, DXF, Visio, Photoshop, EMF/WMF, CGM and common images; exports CDR, CMX, PDF, SVG, EPS, DXF, PNG, JPEG, TIFF, HPGL and G-code.
 - **Speed:** a command palette (Ctrl+Shift+P), Rhai scripting, macros and plugins, automatic backups and crash recovery.

@@ -1566,7 +1566,16 @@ pub use curvexa_trace::read::PICTURES;
 
 /// A picture file as an image object at its own size, and what to say about it.
 pub fn picture(bytes: Vec<u8>) -> Result<(curvexa_core::Shape, String), String> {
-    guarded(|| curvexa_trace::read::shape(bytes))
+    guarded(|| curvexa_trace::read::shape(bytes, None))
+}
+
+/// The text file of the same name beside a picture, if a microscope wrote it.
+fn beside(picture: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut b = vec![];
+    std::fs::File::open(picture.with_extension("txt")).ok()?.take(1 << 16).read_to_end(&mut b).ok()?;
+    let s = String::from_utf8_lossy(&b);
+    s.contains("$CM_FORMAT").then(|| s.into_owned())
 }
 
 /// Runs a file reader; one that crashes on a damaged file gives an error, so the drawing
@@ -1601,7 +1610,8 @@ pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
         "svg" | "svgz" => svg_import::import(bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         e if PICTURES.contains(&e) => {
             // On a page of its own size.
-            let (mut s, note) = picture(bytes()?)?;
+            let (b, text) = (bytes()?, beside(path));
+            let (mut s, note) = guarded(|| curvexa_trace::read::shape(b, text.as_deref()))?;
             let curvexa_core::Geometry::Image { w, h, .. } = s.geometry else { return Err("not a readable image".into()) };
             let mut doc = Document::new(w, h);
             s.id = doc.next_id;

@@ -636,7 +636,7 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             nib: (st.stretch < 0.995).then_some((st.stretch, -st.nib_angle)),
         }
     });
-    let mut out = Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade: None, mask: tmask, mask_pieces: None, together: false };
+    let mut out = Shape { hidden: false, locked: false, path_cache: Default::default(), id: take_id(next_id), geometry, transform: outer * s.transform * local, fill, stroke, opacity, even_odd, blend, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], fade: None, mask: tmask, mask_pieces: None, together: false, micron: None };
     if matches!(out.fill, Fill::Fountain(_)) || out.mask.is_some() {
         let b = out.bbox();
         if let Fill::Fountain(f) = &mut out.fill {

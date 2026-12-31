@@ -72,8 +72,8 @@ fn rgba(b: Bitmap) -> DynamicImage {
 }
 
 /// A picture file as an image object at its own size (96 dpi if it gives none), its corner at the
-/// origin, and what to say about it.
-pub fn shape(bytes: Vec<u8>) -> Result<(Shape, String), String> {
+/// origin, and what to say about it. `beside` is the text file some microscopes put next to it.
+pub fn shape(bytes: Vec<u8>, beside: Option<&str>) -> Result<(Shape, String), String> {
     let r = read(&bytes)?;
     let (pw, ph) = (r.bitmap.w, r.bitmap.h);
     if pw == 0 || ph == 0 {
@@ -81,16 +81,63 @@ pub fn shape(bytes: Vec<u8>) -> Result<(Shape, String), String> {
     }
     let (x, y) = r.dpi.unwrap_or((96.0, 96.0));
     let (w, h) = (pw as f64 * 72.0 / x, ph as f64 * 72.0 / y);
+    let micron = micron(&bytes).or_else(|| micron_beside(beside?, pw));
     let png = if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) && !r.changed { bytes } else { r.bitmap.png() };
     let mut s = Shape::new(Geometry::Image { w, h, png: png.into() }, kurbo::Affine::IDENTITY);
     s.stroke = None;
+    s.micron = micron.map(|m| m * pw as f64 / w);
     let at = if x == y { format!("{x:.0}") } else { format!("{x:.0} × {y:.0}") };
     let mm = 25.4 / 72.0;
     let mut say = format!("{pw} × {ph} pixels, {at} dpi{}: {:.1} × {:.1} mm", if r.dpi.is_some() { "" } else { " (the file gives none)" }, w * mm, h * mm);
+    if let Some(m) = micron {
+        say = format!("{say}; it shows {} across", curvexa_core::scalebar::say(m * pw as f64));
+    }
     if !r.note.is_empty() {
         say = format!("{say}. {}", r.note);
     }
     Ok((s, say))
+}
+
+/// Micrometres that a pixel of a TIFF is wide in truth, as Zeiss and FEI/Thermo electron microscopes,
+/// ImageJ and OME-TIFF write it.
+fn micron(b: &[u8]) -> Option<f64> {
+    let tags = Tags::new(b)?;
+    // (Old files are in Windows' letters, where µ is one byte.)
+    let text = |tag| tags.data(tag).map(|d| String::from_utf8(d.to_vec()).unwrap_or_else(|_| d.iter().map(|c| *c as char).collect()));
+    let after = |s: &str, key: &str| s.lines().find_map(|l| Some(l.trim().strip_prefix(key)?.trim_start().strip_prefix('=')?.trim().to_string()));
+    let from = || {
+        if let Some(zeiss) = text(34118) {
+            return curvexa_core::scalebar::parse(&after(&zeiss, "Image Pixel Size").or_else(|| after(&zeiss, "Pixel Size"))?);
+        }
+        if let Some(fei) = text(34682).or_else(|| text(34680)) {
+            return Some(after(&fei, "PixelWidth")?.parse::<f64>().ok()? * 1e6);
+        }
+        let about = text(270)?;
+        if about.starts_with("ImageJ=") {
+            // The resolution is in pixels for each unit named here.
+            let unit = after(&about, "unit")?.replace("\\u00B5", "µ");
+            let (at, _, 8) = tags.place(282)? else { return None };
+            return Some(curvexa_core::scalebar::parse(&format!("1 {unit}"))? * tags.u32(at + 4)? as f64 / tags.u32(at)? as f64);
+        }
+        let ome = |key: &str| Some(about.split_once(key)?.1.split_once('"')?.0.to_string());
+        curvexa_core::scalebar::parse(&format!("{} {}", ome(" PhysicalSizeX=\"")?, ome(" PhysicalSizeXUnit=\"").unwrap_or("µm".into())))
+    };
+    from().filter(|m| m.is_finite() && *m > 0.0)
+}
+
+/// The same from the text file JEOL microscopes put beside a picture, which is `wide` pixels wide.
+fn micron_beside(text: &str, wide: u32) -> Option<f64> {
+    let value = |key: &str| text.lines().find_map(|l| Some(l.trim().strip_prefix(key)?.strip_prefix(' ')?.trim()));
+    let num = |key: &str| value(key)?.split(' ').next()?.parse::<f64>().ok().filter(|v| *v > 0.0);
+    // Older ones give a pixel in millimetres.
+    if let Some(mm) = num("$CM_PIXEL_SIZE") {
+        return Some(mm * 1e3);
+    }
+    let full = num("$CM_FULL_SIZE")?;
+    let across = curvexa_core::scalebar::parse(value("$$SM_MICRON_MARKER")?)? * full / num("$$SM_MICRON_BAR")?;
+    // The bar is given in whole pixels, up to 2 % off; the magnification, of a print 120 mm wide, is exact.
+    let print = num("$CM_MAG").map(|m| 120e3 / m).filter(|p| (across / p - 1.0).abs() < 0.03);
+    Some(print.unwrap_or(across) / wide as f64)
 }
 
 /// The tags of a TIFF's first page, or of the Exif part of a photo (the same thing).
@@ -476,11 +523,45 @@ mod tests {
         dots.extend([11811u32, 11811].map(u32::to_be_bytes).concat());
         dots.extend([1, 0, 0, 0, 0]);
         b.splice(33..33, dots);
-        let (s, note) = shape(b.clone()).unwrap();
+        let (s, note) = shape(b.clone(), None).unwrap();
         assert_eq!((s.bbox().width().round(), s.bbox().height().round()), (72.0, 36.0), "{note}");
         let Geometry::Image { .. } = &s.geometry else { panic!() };
         assert_eq!(resolution(&b), Some((300.0, 300.0)));
         assert_eq!(resolution(b"BM"), None);
         assert!(read(b"nothing").is_err());
+    }
+
+    #[test]
+    fn microscope_pictures_know_their_scale() {
+        // A grey picture 2 pixels wide with one text tag, and a resolution of 5 pixels a unit.
+        let with = |tag: u16, text: &[u8]| {
+            let at = 8 + 2 + 11 * 12 + 4;
+            let mut rest = [5u32, 1].map(u32::to_le_bytes).concat();
+            rest.extend([9, 9, 0, 0]);
+            rest.extend(text);
+            let mut tags = vec![(256, 4, 1, 2), (257, 4, 1, 1), (258, 3, 1, 8), (259, 3, 1, 1), (262, 3, 1, 1), (273, 4, 1, at + 8), (277, 3, 1, 1), (278, 4, 1, 1), (279, 4, 1, 2), (282, 5, 1, at), (tag, 2, text.len() as u32, at + 12)];
+            tags.sort();
+            tif(&tags, &rest)
+        };
+        let zeiss = b"0\r\nAP_WIDTH\r\nWidth = 114.3 \xb5m\r\nAP_IMAGE_PIXEL_SIZE\r\nImage Pixel Size = 111.6 nm\r\n";
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a / b - 1.0).abs() < 1e-9);
+        assert!(near(micron(&with(34118, zeiss)), 0.1116));
+        assert!(near(micron(&with(34682, b"[Scan]\r\nPixelWidth=4.15064e-008\r\n")), 0.0415064));
+        assert!(near(micron(&with(270, b"ImageJ=1.53t\nunit=\\u00B5m\nmin=0\n")), 0.2));
+        assert!(near(micron(&with(270, b"ImageJ=1.53t\nunit=nm\n")), 0.0002));
+        assert!(near(micron(&with(270, b"<OME><Pixels ID=\"0\" PhysicalSizeX=\"65\" PhysicalSizeXUnit=\"nm\"/></OME>")), 0.065));
+        for (tag, text) in [(270, &b"a photo"[..]), (34118, b"Pixel Size = 0.0 fm"), (34682, b"PixelWidth=0"), (270, b"ImageJ=1.53t\nunit=inch\n")] {
+            assert_eq!(micron(&with(tag, text)), None);
+        }
+        let (s, note) = shape(with(34118, zeiss), None).unwrap();
+        let Geometry::Image { w, .. } = s.geometry else { panic!() };
+        assert!(near(s.micron, 0.2232 / w) && note.contains("223.2 nm across"), "{note}");
+
+        let jeol = "$CM_MAG 90\r\n$$SM_MICRON_BAR 192\r\n$$SM_MICRON_MARKER 100um\r\n$CM_FULL_SIZE 2560 1920\r\n";
+        assert!(near(micron_beside(jeol, 2560), 120e3 / 90.0 / 2560.0));
+        // Another print size: the bar alone counts.
+        assert!(near(micron_beside(&jeol.replace("MAG 90", "MAG 70"), 1280), 100.0 / 192.0 * 2.0));
+        assert!(near(micron_beside("$CM_PIXEL_SIZE 8.333333E-05\n", 1280), 0.08333333));
+        assert_eq!(micron_beside("a note about this picture", 1280), None);
     }
 }

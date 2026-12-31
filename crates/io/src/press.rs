@@ -498,6 +498,10 @@ pub fn preflight(doc: &Document, o: &PressOptions) -> Vec<Issue> {
             }
         }
         let n = |v: &Vec<ShapeId>| v.len();
+        let bars = curvexa_core::scalebar::wrong(page);
+        if !bars.is_empty() {
+            add(Severity::Error, pi, format!("{} scale bar(s) no longer fit their picture: it was made larger or smaller without them. Make new ones with Bitmaps > Scale Bar", n(&bars)), bars);
+        }
         if !white_op.is_empty() {
             add(Severity::Error, pi, format!("{} object(s) overprint white: they will vanish on press", n(&white_op)), white_op);
         }

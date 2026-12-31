@@ -4,7 +4,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::App;
-use curvexa_core::{Command, Geometry, Layer, Page, Shape};
+use curvexa_core::{Command, Geometry, Layer, Page, Shape, ShapeId, scalebar};
 use curvexa_trace::bitmap::{self, Adjust, Bitmap, Effect, Mode};
 use curvexa_trace::filters;
 use curvexa_trace::outline::{self, Background, Preset, TraceOptions};
@@ -61,6 +61,8 @@ pub struct BitmapDialogs {
     mesh: Option<(usize, Vec<(f64, f64)>, Option<egui::TextureHandle>)>,
     /// User Defined: the 5 x 5 kernel, divisor and offset.
     kernel: Option<([f64; 25], f64, f64)>,
+    /// Scale Bar: how it looks, the length typed, and how much the pictures show across, if typed.
+    scale: Option<(scalebar::Look, String, String)>,
     /// Straighten: angle, crop, and the preview made for them.
     straighten: Option<(f64, bool, Option<((f64, bool), egui::TextureHandle)>)>,
     /// Prep and Stretch: the edge width in mm (None = 20 mm).
@@ -177,8 +179,8 @@ impl App {
             return Err("That outline is too small".into());
         }
         let out = bitmap::unwarp(&b, quad, ow.round() as u32, oh.round() as u32);
-        // Same pixels per point as the original.
-        let k = w / b.w as f64;
+        // Same pixels per point on the page as the original.
+        let k = w / b.w as f64 * img.transform.determinant().abs().sqrt();
         let place = kurbo::Rect::from_points(pts[0], pts[2]).union_pt(pts[1]).union_pt(pts[3]);
         let mut s = Shape::new(Geometry::Image { w: out.w as f64 * k, h: out.h as f64 * k, png: out.png().into() }, kurbo::Affine::translate(place.origin().to_vec2()));
         s.stroke = None;
@@ -238,6 +240,9 @@ impl App {
     fn convert_to_bitmap(&mut self, dpi: f64) {
         let Some(bb) = self.engine.doc.bbox_of(&self.sel) else { return };
         let shapes: Vec<Shape> = self.engine.doc.pages[self.page].layers.iter().flat_map(|l| &l.shapes).filter(|s| self.sel.contains(&s.id)).cloned().collect();
+        // One picture of known scale among them: what comes out keeps it.
+        let known: Vec<f64> = shapes.iter().flat_map(scalebar::marked).filter(|m| !m.bar).map(|m| m.per_um).collect();
+        let micron = known.first().map(|k| 1.0 / k).filter(|_| known.iter().all(|k| (k / known[0] - 1.0).abs() < 1e-6));
         let k = dpi / 72.0;
         let (w, h) = ((bb.width() * k).ceil() as u32, (bb.height() * k).ceil() as u32);
         if w as u64 * h as u64 > 400_000_000 {
@@ -249,6 +254,7 @@ impl App {
         let (pw, ph) = (w as f64 / k, h as f64 / k);
         let mut s = Shape::new(Geometry::Image { w: pw, h: ph, png: png.into() }, Affine::translate(bb.origin().to_vec2()));
         s.stroke = None;
+        s.micron = micron;
         let mut cmds: Vec<Command> = self.sel.iter().map(|&id| Command::DeleteShape { id }).collect();
         cmds.push(Command::AddShape { page: self.page, layer: self.layer, shape: s });
         self.sel = self.apply(Command::Batch(cmds));
@@ -258,6 +264,27 @@ impl App {
     /// Resolution of each selected bitmap changed by `k`, keeping its size on the page.
     fn resample_by(&mut self, k: f64) {
         self.each_bitmap(|b| bitmap::resample(b, ((b.w as f64 * k).round() as u32).max(1), ((b.h as f64 * k).round() as u32).max(1), true));
+    }
+
+    /// The selected bitmaps turned by `deg` inside their frames. They keep their scale on the page
+    /// and their middle: the size follows the new pixel count.
+    fn straighten(&mut self, deg: f64, crop: bool) {
+        let cmds = self
+            .selected_images()
+            .iter()
+            .filter_map(|s| {
+                let Geometry::Image { w, h, .. } = s.geometry else { return None };
+                let b = Bitmap::of(s)?;
+                let k = w / b.w as f64;
+                let r = bitmap::rotate(&b, deg, crop);
+                let (nw, nh) = (r.w as f64 * k, r.h as f64 * k);
+                let mut n = s.clone();
+                n.geometry = Geometry::Image { w: nw, h: nh, png: r.png().into() };
+                n.transform = s.transform * Affine::translate(((w - nw) / 2.0, (h - nh) / 2.0));
+                Some(Command::SetShape { id: s.id, shape: n })
+            })
+            .collect();
+        self.apply(Command::Batch(cmds));
     }
 
     /// Transparent edges cut away, the bitmap staying where it was.
@@ -355,6 +382,13 @@ impl App {
             self.trace_dialog(Preset::Technical);
         }
         ui.separator();
+        if ui.add_enabled(has || !self.known_scales().is_empty(), egui::Button::new("Scale Bar...")).on_hover_text("A bar of the right length on pictures from a microscope. Zeiss, FEI/Thermo, JEOL, ImageJ and OME files say how large things in them are; for others, type how much the picture shows").clicked() {
+            // Letters a thirtieth of the picture's height, as microscopes have them.
+            let high = self.known_scales().first().map(|m| m.area.height()).or_else(|| Some(self.selected_images().first()?.bbox().height()));
+            let letters = (high.unwrap_or(240.0) / 30.0).round().clamp(5.0, 72.0);
+            let look = scalebar::Look { letters, thick: letters * 0.2, font: self.font.clone(), ..Default::default() };
+            self.bitmap_dialogs.scale = Some((look, String::new(), String::new()));
+        }
         ui.add_enabled_ui(has, |ui| {
             ui.menu_button("Mode", |ui| {
                 if ui.button("Greyscale").clicked() {
@@ -496,6 +530,7 @@ impl App {
         self.gallery_ui(ctx);
         self.tone_ui(ctx);
         self.lab_ui(ctx);
+        self.scale_ui(ctx);
     }
 
     /// The first selected bitmap at most 260 pixels across, and its full width.
@@ -505,6 +540,125 @@ impl App {
             self.bitmap_dialogs.small = Some((small(&full, 260).into(), full.w));
         }
         self.bitmap_dialogs.small.clone()
+    }
+
+    /// The pictures of known scale in the selection, in groups and PowerClips too.
+    fn known_scales(&self) -> Vec<scalebar::Marked> {
+        self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).flat_map(scalebar::marked).filter(|m| !m.bar).collect()
+    }
+
+    fn scale_ui(&mut self, ctx: &egui::Context) {
+        let Some((mut look, mut long, mut across)) = self.bitmap_dialogs.scale.take() else { return };
+        let (mut open, mut make, mut tell) = (true, false, false);
+        let known = self.known_scales();
+        let images = self.selected_images();
+        // A line drawn over the bar that is in the picture already.
+        let line = self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).find(|s| matches!(s.geometry, Geometry::Path(_))).cloned();
+        crate::ui_style::window("Scale Bar").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            match &known[..] {
+                [] if images.is_empty() => drop(ui.label("Select the pictures first.")),
+                [] => drop(ui.label("The scale of this picture is not known.")),
+                [one] => drop(ui.label(format!("The picture shows {} across.", scalebar::say(one.area.width() / one.per_um)))),
+                all => drop(ui.label(format!("{} pictures of known scale: each gets its own bar.", all.len()))),
+            }
+            if !images.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(if line.is_some() { "The line drawn on it is" } else { "It shows" });
+                    ui.add(egui::TextEdit::singleline(&mut across).hint_text("200 µm").desired_width(70.0));
+                    ui.label(if line.is_some() { "long" } else { "across" });
+                    tell = ui.add_enabled(scalebar::parse(&across).is_some(), egui::Button::new("Set")).clicked();
+                });
+                if line.is_none() {
+                    ui.weak("Or draw a line over the bar in the picture, select both,\nand type how long it is.");
+                }
+            }
+            ui.separator();
+            egui::Grid::new("scale bar").num_columns(2).show(ui, |ui| {
+                ui.label("Length");
+                ui.add(egui::TextEdit::singleline(&mut long).hint_text("fitting").desired_width(70.0));
+                ui.end_row();
+                ui.label("Corner");
+                ui.horizontal(|ui| {
+                    for (name, right, top) in [("Top left", false, true), ("Top right", true, true), ("Bottom left", false, false), ("Bottom right", true, false)] {
+                        if ui.selectable_label((look.right, look.top) == (right, top), name).clicked() {
+                            (look.right, look.top) = (right, top);
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Colours");
+                ui.horizontal(|ui| {
+                    let (white, black) = (curvexa_core::Color::cmyk(0.0, 0.0, 0.0, 0.0), curvexa_core::Color::BLACK);
+                    for (name, ink, plate) in [("White on black", white, Some(black)), ("Black on white", black, Some(white)), ("White", white, None), ("Black", black, None)] {
+                        if ui.selectable_label((look.ink, look.plate) == (ink, plate), name).clicked() {
+                            (look.ink, look.plate) = (ink, plate);
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Letters");
+                ui.add(DragValue::new(&mut look.letters).range(0.0..=72.0).speed(0.1).suffix(" pt")).on_hover_text("0 = no letters");
+                ui.end_row();
+                ui.label("Thickness");
+                ui.add(DragValue::new(&mut look.thick).range(0.1..=20.0).speed(0.05).suffix(" pt"));
+                ui.end_row();
+            });
+            let fits = long.trim().is_empty() || scalebar::parse(&long).is_some();
+            if !fits {
+                ui.weak("Type a length such as 20 µm, 500 nm or 1 mm.");
+            }
+            make = ui.add_enabled(fits && !known.is_empty(), egui::Button::new("Make Scale Bar")).on_hover_text("Takes the place of a bar made before").clicked();
+        });
+        if tell {
+            let um = scalebar::parse(&across).unwrap_or(1.0);
+            self.set_scale(&images, line.as_ref(), um);
+        }
+        if make {
+            look.um = scalebar::parse(&long);
+            self.scale_bars(&known, &look);
+        }
+        if open {
+            self.bitmap_dialogs.scale = Some((look, long, across));
+        }
+    }
+
+    /// Tells the pictures their scale: `um` is what they show across, or how long `line` on them is.
+    fn set_scale(&mut self, images: &[Shape], line: Option<&Shape>, um: f64) {
+        let cmds = images.iter().filter_map(|s| {
+            let Geometry::Image { w, .. } = s.geometry else { return None };
+            let own = line.map_or(w, |l| {
+                // The line's length on the page, in the picture's own units.
+                let b = kurbo::Shape::bounding_box(&(s.transform.inverse() * l.to_path()));
+                b.width().hypot(b.height())
+            });
+            let mut n = s.clone();
+            n.micron = Some(um / own).filter(|m| m.is_finite());
+            Some(Command::SetShape { id: s.id, shape: n })
+        });
+        let cmds = cmds.collect();
+        self.apply(Command::Batch(cmds));
+        self.status = "Scale set".into();
+    }
+
+    /// A bar on each of the pictures, in place of those they have.
+    fn scale_bars(&mut self, on: &[scalebar::Marked], look: &scalebar::Look) {
+        let made: Result<Vec<Shape>, String> = on.iter().map(|p| scalebar::bar(p, look)).collect();
+        let made = match made {
+            Ok(m) => m,
+            Err(e) => return self.status = e,
+        };
+        let page = &self.engine.doc.pages[self.page];
+        let old = page.layers.iter().flat_map(|l| &l.shapes).filter(|s| s.micron.is_some() && matches!(s.geometry, Geometry::Group(_)));
+        let old: Vec<ShapeId> = old.filter(|s| on.iter().any(|p| p.area.contains(s.bbox().center()))).map(|s| s.id).collect();
+        let n = made.len();
+        let mut cmds: Vec<Command> = old.into_iter().map(|id| Command::DeleteShape { id }).collect();
+        for (p, shape) in on.iter().zip(made) {
+            let (page, layer) = self.locate(p.top).unwrap_or((self.page, self.layer));
+            cmds.push(Command::AddShape { page, layer, shape });
+        }
+        // The pictures stay selected, so that another length or corner can be tried.
+        self.apply(Command::Batch(cmds));
+        self.status = format!("{n} scale bar{} made", if n == 1 { "" } else { "s" });
     }
 
     /// Drops every bitmap dialog's cached preview (they are made again on the next frame).
@@ -630,20 +784,7 @@ impl App {
                 apply = ui.button("Apply").clicked();
             });
             if apply {
-                // The image keeps its scale on the page: its size follows the new pixel count.
-                let cmds: Vec<curvexa_core::Command> = self.selected_images().iter().filter_map(|s| {
-                    let Geometry::Image { w, .. } = s.geometry else { return None };
-                    let b = Bitmap::of(s)?;
-                    let k = w / b.w as f64;
-                    let r = bitmap::rotate(&b, deg, crop);
-                    let (nw, nh) = (r.w as f64 * k, r.h as f64 * k);
-                    let centre = s.bbox().center();
-                    let mut n = s.clone();
-                    n.geometry = Geometry::Image { w: nw, h: nh, png: r.png().into() };
-                    n.transform = Affine::translate((centre.x - nw / 2.0, centre.y - nh / 2.0));
-                    Some(curvexa_core::Command::SetShape { id: s.id, shape: n })
-                }).collect();
-                self.apply(curvexa_core::Command::Batch(cmds));
+                self.straighten(deg, crop);
             } else if open {
                 self.bitmap_dialogs.straighten = Some((deg, crop, shown));
             }
@@ -1067,7 +1208,8 @@ mod tests {
     fn correct_perspective_replaces_bitmap_and_outline() {
         let mut app = App::default();
         let b = Bitmap { w: 100, h: 100, rgba: vec![200; 100 * 100 * 4] };
-        let mut img = Shape::new(Geometry::Image { w: 100.0, h: 100.0, png: b.png().into() }, kurbo::Affine::IDENTITY);
+        // Drawn at twice its own size: the result has the size seen on the page.
+        let mut img = Shape::new(Geometry::Image { w: 50.0, h: 50.0, png: b.png().into() }, kurbo::Affine::scale(2.0));
         img.stroke = None;
         let i = app.apply(Command::AddShape { page: 0, layer: 0, shape: img })[0];
         let quad = kurbo::BezPath::from_svg("M70 20 L90 80 L10 80 L30 20 Z").unwrap();
@@ -1078,4 +1220,40 @@ mod tests {
         let s = app.engine.doc.find(app.sel[0]).unwrap();
         let Geometry::Image { w, h, .. } = s.geometry else { panic!() };
         assert!((w - 60.0).abs() < 1.0 && (h - 63.2).abs() < 1.0, "{w} x {h}");
-    }}
+    }
+
+    #[test]
+    fn scaled_pictures_keep_their_size_and_get_scale_bars() {
+        let mut app = App::default();
+        let b = Bitmap { w: 100, h: 80, rgba: vec![120; 32000] };
+        // 100 units across, drawn at half size.
+        let img = Shape::new(Geometry::Image { w: 100.0, h: 80.0, png: b.png().into() }, Affine::translate((50.0, 50.0)) * Affine::scale(0.5));
+        let id = app.apply(Command::AddShape { page: 0, layer: 0, shape: img })[0];
+        app.sel = vec![id];
+        app.straighten(0.0, true);
+        let at = app.engine.doc.find(id).unwrap().bbox();
+        assert!((at.width() - 50.0).abs() < 0.6 && (at.center() - kurbo::Point::new(75.0, 70.0)).hypot() < 0.6, "{at:?}");
+
+        // A line 10 points long on the page is 40 µm: the picture shows 200 µm.
+        let mut line = kurbo::BezPath::new();
+        line.move_to((60.0, 60.0));
+        line.line_to((70.0, 60.0));
+        let line = app.apply(Command::AddShape { page: 0, layer: 0, shape: Shape::new(Geometry::Path(line), Affine::IDENTITY) })[0];
+        let of = |app: &App, id| app.engine.doc.find(id).unwrap().clone();
+        let (picture, l) = (of(&app, id), of(&app, line));
+        app.set_scale(&[picture], Some(&l), 40.0);
+        let known = app.known_scales();
+        assert!((known[0].area.width() / known[0].per_um - 200.0).abs() < 2.5);
+        let n = app.engine.doc.shapes().count();
+        let look = scalebar::Look { um: Some(50.0), ..Default::default() };
+        app.scale_bars(&known, &look);
+        app.scale_bars(&known, &scalebar::Look { um: Some(20.0), ..look.clone() });
+        assert_eq!(app.engine.doc.shapes().count(), n + 1, "the second takes the place of the first");
+        app.scale_bars(&known, &scalebar::Look { um: Some(500.0), ..look });
+        assert!(app.status.contains("longer than the picture"), "{}", app.status);
+        // Drawn into one bitmap at half the resolution, the scale stays.
+        app.convert_to_bitmap(36.0);
+        let all = app.known_scales();
+        assert!((all[0].per_um / known[0].per_um - 1.0).abs() < 1e-6);
+    }
+}

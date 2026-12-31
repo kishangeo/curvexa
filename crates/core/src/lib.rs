@@ -40,6 +40,7 @@ pub mod nodes;
 pub mod perfect;
 pub mod library;
 pub mod wizards;
+pub mod scalebar;
 pub mod postscript;
 
 /// Image bytes stored as base64 text in the JSON file.
@@ -698,12 +699,16 @@ pub struct Shape {
     /// PDF and SVG, rather than on each piece (see [`Shape::pieces`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub together: bool,
+    /// Real micrometres in one unit of the object's own space, if known: of pictures from
+    /// microscopes, and of the scale bars made for them (see [`scalebar`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micron: Option<f64>,
 }
 
 impl Shape {
     /// No fill, 0.5 pt black outline: CorelDRAW's defaults for new graphics.
     pub fn new(geometry: Geometry, transform: Affine) -> Self {
-        Shape { id: 0, geometry, transform, fill: Fill::None, stroke: Some(Stroke::solid(Color::BLACK, 0.5)), opacity: 1.0, even_odd: false, blend: Blend::Normal, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], hidden: false, locked: false, fade: None, path_cache: PathCache::default(), mask: None, mask_pieces: None, together: false }
+        Shape { id: 0, geometry, transform, fill: Fill::None, stroke: Some(Stroke::solid(Color::BLACK, 0.5)), opacity: 1.0, even_odd: false, blend: Blend::Normal, shadow: None, lens: None, lens_opts: Default::default(), overprint_fill: false, overprint_line: false, clip: vec![], hidden: false, locked: false, fade: None, path_cache: PathCache::default(), mask: None, mask_pieces: None, together: false, micron: None }
     }
 
     /// A child of this group or PowerClip, moved into this shape's parent space.
@@ -1414,6 +1419,8 @@ impl Document {
             "Table"
         } else if self.symbol_uses.iter().any(|u| u.1 == s.id) {
             "Symbol"
+        } else if s.micron.is_some() && matches!(s.geometry, Geometry::Group(_)) {
+            "Scale Bar"
         } else {
             s.geometry.kind_name()
         }
@@ -2059,6 +2066,7 @@ impl Engine {
                     mask: None,
                     mask_pieces: None,
                     together: false,
+                    micron: None,
                     id: frame,
                     geometry: Geometry::Clip { frame: Box::new(frame_shape), contents: kids },
                     transform: Affine::IDENTITY,
@@ -2700,6 +2708,7 @@ pub fn sample() -> Document {
             mask: None,
             mask_pieces: None,
                     together: false,
+                    micron: None,
             id: 0,
             geometry: Geometry::Rect { w: 160.0, h: 100.0, radius: 12.0 },
             transform: Affine::translate((40.0, 40.0)),
@@ -2723,6 +2732,7 @@ pub fn sample() -> Document {
             mask: None,
             mask_pieces: None,
                     together: false,
+                    micron: None,
             id: 0,
             geometry: Geometry::Ellipse { rx: 80.0, ry: 50.0 },
             transform: Affine::translate((260.0, 180.0)) * Affine::rotate(0.4),
@@ -2746,6 +2756,7 @@ pub fn sample() -> Document {
             mask: None,
             mask_pieces: None,
                     together: false,
+                    micron: None,
             id: 0,
             geometry: Geometry::Polygon { sides: 5, rx: 50.0, ry: 50.0, star: Some(0.4) },
             transform: Affine::translate((100.0, 220.0)),
