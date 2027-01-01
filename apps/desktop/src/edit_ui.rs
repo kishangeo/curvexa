@@ -382,10 +382,12 @@ impl App {
         }
         if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Create Palette from Selection")).clicked() {
             let cols = edit::colours_of(self.sel.iter().filter_map(|&id| self.engine.doc.find(id)));
+            self.status = format!("A palette of the selection's {} colour(s): Palette Editor shows and saves it", cols.len());
             self.edit.palette = Some(("Selection".into(), cols.into_iter().map(|c| (edit::colour_name(c), c)).collect()));
         }
         if ui.button("Create Palette from Document").clicked() {
             let cols = edit::colours_of(self.engine.doc.shapes());
+            self.status = format!("A palette of the document's {} colour(s): Palette Editor shows and saves it", cols.len());
             self.edit.palette = Some(("Document".into(), cols.into_iter().map(|c| (edit::colour_name(c), c)).collect()));
         }
         if ui.button("Palette Editor...").clicked() {

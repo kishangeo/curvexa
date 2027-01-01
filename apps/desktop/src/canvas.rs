@@ -842,7 +842,7 @@ impl App {
             },
             // Extrude and Distort: the effect is made on the press, then the drag moves its handle.
             Tool::ExtrudeTool | Tool::DistortTool => {
-                let Some(id) = hit else { return Drag::None };
+                let Some(id) = hit.filter(|&id| self.tool == Tool::ExtrudeTool || self.bends(id)) else { return Drag::None };
                 self.sel = vec![id];
                 let geometry = self.engine.doc.find(id).map(|s| s.geometry.clone());
                 if self.tool == Tool::ExtrudeTool {
@@ -865,7 +865,7 @@ impl App {
             }
             // Envelope and Mesh Fill: made on the press, then their nodes drag as with the Shape tool.
             Tool::EnvelopeTool | Tool::MeshFill => {
-                if let Some(id) = hit {
+                if let Some(id) = hit.filter(|&id| self.bends(id)) {
                     let s = self.engine.doc.find(id).cloned();
                     if self.tool == Tool::EnvelopeTool && !matches!(s.as_ref().map(|s| &s.geometry), Some(Geometry::Envelope { .. })) {
                         self.apply(Command::MakeEnvelope { id });

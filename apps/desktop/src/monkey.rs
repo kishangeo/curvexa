@@ -122,6 +122,9 @@ struct Monkey {
     ctx: egui::Context,
     time: f64,
     slowest: (f64, String),
+    height: f32,
+    /// The words on screen in the last frame, and where.
+    words: Vec<(Rect, String)>,
 }
 
 impl Monkey {
@@ -129,7 +132,7 @@ impl Monkey {
         events.insert(0, Event::ModifiersChanged(modifiers));
         self.app.canvas_events(&self.ctx, &mut events);
         self.time += 0.06;
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), time: Some(self.time), events, focused: true, ..Default::default() };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, self.height))), time: Some(self.time), events, focused: true, ..Default::default() };
         let (app, mut frame, t) = (&mut self.app, eframe::Frame::_new_kittest(), std::time::Instant::now());
         let mut out = self.ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
@@ -137,6 +140,8 @@ impl Monkey {
             eframe::App::ui(app, ui, &mut frame);
         });
         out.textures_delta.clear();
+        self.words.clear();
+        out.shapes.iter().for_each(|s| words_of(&s.shape, &mut self.words));
         let t = t.elapsed().as_secs_f64();
         if t > 1.0 {
             // The drawing is kept to look into.
@@ -288,7 +293,7 @@ fn a_monkey_cannot_crash_it() {
         let r = std::panic::catch_unwind(|| {
             let ctx = egui::Context::default();
             crate::ui_style::apply_theme(&ctx);
-            let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()) };
+            let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()), height: 800.0, words: vec![] };
             if seed % 2 == 0 {
                 k.app.open_path(sample("packaging/store/demo/poster.cvx"), std::time::Duration::from_secs(60));
             }
@@ -336,7 +341,7 @@ fn a_shaky_hand_draws_a_smooth_curve() {
     RANDOM.set(5);
     let ctx = egui::Context::default();
     crate::ui_style::apply_theme(&ctx);
-    let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()) };
+    let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()), height: 800.0, words: vec![] };
     let m = Modifiers::default();
     (0..3).for_each(|_| k.frame(vec![], m));
     k.app.tool = crate::Tool::Freehand;
@@ -359,4 +364,177 @@ fn a_shaky_hand_draws_a_smooth_curve() {
     // The middle of the loop is well away from the line all round: no loops or spikes.
     let near = path.segments().map(|s| s.nearest(b.center(), 1e-6).distance_sq).fold(f64::MAX, f64::min).sqrt() * z;
     assert!(near > 95.0, "comes within {near} of the middle");
+}
+
+fn words_of(s: &egui::Shape, out: &mut Vec<(Rect, String)>) {
+    match s {
+        egui::Shape::Text(t) => out.push((Rect::from_min_size(t.pos, t.galley.size()), t.galley.text().to_string())),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| words_of(s, out)),
+        // What a menu or window covers is not to be read.
+        egui::Shape::Rect(r) if r.fill.is_opaque() => out.retain(|w| !r.rect.contains(w.0.center())),
+        _ => {}
+    }
+}
+
+/// What a command is tried on. Something lies under it and something over it.
+fn start(kind: &str) -> Monkey {
+    use curvexa_core::{text, Color, Command, Fill, Geometry, Shape, Stroke};
+    use kurbo::Affine;
+    let ctx = egui::Context::default();
+    crate::ui_style::apply_theme(&ctx);
+    crate::files_ui::clear_backup();
+    let mut k = Monkey { app: App::default(), ctx, time: 0.0, slowest: (0.0, String::new()), height: 2040.0, words: vec![] };
+    let made = |g: Geometry, x: f64, y: f64, c: [f64; 4]| Shape { fill: Fill::Solid(Color::cmyk(c[0], c[1], c[2], c[3])), stroke: Some(Stroke::solid(Color::BLACK, 3.0)), ..Shape::new(g, Affine::translate((x, y))) };
+    let rect = |x: f64, y: f64, w: f64, h: f64, c| made(Geometry::Rect { w, h, radius: 0.0 }, x, y, c);
+    let words = |wrap| Shape { stroke: None, fill: Fill::Solid(Color::BLACK), ..Shape::new(Geometry::Text { text: "Some words\nof two lines".into(), font: "Arial".into(), size: 24.0, spans: vec![], align: text::Align::Left, wrap, para: Default::default() }, Affine::translate((150.0, 200.0))) };
+    let mut add = |s: Shape| k.app.apply(Command::AddShape { page: 0, layer: 0, shape: s })[0];
+    add(rect(50.0, 50.0, 400.0, 500.0, [0.3, 0.1, 0.0, 0.0]));
+    let a = rect(150.0, 150.0, 120.0, 90.0, [0.0, 0.5, 0.9, 0.0]);
+    let b = made(Geometry::Ellipse { rx: 60.0, ry: 50.0 }, 260.0, 250.0, [0.8, 0.0, 0.9, 0.0]);
+    let wave = Shape { fill: Fill::None, ..made(Geometry::Path(kurbo::BezPath::from_svg("M0 0 C40 -60 80 60 120 0 L160 40").unwrap()), 150.0, 200.0, [0.0; 4]) };
+    let picture = || {
+        let rgba: Vec<u8> = (0..40 * 30).flat_map(|i| [(i % 40 * 6) as u8, (i / 40 * 8) as u8, 90, 255]).collect();
+        Shape { fill: Fill::None, stroke: None, ..made(Geometry::Image { w: 160.0, h: 120.0, png: curvexa_trace::bitmap::Bitmap { w: 40, h: 30, rgba }.png().into() }, 150.0, 180.0, [0.0; 4]) }
+    };
+    let sel = match kind {
+        "rect" => vec![add(a)],
+        "curve" => vec![add(wave)],
+        "text" => vec![add(words(None))],
+        "paragraph" => vec![add(words(Some(140.0)))],
+        "picture" => vec![add(picture())],
+        "two" => vec![add(a), add(b)],
+        "group" => vec![add(Shape { fill: Fill::None, stroke: None, ..made(Geometry::Group(vec![a, b]), 0.0, 0.0, [0.0; 4]) })],
+        "clip" => vec![add(Shape { fill: Fill::None, stroke: None, ..made(Geometry::Clip { frame: Box::new(b), contents: vec![a, picture()] }, 0.0, 0.0, [0.0; 4]) })],
+        _ => vec![],
+    };
+    add(rect(240.0, 210.0, 60.0, 60.0, [0.0, 0.9, 0.2, 0.0]));
+    k.app.sel = sel;
+    k.app.engine = curvexa_core::Engine::new(k.app.engine.doc.clone());
+    (0..2).for_each(|_| k.frame(vec![], Modifiers::NONE));
+    k
+}
+
+impl Monkey {
+    /// The rows of the menus that are open: layer, place, words.
+    fn rows(&self) -> Vec<(egui::LayerId, Rect, String)> {
+        let rects: Vec<(egui::LayerId, Rect)> = self.ctx.viewport(|v| {
+            let w = &v.prev_pass.widgets;
+            w.layers().filter(|(l, _)| l.order == egui::Order::Foreground).flat_map(|(l, ws)| ws.iter().filter(|w| w.enabled && w.sense.senses_click()).map(|w| (*l, w.interact_rect))).collect()
+        });
+        let text = |r: Rect| self.words.iter().filter(|(t, _)| r.contains(t.center())).map(|t| t.1.as_str()).collect::<Vec<_>>().join(" ");
+        rects.into_iter().map(|(l, r)| (l, r, text(r))).filter(|r| !r.2.trim().is_empty()).collect()
+    }
+
+    fn click(&mut self, p: Pos2) {
+        self.mouse(p, p, PointerButton::Primary, Modifiers::NONE);
+        (0..2).for_each(|_| self.frame(vec![], Modifiers::NONE));
+    }
+
+    /// Clicks through the menus; false where a name is not there. What the last click opened as a menu is returned.
+    fn menu(&mut self, path: &[String]) -> Option<Vec<String>> {
+        let bar = self.words.iter().find(|(r, t)| r.min.y < 30.0 && *t == path[0])?.0.center();
+        self.click(bar);
+        for p in &path[1..] {
+            let row = self.rows().into_iter().find(|r| r.2 == *p)?.1.center();
+            let before: Vec<_> = self.rows().iter().map(|r| r.0).collect();
+            self.click(row);
+            if p == path.last().unwrap() {
+                let rows: Vec<String> = self.rows().into_iter().filter(|r| !before.contains(&r.0)).map(|r| r.2).collect();
+                // A window with buttons is no menu.
+                return Some(if rows.iter().any(|r| r == "OK" || r == "Cancel") { vec![] } else { rows });
+            }
+        }
+        Some(self.rows().into_iter().map(|r| r.2).collect())
+    }
+}
+
+/// Every command of the menus on every kind of object: what it does to the drawing, its order, the
+/// undo steps and the objects beside it. CURVEXA_KINDS=rect,text picks the kinds, CURVEXA_ONLY a
+/// part of the commands' names; prints a table. CURVEXA_PICTURES=folder keeps a picture of each result.
+#[test]
+#[ignore = "long; see the top of the file"]
+fn every_command_on_everything() {
+    curvexa_core::text::fonts();
+    assert!(curvexa_core::dirs::fenced(), "set CURVEXA_FENCED and point the settings folder somewhere empty");
+    let kinds = std::env::var("CURVEXA_KINDS").unwrap_or("rect,curve,text,paragraph,picture,two,group,clip,none".into());
+    let menus = std::env::var("CURVEXA_MENUS").unwrap_or("Edit,View,Object,Effects,Bitmaps,Text,Tools,Layout,Window".into());
+    let only = std::env::var("CURVEXA_ONLY").unwrap_or_default();
+    for kind in kinds.split(',') {
+        let mut todo: Vec<Vec<String>> = menus.split(',').map(|m| vec![m.to_string()]).collect();
+        while let Some(path) = todo.pop() {
+            let name = format!("{kind} | {}", path.join(" > ").replace('\n', " "));
+            let r = std::panic::catch_unwind(|| {
+                RANDOM.set(9);
+                let mut k = start(kind);
+                let (old, sel, status) = (k.app.engine.doc.clone(), k.app.sel.clone(), k.app.status.clone());
+                let windows = |k: &Monkey| k.ctx.memory(|m| m.areas().visible_layer_ids().iter().filter(|l| l.order == egui::Order::Middle || l.order == egui::Order::Foreground).count());
+                let n = windows(&k);
+                let opened = k.menu(&path)?;
+                if !opened.is_empty() {
+                    return Some(Err(opened));
+                }
+                (0..3).for_each(|_| k.frame(vec![], Modifiers::NONE));
+                let order = |d: &curvexa_core::Document| d.pages[0].layers[0].shapes.iter().map(|s| s.id).collect::<Vec<_>>();
+                let (was, now, steps) = (order(&old), order(&k.app.engine.doc), k.app.engine.history().0.len());
+                let mut f = vec![];
+                let same = k.app.engine.doc == old;
+                if steps > 1 {
+                    f.push(format!("{steps} UNDO STEPS"));
+                }
+                if !same && steps == 0 {
+                    f.push("CHANGED WITHOUT UNDO".into());
+                }
+                // Those beside it: untouched, and in their places.
+                let (low, high) = (was[0], *was.last().unwrap());
+                for (id, w) in [(low, "below"), (high, "above")] {
+                    if k.app.engine.doc.find(id) != old.find(id) {
+                        f.push(format!("THE ONE {w} CHANGED"));
+                    }
+                }
+                if now.first() != Some(&low) || now.last() != Some(&high) {
+                    f.push(format!("ORDER {now:?}"));
+                }
+                if k.app.sel.iter().any(|&id| k.app.engine.doc.find(id).is_none()) {
+                    f.push("SELECTION OF WHAT IS GONE".into());
+                }
+                if k.app.sel != sel {
+                    f.push(format!("selection {:?}", k.app.sel));
+                }
+                let (opens, says) = (windows(&k) > n, k.app.status.clone());
+                if same && !opens && says == status {
+                    f.push("nothing".into());
+                }
+                if opens {
+                    f.push("window".into());
+                }
+                if !same {
+                    f.push(format!("changed {was:?} {now:?}"));
+                    let (new, page) = (k.app.engine.doc.clone(), &k.app.engine.doc.pages[0]);
+                    if let (Some(b), Some(d)) = (old.bbox_of(&sel), new.bbox_of(&now.iter().copied().filter(|i| *i != low && *i != high).collect::<Vec<_>>())) {
+                        f.push(format!("box {:.0} {:.0} {:.0} {:.0} -> {:.0} {:.0} {:.0} {:.0}", b.x0, b.y0, b.x1, b.y1, d.x0, d.y0, d.x1, d.y1));
+                    }
+                    let _ = page.drawn();
+                    if let Some(d) = std::env::var_os("CURVEXA_PICTURES") {
+                        let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(90).collect();
+                        let png = curvexa_render::render_page(&new, 0, 36.0).ok().and_then(|p| p.encode_png().ok()).unwrap_or_default();
+                        let _ = std::fs::write(PathBuf::from(d).join(file + ".png"), png);
+                    }
+                    while k.app.engine.undo() {}
+                    if k.app.engine.doc != old {
+                        f.push("UNDO DOES NOT BRING IT BACK".into());
+                    }
+                }
+                if says != status {
+                    f.push(format!("says {says:?}"));
+                }
+                Some(Ok(f.join("; ")))
+            });
+            match r {
+                Err(_) => println!("{name} | CRASHED"),
+                Ok(None) => println!("{name} | NOT FOUND"),
+                Ok(Some(Ok(f))) => println!("{name} | {f}"),
+                Ok(Some(Err(rows))) => todo.extend(rows.into_iter().map(|r| [path.clone(), vec![r]].concat()).filter(|p| p.len() < 3 || p.join(" > ").contains(&only))),
+            }
+        }
+    }
 }

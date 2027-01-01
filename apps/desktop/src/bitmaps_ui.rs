@@ -1286,6 +1286,69 @@ mod tests {
         assert!(o.len() == 3 && o[0] == ids[0] && o[2] == ids[2] && steps(&app) == n + 1, "{o:?}");
         assert!(matches!(&app.engine.doc.find(o[1]).unwrap().geometry, Geometry::Clip { contents, .. } if contents[0].id == ids[1]));
         assert_eq!(app.engine.doc.bbox_of(&o).unwrap(), kurbo::Rect::new(10.0, 10.0, 50.0, 50.0));
+        // A symbol and a table made of it lie there too.
+        let (mut app, ids) = start();
+        let made = app.apply(Command::CreateSymbol { name: String::new(), ids: vec![ids[1]] });
+        assert_eq!(order(&app), vec![ids[0], made[1], ids[2]]);
+        let table = curvexa_core::library::Table::from_cells(0, vec![vec!["a".into(), "b".into()]], "Arial", 10.0);
+        let t = app.apply(Command::InsertTable { page: 0, layer: 0, at: Default::default(), table, instead: Some(made[1]) });
+        assert_eq!(order(&app), vec![ids[0], t[0], ids[2]]);
+        assert!(app.engine.doc.tables.iter().any(|x| x.id == t[0]));
+    }
+
+    /// A group combined keeps a look, all its levels come off in one step, and text comes apart in place.
+    #[test]
+    fn groups_and_text_come_apart() {
+        let mut app = App::default();
+        let red = curvexa_core::Fill::Solid(curvexa_core::Color::Rgb { r: 1.0, g: 0.0, b: 0.0 });
+        let mut ids = vec![];
+        for x in [0.0, 30.0, 60.0] {
+            let s = Shape { fill: red.clone(), ..Shape::new(Geometry::Rect { w: 20.0, h: 20.0, radius: 0.0 }, Affine::translate((x, 0.0))) };
+            ids.extend(app.apply(Command::AddShape { page: 0, layer: 0, shape: s }));
+        }
+        let inner = app.apply(Command::Group { ids: ids[..2].to_vec() })[0];
+        let outer = app.apply(Command::Group { ids: vec![inner, ids[2]] })[0];
+        let before = app.engine.doc.clone();
+        app.sel = vec![outer];
+        app.combine();
+        let one = app.engine.doc.find(outer).unwrap();
+        assert_eq!((&one.fill, curvexa_core::edit::subpaths(&one.to_path()).len()), (&red, 3));
+        app.undo();
+        assert_eq!(app.engine.doc, before);
+        app.ungroup_all();
+        app.sel.sort();
+        assert_eq!(app.sel, ids);
+        app.undo();
+        assert_eq!(app.engine.doc, before, "one step");
+        // One plain object is not combined, and that is said.
+        app.undo();
+        app.undo();
+        app.sel = vec![ids[0]];
+        app.combine();
+        assert!(app.status.contains("at least two") && matches!(app.engine.doc.find(ids[0]).unwrap().geometry, Geometry::Rect { .. }));
+        // A picture keeps its contents, whatever is asked of it.
+        let png: std::sync::Arc<[u8]> = Bitmap { w: 4, h: 4, rgba: vec![9; 64] }.png().into();
+        app.apply(Command::SetGeometry { id: ids[0], geometry: Geometry::Image { w: 40.0, h: 40.0, png } });
+        let kept = app.engine.doc.clone();
+        app.make_media(curvexa_core::media::Media::Calligraphic { width: 4.0, angle: 45.0 });
+        app.set_lens(Some(curvexa_core::lens::Lens::Invert));
+        app.envelope(true);
+        app.distort(Some(curvexa_core::distort::Distortion::PushPull { amplitude: 0.2 }));
+        app.add_perspective(None);
+        app.make_revolve();
+        app.break_apart();
+        assert_eq!(app.engine.doc, kept);
+        assert!(app.status.contains("nothing here"), "{}", app.status);
+        // Frames that share a text are not taken apart; a new one is made in one step.
+        let para = curvexa_core::text::Para { frame_height: 30.0, ..Default::default() };
+        let text = Shape::new(Geometry::Text { text: "one two three four five six".into(), font: "Arial".into(), size: 12.0, spans: vec![], align: Default::default(), wrap: Some(60.0), para }, Affine::translate((100.0, 100.0)));
+        let t = app.apply(Command::AddShape { page: 0, layer: 0, shape: text })[0];
+        let n = app.engine.history().0.len();
+        app.flow_into_new_frame(t);
+        assert_eq!((app.engine.history().0.len(), app.engine.doc.text_links.as_slice()), (n + 1, &[(t, app.sel[0])][..]));
+        app.sel = vec![t];
+        app.break_apart();
+        assert!(app.status.contains("Unlink") && app.engine.doc.find(t).is_some());
     }
 
     #[test]

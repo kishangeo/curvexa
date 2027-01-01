@@ -267,17 +267,17 @@ impl App {
         let b = s.bbox();
         let (page, layer, by) = if b.x1 + gap + w <= pg.width { (page, layer, kurbo::Affine::translate((w + gap, 0.0))) } else if page + 1 < doc.pages.len() { (page + 1, 0, kurbo::Affine::IDENTITY) } else { (page, layer, kurbo::Affine::translate((0.0, (h + gap).max(b.height() + gap)))) };
         shape.transform = by * shape.transform;
-        let made = self.apply(Command::AddShape { page, layer, shape });
-        if let Some(&to) = made.first() {
-            let mut cmds = vec![];
-            // The source needs a height to overflow.
-            if !had_height {
-                if let Some(Geometry::Text { text, font, size, spans, align, wrap, para }) = self.engine.doc.find(from).map(|s| s.geometry.clone()) {
-                    cmds.push(Command::SetGeometry { id: from, geometry: Geometry::Text { text, font, size, spans, align, wrap, para: Para { frame_height: h, ..para } } });
-                }
+        // The id the new frame gets.
+        let to = self.engine.doc.next_id;
+        let mut cmds = vec![Command::AddShape { page, layer, shape }];
+        // The source needs a height to overflow.
+        if !had_height {
+            if let Some(Geometry::Text { text, font, size, spans, align, wrap, para }) = self.engine.doc.find(from).map(|s| s.geometry.clone()) {
+                cmds.push(Command::SetGeometry { id: from, geometry: Geometry::Text { text, font, size, spans, align, wrap, para: Para { frame_height: h, ..para } } });
             }
-            cmds.push(Command::LinkTextFrames { from, to: Some(to) });
-            self.apply(Command::Batch(cmds));
+        }
+        cmds.push(Command::LinkTextFrames { from, to: Some(to) });
+        if !self.apply(Command::Batch(cmds)).is_empty() {
             self.sel = vec![to];
         }
     }

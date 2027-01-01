@@ -674,6 +674,118 @@ pub fn layout(spans: &[TextSpan], font: &str, size: f64, line_height: f64, align
     shape_spans(spans, font, size, line_height, align, &Para::default(), true).0
 }
 
+/// Text taken apart one step (Break Apart): several lines into lines, one line into words, one word
+/// into letters, each a text of its own where it stood. Empty when there is nothing to part.
+pub fn taken_apart(s: &crate::Shape) -> Vec<crate::Shape> {
+    let Some((runs, font, size, align, para)) = s.geometry.text_runs() else { return vec![] };
+    let line_h = para.line_height(size);
+    let chars: Vec<char> = plain(&runs).chars().collect();
+    let carets = carets_para(&runs, font, size, line_h, align, &para);
+    let glyphs = glyphs_para(&runs, font, size, line_h, align, &para);
+    let down = para.baselines(1 + chars.iter().filter(|c| LINE_ENDS.contains(c)).count(), line_h, size);
+    let place = |i: usize| Affine::translate((carets[i].0, down.get(carets[i].1).copied().unwrap_or(0.0)));
+    let text = |mut spans: Vec<TextSpan>, word_spacing: f64, at: Affine| {
+        spans.iter_mut().for_each(|s| (s.align, s.apart, s.no_list) = (None, None, false));
+        let text = plain(&spans);
+        if spans.iter().all(is_unstyled) {
+            spans.clear();
+        }
+        let para = Para { line_spacing: para.line_spacing, char_spacing: para.char_spacing, word_spacing, features: para.features.clone(), ..Default::default() };
+        let geometry = crate::Geometry::Text { text, font: font.to_string(), size, spans, align: Align::Left, wrap: None, para };
+        crate::Shape { id: 0, geometry, transform: s.transform * at, ..s.clone() }
+    };
+    let split = |ends: &dyn Fn(char) -> bool| {
+        let (mut out, mut from) = (vec![], 0);
+        for i in 0..=chars.len() {
+            if i == chars.len() || ends(chars[i]) {
+                if chars[from..i].iter().any(|c| !c.is_whitespace()) {
+                    out.push(from..i);
+                }
+                from = i + 1;
+            }
+        }
+        out
+    };
+    let mut out = vec![];
+    if para.on_path.is_none() {
+        // Lines; also parted where they jump an object or a tab, which the pieces could not do again.
+        let mut lines = split(&|c| LINE_ENDS.contains(&c) || c == GAP_JUMP || c == '\t');
+        // The bullets and numbers.
+        if let Some(l) = &para.list {
+            let (mut first, mut fresh, mut n) = (true, !para.continued, 0);
+            for (i, c) in chars.iter().enumerate() {
+                if LINE_ENDS.contains(c) {
+                    (first, fresh) = (true, fresh || *c == '\n');
+                } else if std::mem::take(&mut first) && std::mem::take(&mut fresh) {
+                    let mut look = slice(&runs, i..i + 1).remove(0);
+                    if !look.no_list {
+                        (look.text, look.size) = (l.marker(n), Some(look.size.unwrap_or(size) * l.scale));
+                        if !l.font.is_empty() {
+                            look.font = Some(l.font.clone());
+                        }
+                        out.push(text(vec![look], 0.0, Affine::translate((-l.indent, 0.0)) * place(i)));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        // A drop cap, as large as it is.
+        if let Some(line) = lines.first_mut().filter(|_| para.drop_cap > 0) {
+            if let Some(g) = glyphs.iter().find(|g| g.text.starts_with(chars[line.start])) {
+                let [a, _, _, _, x, y] = g.transform.as_coeffs();
+                let mut look = slice(&runs, line.start..line.start + 1);
+                (look[0].size, look[0].shift) = (Some(a * g.units_per_em as f64), 0.0);
+                out.push(text(look, 0.0, Affine::translate((x, y))));
+                line.start += 1;
+            }
+        }
+        if out.len() + lines.len() > 1 {
+            for r in lines.into_iter().filter(|r| !r.is_empty()) {
+                let mut words = slice(&runs, r.clone());
+                if let (Some(dash), Some(last)) = (chars.get(r.end).and_then(|&c| end_dash(c)), words.last_mut()) {
+                    last.text.push(dash);
+                }
+                // As wide as it was: justified lines have wider spaces.
+                let gaps = plain(&words).matches(' ').count();
+                let own = Para { frame_width: 0.0, ..para.clone() };
+                let own = Para { char_spacing: own.char_spacing, word_spacing: own.word_spacing, features: own.features, ..Default::default() };
+                let wide = carets_para(&words, font, size, line_h, Align::Left, &own).last().map_or(0.0, |c| c.0);
+                let more = carets[r.end].0 - carets[r.start].0 - wide;
+                out.push(text(words, para.word_spacing + if gaps > 0 && more.abs() > 0.01 { more / gaps as f64 } else { 0.0 }, place(r.start)));
+            }
+            return out;
+        }
+        let words = split(&|c| c.is_whitespace());
+        if words.len() > 1 {
+            return words.into_iter().map(|r| text(slice(&runs, r.clone()), para.word_spacing, place(r.start))).collect();
+        }
+    }
+    // Letters: characters without a width of their own (accents, parts of a ligature) stay with the one before.
+    let mut letters: Vec<std::ops::Range<usize>> = vec![];
+    for i in (0..chars.len()).filter(|&i| !chars[i].is_whitespace()) {
+        match letters.last_mut() {
+            Some(l) if l.end == i && carets[i].0 == carets[i + 1].0 => l.end += 1,
+            _ => letters.push(i..i + 1),
+        }
+    }
+    let seen: Vec<&PlacedGlyph> = glyphs.iter().filter(|g| !g.text.trim().is_empty()).collect();
+    if letters.len() < 2 || (para.on_path.is_some() && seen.len() != letters.len()) {
+        return vec![];
+    }
+    let letter = |(k, r): (usize, std::ops::Range<usize>)| {
+        let mut look = slice(&runs, r.clone());
+        let mut at = place(r.start);
+        if para.on_path.is_some() {
+            // Turned as it stands on the path.
+            let ([a, b, _, _, x, y], turned) = (seen[k].transform.as_coeffs(), look[0].angle.to_radians());
+            at = Affine::translate((x, y)) * Affine::rotate(b.atan2(a) + turned);
+            look.iter_mut().for_each(|s| (s.shift, s.offset_x) = (0.0, 0.0));
+        }
+        text(look, 0.0, at)
+    };
+    letters.into_iter().enumerate().map(letter).collect()
+}
+
 /// One glyph as laid out: which font face and glyph, where it goes, and the text it stands for.
 #[derive(Clone, Debug)]
 pub struct PlacedGlyph {
@@ -1407,6 +1519,63 @@ mod tests {
 
     fn run(t: &str) -> TextSpan {
         TextSpan { text: t.into(), ..Default::default() }
+    }
+
+    /// Taken apart, every piece of the text is drawn where the whole drew it.
+    #[test]
+    fn text_taken_apart_stays_where_it_was() {
+        let make = |text: &str, wrap: Option<f64>, align: Align, para: Para| {
+            let mut s = crate::Shape::new(crate::Geometry::Text { text: text.into(), font: "Arial".into(), size: 12.0, spans: vec![], align, wrap, para }, Affine::translate((40.0, 60.0)) * Affine::rotate(0.3));
+            s.id = 7;
+            s
+        };
+        let words = |v: &[crate::Shape]| v.iter().map(|s| match &s.geometry { crate::Geometry::Text { text, .. } => text.trim().to_string(), _ => "?".into() }).collect::<Vec<_>>();
+        // The corners of every outline, sorted: the same ink wherever it is kept.
+        let ink = |v: &[crate::Shape]| {
+            let mut b: Vec<[i64; 4]> = v.iter().flat_map(|s| crate::edit::subpaths(&s.to_path())).map(|p| p.bounding_box()).map(|b| [b.x0, b.y0, b.x1, b.y1].map(|c| (c * 20.0).round() as i64)).collect();
+            b.sort();
+            b
+        };
+        let same = |a: &crate::Shape, parts: &[crate::Shape]| {
+            let (a, b) = (ink(std::slice::from_ref(a)), ink(parts));
+            assert_eq!(a.len(), b.len());
+            for p in &a {
+                assert!(b.iter().any(|q| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 2)), "{p:?} is not in {b:?}");
+            }
+        };
+        let two = make("Some words\nof two lines", None, Align::Center, Para::default());
+        let lines = taken_apart(&two);
+        assert_eq!(words(&lines), ["Some words", "of two lines"]);
+        same(&two, &lines);
+        let w = taken_apart(&lines[1]);
+        assert_eq!(words(&w), ["of", "two", "lines"]);
+        same(&lines[1], &w);
+        let l = taken_apart(&w[1]);
+        assert_eq!(words(&l), ["t", "w", "o"]);
+        same(&w[1], &l);
+        assert!(taken_apart(&l[0]).is_empty(), "one letter is as far as it goes");
+        // Justified, with bullets, with a drop cap, in columns, with tabs, on a path.
+        let long = "Chondrules are round grains found in most stony meteorites\nand they formed early";
+        let just = make(long, Some(90.0), Align::Justify, Para::default());
+        same(&just, &taken_apart(&just));
+        let list = make(long, Some(120.0), Align::Left, Para { list: Some(List { numbers: 1, ..Default::default() }), ..Default::default() });
+        let parts = taken_apart(&list);
+        assert_eq!(words(&parts)[..2], ["1.", "2."]);
+        same(&list, &parts);
+        let cap = make(long, Some(120.0), Align::Left, Para { drop_cap: 3, cap_gap: Some(3.0), ..Default::default() });
+        let parts = taken_apart(&cap);
+        assert_eq!(words(&parts)[0], "C");
+        same(&cap, &parts);
+        let cols = make(long, Some(150.0), Align::Right, Para { columns: 2, gutter: 10.0, ..Default::default() });
+        same(&cols, &taken_apart(&cols));
+        let tab = make("a\tb\nc\td", None, Align::Left, Para::default());
+        assert_eq!(words(&taken_apart(&tab)), ["a", "b", "c", "d"]);
+        same(&tab, &taken_apart(&tab));
+        let round = BezPath::from_svg("M0 0 C40 -60 80 -60 120 0").unwrap();
+        let bent = make("round it", None, Align::Left, Para { on_path: Some(OnPath { path: round, offset: 5.0 }), ..Default::default() });
+        let parts = taken_apart(&bent);
+        assert_eq!(words(&parts).concat(), "roundit");
+        same(&bent, &parts);
     }
 
     #[test]

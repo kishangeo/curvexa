@@ -76,6 +76,9 @@ pub fn warp(path: &BezPath, frame: Rect, s: &Sides, mapping: Mapping) -> BezPath
 /// `path` with every point moved by `to`, segments first split until no
 /// longer than `small` so a curved mapping stays smooth.
 pub fn map_points(path: &BezPath, small: f64, to: impl Fn(Point) -> Point) -> BezPath {
+    // Never into more than some thousand pieces: a lens or frame may have no size.
+    let all = path.control_box();
+    let small = small.max(all.width().max(all.height()) / 2000.0);
     let mut out = BezPath::new();
     for sub in subpaths(path) {
         out.move_to(to(sub.segs[0].p0));

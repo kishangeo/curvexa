@@ -190,7 +190,7 @@ impl App {
     pub fn add_perspective(&mut self, vps: Option<Vec<Point>>) {
         use curvexa_core::perspective;
         let mut cmds = vec![];
-        for s in self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).cloned() {
+        for s in self.bendable().iter().filter_map(|&id| self.engine.doc.find(id)).cloned() {
             let b = s.bbox();
             let corners = match &vps {
                 None => perspective::corners_of(b),
@@ -204,7 +204,9 @@ impl App {
             cmds.push(Command::SetShape { id: s.id, shape: out });
         }
         if cmds.is_empty() {
-            self.status = "Select objects first".into();
+            if self.sel.is_empty() {
+                self.status = "Select objects first".into();
+            }
         } else {
             self.apply(Command::Batch(cmds));
             self.status = "Drag the corners with the Shape tool (F10)".into();
@@ -217,6 +219,10 @@ impl App {
             self.status = "Select one outline to revolve".into();
             return;
         };
+        if crate::holds_content(&s) {
+            self.status = "Only an outline can be revolved (bitmaps, PowerClips and effects would be lost)".into();
+            return;
+        }
         // The profile in page space; the shape keeps no extra transform.
         let profile = s.to_path();
         let b = kurbo::Shape::bounding_box(&profile);
@@ -232,7 +238,10 @@ impl App {
     }
 
     pub fn break_symmetry(&mut self) {
-        let Some(s) = (self.sel.len() == 1).then(|| self.engine.doc.find(self.sel[0]).cloned()).flatten() else { return };
+        let Some(s) = (self.sel.len() == 1).then(|| self.engine.doc.find(self.sel[0]).cloned()).flatten() else {
+            self.status = "Select a symmetry".into();
+            return;
+        };
         let Geometry::Symmetry { base, mirrors, centre } = &s.geometry else {
             self.status = "Select a symmetry".into();
             return;

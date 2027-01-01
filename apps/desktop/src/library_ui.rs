@@ -106,9 +106,7 @@ impl App {
         let at = old.and_then(|id| self.engine.doc.find(id)).map_or(Point::new(36.0, 36.0), |s| s.bbox().origin());
         let (page, layer) = old.and_then(|id| self.locate(id)).unwrap_or((self.page, self.layer));
         let table = Table::from_cells(0, cells, &self.font, size);
-        let mut cmds: Vec<Command> = old.map(|id| Command::DeleteShape { id }).into_iter().collect();
-        cmds.push(Command::InsertTable { page, layer, at, table });
-        let made = self.apply(Command::Batch(cmds));
+        let made = self.apply(Command::InsertTable { page, layer, at, table, instead: old });
         if let Some(&id) = made.first() {
             self.sel = vec![id];
         }

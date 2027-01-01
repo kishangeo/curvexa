@@ -150,7 +150,11 @@ fn compute(base: &Shape, dir: Direction, steps: u32, gap: f64, fill: Option<Colo
         .map(|i| at(reach * ease(i as f64 / count.max(1) as f64, opts.accel)))
         .take_while(|p| !p.elements().is_empty())
         .collect();
-    let look = style(base);
+    let mut look = style(base);
+    // Rings with nothing to show (round a picture, say) are thin lines.
+    if look.fill == Fill::None && look.stroke.is_none() && fill.is_none() {
+        look.stroke = Some(crate::Stroke::solid(line.unwrap_or(Color::BLACK), 0.5));
+    }
     let target = fill.map_or(look.fill.clone(), Fill::Solid);
     let n = paths.len() as f64;
     let mut out: Vec<Shape> = paths

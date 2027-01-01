@@ -218,14 +218,30 @@ impl Reader {
 
     /// Text as live text when it is plain enough, else as its outlines.
     fn text(&mut self, t: &usvg::Text, m: Affine, out: &mut Vec<Shape>) {
-        let zero = |v: &[f32]| v.iter().all(|x| *x == 0.0);
-        let simple = zero(t.dx()) && zero(t.dy()) && zero(t.rotate()) && t.writing_mode() == usvg::WritingMode::LeftToRight && t.chunks().iter().enumerate().all(|(i, c)| {
-            (i == 0 || c.x().is_some() && c.y().is_some()) && matches!(c.text_flow(), usvg::TextFlow::Linear) && c.spans().iter().all(|s| {
+        let simple = starts(t).is_some() && t.rotate().iter().all(|a| *a == 0.0) && t.writing_mode() == usvg::WritingMode::LeftToRight && t.chunks().iter().all(|c| {
+            matches!(c.text_flow(), usvg::TextFlow::Linear) && c.spans().iter().all(|s| {
                 matches!(s.fill().map(|f| f.paint()), Some(usvg::Paint::Color(_))) && s.stroke().is_none() && s.is_visible() && s.baseline_shift().iter().all(|b| matches!(b, usvg::BaselineShift::Baseline)) && s.text_length().is_none() && !s.small_caps()
             }) && c.spans().iter().all(|s| !spaced(c, s) || (s.word_spacing() - word_spacing(c)).abs() < 0.002 * s.font_size().get())
         });
         if !simple {
             self.children(t.flattened(), m, out);
+            return;
+        }
+        // Set by another line than the one letters stand on (the middle, the top ...): moved as far as the outlines are.
+        let off = |s: &usvg::TextSpan| s.dominant_baseline() != usvg::DominantBaseline::Auto || s.alignment_baseline() != usvg::AlignmentBaseline::Auto;
+        if t.chunks().iter().flat_map(|c| c.spans()).any(off) {
+            let (mut live, mut drawn) = (vec![], vec![]);
+            live_text(t, m, &mut live, true);
+            self.children(t.flattened(), m, &mut drawn);
+            let top = |v: &[Shape]| v.iter().map(Shape::bbox).reduce(|a, b| a.union(b));
+            // The line of letters may be turned: measured upright.
+            let up = Affine::rotate(-m.as_coeffs()[1].atan2(m.as_coeffs()[0]));
+            let turned = |v: &[Shape]| top(&v.iter().map(|s| Shape { transform: up * s.transform, ..s.clone() }).collect::<Vec<_>>());
+            if let (Some(a), Some(b)) = (turned(&live), turned(&drawn)) {
+                let by = up.inverse() * Affine::translate((0.0, b.center().y - a.center().y)) * up;
+                live.iter_mut().for_each(|s| s.transform = by * s.transform);
+            }
+            out.append(&mut live);
             return;
         }
         // Lines that wrap in a frame just as they stand are a paragraph; others stay lines.
@@ -396,12 +412,46 @@ fn word_spacing(c: &usvg::TextChunk) -> f32 {
     c.spans().iter().find(|s| spaced(c, s)).or(c.spans().first()).map_or(0.0, |s| s.word_spacing())
 }
 
+/// Where each chunk of `t` starts, with the dx and dy of its first letter, and how far below that line each of
+/// its letters is (from dy further on). None where that needs the width of what goes before, or letters are
+/// moved along on their own.
+fn starts(t: &usvg::Text) -> Option<Vec<(Point, Vec<f64>)>> {
+    let (mut from, mut y) = (0, 0.0);
+    let chunk = |(i, c): (usize, &usvg::TextChunk)| {
+        let n = c.text().chars().count();
+        let of = |v: &[f32], j: usize| v.get(from + j).map_or(0.0, |d| *d as f64);
+        if (i > 0 && c.x().is_none()) || (1..n).any(|j| of(t.dx(), j) != 0.0) {
+            return None;
+        }
+        let at = Point::new(c.x().unwrap_or(0.0) as f64 + of(t.dx(), 0), c.y().map_or(y, |y| y as f64) + of(t.dy(), 0));
+        let mut down = 0.0;
+        let downs = (0..n).map(|j| { down += if j > 0 { of(t.dy(), j) } else { 0.0 }; down }).collect();
+        (from, y) = (from + n, at.y + down);
+        Some((at, downs))
+    };
+    t.chunks().iter().enumerate().map(chunk).collect()
+}
+
+/// `sp` standing `down` below the line of a text of size `z`: a sub- or superscript where it is like one.
+fn lowered(mut sp: text::TextSpan, down: f64, z: f64) -> text::TextSpan {
+    let near = |v: f64, share: f64| (v - share * z).abs() < 0.02 * z;
+    let small = near(sp.size.unwrap_or(z), text::SCRIPT_SCALE);
+    if small && near(-down, text::SUPER_RAISE) {
+        (sp.size, sp.script) = (None, text::Script::Super);
+    } else if small && near(down, text::SUB_DROP) {
+        (sp.size, sp.script) = (None, text::Script::Sub);
+    } else if down.abs() > 1e-3 * z {
+        sp.shift -= down;
+    }
+    sp
+}
+
 /// The chunks of `t` as live text; with `together`, lines one below another make one text.
 fn live_text(t: &usvg::Text, m: Affine, out: &mut Vec<Shape>, together: bool) {
     let k = m.determinant().abs().sqrt().max(1e-9);
     // The text the last chunk went to: where its last line starts and ends, and how far its lines are apart.
     let mut above: Option<(usize, Point, f64, f64)> = None;
-    for c in t.chunks() {
+    for (c, (at, downs)) in t.chunks().iter().zip(starts(t).unwrap_or_default()) {
         let Some(first) = c.spans().first() else { continue };
         // The run with most letters gives the text its font, size and colour: a line may start with a coloured word.
         let main = c.spans().iter().rev().max_by_key(|s| s.end() - s.start()).unwrap_or(first);
@@ -414,10 +464,9 @@ fn live_text(t: &usvg::Text, m: Affine, out: &mut Vec<Shape>, together: bool) {
         let runs = |font: &str, font_size: f64, col: Color| -> Vec<text::TextSpan> {
             c.spans()
                 .iter()
-                .map(|s| {
+                .flat_map(|s| {
                     let (f, z, c2) = (family(s.font()), size(s), fill(s));
-                    text::TextSpan {
-                        text: c.text().get(s.start()..s.end()).unwrap_or("").to_string(),
+                    let look = text::TextSpan {
                         font: (f != font).then_some(f),
                         size: ((z - font_size).abs() > 1e-3 * font_size).then_some(z),
                         bold: s.font().weight() >= 600,
@@ -428,7 +477,17 @@ fn live_text(t: &usvg::Text, m: Affine, out: &mut Vec<Shape>, together: bool) {
                         overline: s.decoration().overline().is_some(),
                         strike: s.decoration().line_through().is_some(),
                         ..Default::default()
+                    };
+                    // Parted where the letters step up or down.
+                    let from = c.text().get(..s.start()).map_or(0, |t| t.chars().count());
+                    let mut parts: Vec<(String, f64)> = vec![];
+                    for (ch, down) in c.text().get(s.start()..s.end()).unwrap_or("").chars().zip(&downs[from..]) {
+                        match parts.last_mut() {
+                            Some(p) if p.1 == *down => p.0.push(ch),
+                            _ => parts.push((ch.into(), *down)),
+                        }
                     }
+                    parts.into_iter().map(|(text, down)| lowered(text::TextSpan { text, ..look.clone() }, down * k, font_size)).collect::<Vec<_>>()
                 })
                 .collect()
         };
@@ -440,7 +499,6 @@ fn live_text(t: &usvg::Text, m: Affine, out: &mut Vec<Shape>, together: bool) {
             usvg::TextAnchor::Middle => text::Align::Center,
             usvg::TextAnchor::End => text::Align::Right,
         };
-        let at = Point::new(c.x().unwrap_or(0.0) as f64, c.y().unwrap_or(0.0) as f64);
         let para = text::Para { word_spacing: word_spacing(c) as f64 * k, ..Default::default() };
         let opacity = first.fill().map_or(1.0, |f| f.opacity().get() as f64);
         let width = |spans: &[text::TextSpan], font: &str, size: f64| text::carets_para(spans, font, size, size, text::Align::Left, &para).last().map_or(0.0, |c| c.0) / k;
@@ -462,17 +520,7 @@ fn live_text(t: &usvg::Text, m: Affine, out: &mut Vec<Shape>, together: bool) {
                         to = (at, at.x, down / n);
                         p.line_spacing = to.2 / *z;
                     } else {
-                        for sp in &mut more {
-                            let own = sp.size.unwrap_or(*z);
-                            let near = |v: f64, share: f64| (v - share * *z).abs() < 0.02 * *z;
-                            if near(own, text::SCRIPT_SCALE) && near(-down, text::SUPER_RAISE) {
-                                (sp.size, sp.script) = (None, text::Script::Super);
-                            } else if near(own, text::SCRIPT_SCALE) && near(down, text::SUB_DROP) {
-                                (sp.size, sp.script) = (None, text::Script::Sub);
-                            } else if down.abs() > 1e-3 * *z {
-                                sp.shift = -down;
-                            }
-                        }
+                        more = more.into_iter().map(|sp| lowered(sp, down, *z)).collect();
                     }
                     to.1 += width(&more, font, *z);
                     let mut all = text::runs(words, spans);
@@ -601,6 +649,32 @@ mod tests {
         let Geometry::Text { align, size, .. } = &s[5].geometry else { panic!() };
         assert!(*align == text::Align::Center && (size - 15.0).abs() < 1e-3 && (s[5].transform.as_coeffs()[1] + 1.0).abs() < 1e-3, "turned text");
         assert!(!curvexa_core::outline::closed_only(&s[6].to_path()).elements().is_empty(), "an open path is still filled");
+    }
+
+    /// Text placed letter by letter by dy, or by its middle, is text, where its outlines would be.
+    #[test]
+    fn text_moved_by_dy_stays_text() {
+        let svg = |t: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="400pt" height="200pt" viewBox="0 0 400 200" font-family="Arial" font-size="20">{t}</svg>"##);
+        for (t, want) in [
+            (r#"<text x="30" y="50">Some words<tspan x="30" dy="24">of two lines</tspan><tspan x="30" dy="1.2em">and a third</tspan></text>"#, "Some words\nof two lines\nand a third"),
+            (r#"<text text-anchor="middle"><tspan x="130" y="50">Some words</tspan><tspan x="130" dy="24">of two lines</tspan></text>"#, "Some words\nof two lines"),
+            (r#"<text transform="translate(30,90)"><tspan x="0" dy="0.35em">Mg</tspan></text>"#, "Mg"),
+            (r#"<text x="30" y="50">CO<tspan dy="5" font-size="12">2</tspan><tspan dy="-5"> at 300 K</tspan></text>"#, "CO2 at 300 K"),
+            (r#"<text x="90" y="50" dominant-baseline="middle">Hxg</text>"#, "Hxg"),
+            (r#"<text x="90" y="50" dominant-baseline="hanging" text-anchor="end">Hxg</text>"#, "Hxg"),
+            (r#"<text transform="translate(90,90) rotate(-90)" dominant-baseline="central">Depth (km)</text>"#, "Depth (km)"),
+        ] {
+            let (doc, _) = import(&svg(t)).unwrap();
+            let all: Vec<Shape> = doc.pages[0].layers[0].shapes.iter().flat_map(|s| match &s.geometry { Geometry::Group(k) => k.iter().map(|c| s.adopt(c)).collect(), _ => vec![s.clone()] }).collect();
+            let [one] = &all[..] else { panic!("{} objects: {t}", all.len()) };
+            assert!(matches!(&one.geometry, Geometry::Text { text, .. } if text == want), "{t}: {:?}", one.geometry);
+            // Turned by a hair it comes as outlines.
+            let (doc, _) = import(&svg(&t.replacen("<text", r#"<text rotate="0.001""#, 1))).unwrap();
+            let drawn = doc.pages[0].layers[0].shapes.iter().map(Shape::bbox).reduce(|a, b| a.union(b)).unwrap();
+            assert!(!doc.shapes().any(|s| matches!(s.geometry, Geometry::Text { .. })), "outlines to compare with");
+            let b = one.bbox();
+            assert!([b.x0 - drawn.x0, b.y0 - drawn.y0, b.x1 - drawn.x1, b.y1 - drawn.y1].iter().all(|d| d.abs() < 0.3), "{t}: {b:?}, not {drawn:?}");
+        }
     }
 
     /// Text kept as text comes back as text: its lines together, its colours, looks and spacing kept.

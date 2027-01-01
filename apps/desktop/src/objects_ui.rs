@@ -54,8 +54,12 @@ impl App {
 
     fn shape_op(&mut self, op: u8) {
         let shapes = self.selected_in_order();
+        if op != 3 && shapes.iter().any(crate::holds_content) {
+            self.status = crate::OUTLINE_ONLY.into();
+            return;
+        }
         let with = |s: &Shape, p: BezPath| {
-            let mut n = s.clone();
+            let mut n = crate::look_of(s);
             (n.geometry, n.transform) = (Geometry::Path(p), Affine::IDENTITY);
             n
         };
@@ -196,7 +200,9 @@ impl App {
             }
             if ui.button("Show All Objects").clicked() {
                 let ids = all(&self.engine.doc, |s| s.hidden);
+                let n = ids.len();
                 self.apply(Command::Batch(ids.into_iter().map(|id| Command::SetHidden { id, hidden: false }).collect()));
+                self.status = format!("{n} hidden object(s) shown again");
             }
         });
         ui.menu_button("Lock", |ui| {
@@ -207,7 +213,9 @@ impl App {
             }
             if ui.button("Unlock All Objects").clicked() {
                 let ids = all(&self.engine.doc, |s| s.locked);
+                let n = ids.len();
                 self.apply(Command::Batch(ids.into_iter().map(|id| Command::SetLocked { id, locked: false }).collect()));
+                self.status = format!("{n} locked object(s) unlocked");
             }
         });
         let wraps = has && self.sel.iter().all(|id| self.engine.doc.text_wraps.iter().any(|w| w.0 == *id));

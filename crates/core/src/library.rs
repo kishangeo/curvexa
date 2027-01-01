@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(t.to_text(','), "Name,Qty\nBolt,\"1,200\"\nNut,40");
         assert_eq!(t.to_text('\t'), "Name\tQty\nBolt\t1,200\nNut\t40");
         let mut e = crate::Engine::new(crate::Document::default());
-        let id = e.apply(Command::InsertTable { page: 0, layer: 0, at: Point::new(20.0, 20.0), table: t }).unwrap()[0];
+        let id = e.apply(Command::InsertTable { page: 0, layer: 0, at: Point::new(20.0, 20.0), table: t, instead: None }).unwrap()[0];
         assert_eq!(e.doc.tables[0].id, id);
         assert!(e.doc.find(id).unwrap().bbox().width() > 40.0);
     }

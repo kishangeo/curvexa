@@ -1198,9 +1198,11 @@ impl Page {
                 let pieces = shape.parts(flat);
                 let lensed: Vec<&Shape> = pieces.iter().filter(|p| p.lens.is_some() && p.shadow.is_none()).collect();
                 if shape.lens.is_some() && lensed.len() > 1 {
-                    // A lens group acts as one lens over the area of all its pieces.
+                    // A lens group acts as one lens over the area of all its pieces (not of those clipped to another).
+                    let own = lensed.iter().map(|p| p.clip.len()).min().unwrap_or(0);
                     let mut whole = lensed[0].clone();
-                    whole.geometry = Geometry::Path(lensed.iter().flat_map(|p| p.to_path()).collect());
+                    whole.clip.truncate(own);
+                    whole.geometry = Geometry::Path(lensed.iter().filter(|p| p.clip.len() == own).flat_map(|p| p.to_path()).collect());
                     (whole.transform, whole.even_odd) = (Affine::IDENTITY, false);
                     let lens = whole.lens.unwrap();
                     // Shadows go first, then the view through the lens, then the pieces' faces.
@@ -1636,7 +1638,15 @@ pub enum Command {
     /// Replaces a table's definition (matched by its `id`).
     SetTable { table: library::Table },
     /// Adds a ready-made table (its `id` is ignored) with its top left at `at`.
-    InsertTable { page: usize, layer: usize, at: Point, table: library::Table },
+    /// With `instead`, in the place of that object, which goes.
+    InsertTable {
+        page: usize,
+        layer: usize,
+        at: Point,
+        table: library::Table,
+        #[serde(default)]
+        instead: Option<ShapeId>,
+    },
     /// Moves an object to the master layer (drawn on every page).
     MoveToMaster { id: ShapeId },
     MoveFromMaster { id: ShapeId, page: usize, layer: usize },
@@ -2514,18 +2524,18 @@ impl Engine {
                 if shapes.is_empty() {
                     return Err("select the objects to make a symbol of".into());
                 }
-                let (page, layer) = doc.pages.iter().enumerate().find_map(|(pi, p)| p.layers.iter().position(|l| l.shapes.iter().any(|s| s.id == src[0])).map(|li| (pi, li))).ok_or("symbols cannot be made from the master layer")?;
+                if !doc.pages.iter().flat_map(|p| &p.layers).any(|l| l.shapes.iter().any(|s| s.id == src[0])) {
+                    return Err("symbols cannot be made from the master layer".into());
+                }
                 let (contents, at) = library::symbol_shapes(&shapes);
                 let sym = doc.symbols.iter().map(|s| s.id + 1).max().unwrap_or(1);
                 let name = if name.trim().is_empty() { format!("Symbol {sym}") } else { name.trim().to_string() };
                 doc.symbols.push(library::Symbol { id: sym, name, shapes: contents });
-                for id in &src {
-                    for l in doc.pages.iter_mut().flat_map(|p| &mut p.layers) {
-                        l.shapes.retain(|s| s.id != *id);
-                    }
-                }
+                let mut made = vec![];
+                Self::run(doc, Command::Replace { ids: src, with: vec![Shape::new(Geometry::Group(vec![]), Affine::translate(at.to_vec2()))] }, &mut made)?;
+                doc.symbol_uses.push((sym, made[0]));
                 ids.push(sym as u64);
-                Self::run(doc, Command::InsertSymbol { symbol: sym, page, layer, at }, ids)?;
+                ids.extend(made);
             }
             Command::InsertSymbol { symbol, page, layer, at } => {
                 if !doc.symbols.iter().any(|s| s.id == symbol) {
@@ -2564,10 +2574,14 @@ impl Engine {
                 doc.tables.push(library::Table::new(made[0], rows, cols, w, h, &font));
                 ids.extend(made);
             }
-            Command::InsertTable { page, layer, at, mut table } => {
+            Command::InsertTable { page, layer, at, mut table, instead } => {
                 let g = Shape::new(Geometry::Group(vec![]), Affine::translate(at.to_vec2()));
                 let mut made = vec![];
-                Self::run(doc, Command::AddShape { page, layer, shape: g }, &mut made)?;
+                let add = match instead {
+                    Some(old) => Command::Replace { ids: vec![old], with: vec![g] },
+                    None => Command::AddShape { page, layer, shape: g },
+                };
+                Self::run(doc, add, &mut made)?;
                 table.id = made[0];
                 doc.tables.push(table);
                 ids.extend(made);

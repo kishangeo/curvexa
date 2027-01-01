@@ -643,6 +643,15 @@ fn holds_content(s: &curvexa_core::Shape) -> bool {
 
 const OUTLINE_ONLY: &str = "Bitmaps and PowerClips cannot be shaped or combined (their contents would be lost)";
 
+/// The object whose look the result of several takes: of a group, its topmost piece (a group has none of its own).
+pub fn look_of(s: &curvexa_core::Shape) -> curvexa_core::Shape {
+    let top = match s.geometry {
+        Geometry::Group(_) => s.leaves().into_iter().rfind(|l| l.shadow.is_none()),
+        _ => None,
+    };
+    curvexa_core::Shape { id: s.id, ..top.unwrap_or_else(|| s.clone()) }
+}
+
 /// Opens a drawing as [`load_any`] does, adding it to the recent drawings when it opens.
 fn load_opened(p: &std::path::Path, wanted: &Wanted) -> Result<(Document, Option<PathBuf>, String), String> {
     let r = load_any(p, wanted);
@@ -790,6 +799,11 @@ impl App {
 
     /// Apply a command, reporting errors in the status bar.
     pub fn apply(&mut self, cmd: Command) -> Vec<ShapeId> {
+        // Nothing to do: say so, rather than seem dead.
+        if matches!(&cmd, Command::Batch(c) if c.is_empty()) {
+            self.status = if self.sel.is_empty() { "Select objects first" } else { "There is nothing here for this command to change" }.into();
+            return vec![];
+        }
         let ids = self.engine.apply(cmd).unwrap_or_else(|e| {
             self.status = e;
             vec![]
@@ -918,13 +932,33 @@ impl App {
         }
     }
 
+    /// Ungroups the selection and every group in it, as one undo step.
+    fn ungroup_all(&mut self) {
+        // From the outside in: each group's id is known beforehand.
+        fn groups(s: &curvexa_core::Shape, out: &mut Vec<Command>) {
+            if let Geometry::Group(kids) = &s.geometry {
+                out.push(Command::Ungroup { id: s.id });
+                kids.iter().filter(|k| k.id != 0).for_each(|k| groups(k, out));
+            }
+        }
+        let mut cmds = vec![];
+        self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).for_each(|s| groups(s, &mut cmds));
+        let ids: Vec<ShapeId> = self.apply(Command::Batch(cmds)).into_iter().filter(|&id| self.locate(id).is_some()).collect();
+        if !ids.is_empty() {
+            self.sel = ids;
+        }
+    }
+
     /// Aligns to the last selected object, or to the page when one object is selected.
     fn align(&mut self, how: Align) {
         let doc = &self.engine.doc;
         let p = &doc.pages[self.page];
         let page = kurbo::Rect::new(0.0, 0.0, p.width, p.height);
         let (target, movers) = match (how, self.sel.as_slice()) {
-            (_, []) => return,
+            (_, []) => {
+                self.status = "Select objects first".into();
+                return;
+            }
             (_, all) if self.edit.align_page => (page, all),
             (Align::Page, all) | (_, all @ [_]) => (page, all),
             (_, [rest @ .., last]) => (doc.find(*last).map(|s| s.bbox()).unwrap_or(page), rest),
@@ -987,7 +1021,10 @@ impl App {
     fn shaping(&mut self, op: &str) {
         let doc = &self.engine.doc;
         let shapes: Vec<_> = self.sel.iter().filter_map(|&id| doc.find(id)).cloned().collect();
-        let [sources @ .., target] = shapes.as_slice() else { return };
+        let [sources @ .., target] = shapes.as_slice() else {
+            self.status = "Select at least two objects (the last one selected is the target)".into();
+            return;
+        };
         if sources.is_empty() {
             self.status = "Select at least two objects (the last one selected is the target)".into();
             return;
@@ -1007,7 +1044,7 @@ impl App {
             let others = union_of(sources)?;
             let tp = target.to_path();
             let with = |path| {
-                let mut s = target.clone();
+                let mut s = look_of(target);
                 (s.geometry, s.transform) = (Geometry::Path(path), Affine::IDENTITY);
                 s
             };
@@ -1043,7 +1080,10 @@ impl App {
 
     /// PowerClip: everything selected goes inside the last selected object.
     fn place_inside(&mut self) {
-        let [contents @ .., frame] = self.sel.as_slice() else { return };
+        let [contents @ .., frame] = self.sel.as_slice() else {
+            self.status = "Select the contents, then the frame last".into();
+            return;
+        };
         if contents.is_empty() {
             self.status = "Select the contents, then the frame last".into();
             return;
@@ -1105,15 +1145,17 @@ impl App {
     /// Puts the selected objects in envelopes (and switches to the Shape tool
     /// to shape them), or takes their envelopes off.
     pub fn envelope(&mut self, add: bool) {
+        let ids = self.bendable();
         let doc = &self.engine.doc;
-        let cmds: Vec<Command> = self
-            .sel
+        let cmds: Vec<Command> = ids
             .iter()
             .filter(|&&id| add != matches!(doc.find(id).map(|s| &s.geometry), Some(Geometry::Envelope { .. })))
             .map(|&id| if add { Command::MakeEnvelope { id } } else { Command::ClearEffect { id } })
             .collect();
         if cmds.is_empty() {
-            self.status = if add { "Select objects without an envelope" } else { "Select an envelope" }.into();
+            if !add || ids.len() == self.sel.len() {
+                self.status = if add { "Select objects without an envelope" } else { "Select an envelope" }.into();
+            }
             return;
         }
         self.apply(Command::Batch(cmds));
@@ -1127,6 +1169,13 @@ impl App {
     /// sprayer takes the other selected objects as its source and goes on the last one.
     pub fn make_media(&mut self, mut media: curvexa_core::media::Media) {
         use curvexa_core::media::Media;
+        // The curves that become strokes, of which nothing but the outline is kept.
+        let brushes = matches!(media, Media::Brush { .. } | Media::Sprayer { .. });
+        let onto = if brushes { self.sel.last().map_or(&[][..], std::slice::from_ref) } else { &self.sel[..] };
+        if onto.iter().filter_map(|&id| self.engine.doc.find(id)).any(|s| holds_content(s) && !matches!(s.geometry, Geometry::Media { .. })) {
+            self.status = "Artistic media follows curves: bitmaps, PowerClips and effects would be lost".into();
+            return;
+        }
         let cmds = match &mut media {
             Media::Brush { shapes, .. } | Media::Sprayer { shapes, .. } => {
                 let [source @ .., curve] = self.sel.as_slice() else {
@@ -1201,8 +1250,27 @@ impl App {
             self.status = "Select the objects to use as lenses".into();
             return;
         }
-        let cmd = self.each(|id| Command::SetLens { id, lens });
-        self.apply(cmd);
+        let area = |s: &curvexa_core::Shape| !matches!(s.geometry, Geometry::Image { .. }) && !curvexa_core::outline::closed_only(&s.to_path()).elements().is_empty();
+        let cmds: Vec<Command> = self.sel.iter().filter(|&&id| lens.is_none() || self.engine.doc.find(id).is_some_and(area)).map(|&id| Command::SetLens { id, lens }).collect();
+        if cmds.is_empty() {
+            self.status = "A lens needs an object with an area to look through, not a picture or an open curve".into();
+            return;
+        }
+        self.apply(Command::Batch(cmds));
+    }
+
+    /// Whether `id` can be bent: pictures keep their shape (and that is said).
+    pub fn bends(&mut self, id: ShapeId) -> bool {
+        let picture = matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Image { .. }));
+        if picture {
+            self.status = "Pictures cannot be bent".into();
+        }
+        !picture
+    }
+
+    /// The selected objects that can be bent.
+    pub fn bendable(&mut self) -> Vec<ShapeId> {
+        self.sel.clone().into_iter().filter(|&id| self.bends(id)).collect()
     }
 
     /// Settings of a selected lens.
@@ -1361,9 +1429,9 @@ impl App {
 
     /// Distorts the selected objects, or (None) takes their distortions off.
     pub fn distort(&mut self, d: Option<curvexa_core::distort::Distortion>) {
+        let ids = self.bendable();
         let doc = &self.engine.doc;
-        let cmds: Vec<Command> = self
-            .sel
+        let cmds: Vec<Command> = ids
             .iter()
             // A new distortion stacks on any object; clearing needs a distorted one.
             .filter(|&&id| d.is_some() || matches!(doc.find(id).map(|s| &s.geometry), Some(Geometry::Distort { .. })))
@@ -1373,7 +1441,9 @@ impl App {
             })
             .collect();
         if cmds.is_empty() {
-            self.status = if d.is_some() { "Select objects that are not distorted" } else { "Select a distorted object" }.into();
+            if d.is_none() || self.sel.is_empty() {
+                self.status = if d.is_some() { "Select the objects to distort" } else { "Select a distorted object" }.into();
+            }
             return;
         }
         self.apply(Command::Batch(cmds));
@@ -1576,13 +1646,21 @@ impl App {
     fn combine(&mut self) {
         let doc = &self.engine.doc;
         let shapes: Vec<_> = self.sel.iter().filter_map(|&id| doc.find(id)).cloned().collect();
-        let [sources @ .., target] = shapes.as_slice() else { return };
+        let (sources, target) = match shapes.as_slice() {
+            // One group: its objects.
+            [s] if matches!(s.geometry, Geometry::Group(_)) => (&[][..], s),
+            [sources @ .., target] if !sources.is_empty() => (sources, target),
+            _ => {
+                self.status = "Select at least two objects, or a group, to combine".into();
+                return;
+            }
+        };
         if shapes.iter().any(holds_content) {
             self.status = OUTLINE_ONLY.into();
             return;
         }
         let path: kurbo::BezPath = shapes.iter().flat_map(|s| s.to_path().into_iter()).collect();
-        let mut shape = target.clone();
+        let mut shape = look_of(target);
         (shape.geometry, shape.transform) = (Geometry::Path(path), Affine::IDENTITY);
         let mut cmds = vec![Command::SetShape { id: target.id, shape }];
         cmds.extend(sources.iter().map(|s| Command::DeleteShape { id: s.id }));
@@ -1590,11 +1668,25 @@ impl App {
         self.sel = vec![target.id];
     }
 
-    /// Break Apart (Ctrl+K): each subpath of a curve becomes its own object.
+    /// Break Apart (Ctrl+K): each subpath of a curve becomes its own object; text comes apart
+    /// into lines, then words, then letters.
     fn break_apart(&mut self) {
         let mut cmds = vec![];
+        let (mut texts, mut linked) = (false, false);
         for &id in &self.sel {
             let Some(s) = self.engine.doc.find(id) else { continue };
+            if matches!(s.geometry, Geometry::Text { .. }) {
+                if self.engine.doc.text_links.iter().any(|l| l.0 == id || l.1 == id) {
+                    linked = true;
+                    continue;
+                }
+                let with = curvexa_core::text::taken_apart(s);
+                if !with.is_empty() {
+                    texts = true;
+                    cmds.push(Command::Replace { ids: vec![id], with });
+                }
+                continue;
+            }
             let path = s.to_path();
             let mut parts: Vec<kurbo::BezPath> = vec![];
             for el in path.iter() {
@@ -1603,13 +1695,18 @@ impl App {
                 }
                 parts.last_mut().unwrap().push(el);
             }
-            if parts.len() < 2 || !matches!(s.geometry, Geometry::Path(_) | Geometry::Text { .. }) {
+            if parts.len() < 2 || !matches!(s.geometry, Geometry::Path(_)) {
                 continue;
             }
             let piece = |part| curvexa_core::Shape { id: 0, geometry: Geometry::Path(part), transform: Affine::IDENTITY, ..s.clone() };
             cmds.push(Command::Replace { ids: vec![id], with: parts.into_iter().map(piece).collect() });
         }
         let ids = self.apply(Command::Batch(cmds));
+        if texts {
+            self.status = "Text comes apart into lines, then words, then letters: Break Apart again for the next step".into();
+        } else if linked {
+            self.status = "Unlink the text frames first (Text > Unlink Text Frames)".into();
+        }
         if !ids.is_empty() {
             self.sel = ids;
         }
@@ -2351,13 +2448,7 @@ impl App {
                     self.ungroup();
                 }
                 if ui.button("Ungroup All").on_hover_text("Ungroups the selection and every group inside it").clicked() {
-                    // ponytail: one undo step per level of nesting; a core command if that grates.
-                    for _ in 0..32 {
-                        if !self.sel.iter().any(|&id| matches!(self.engine.doc.find(id).map(|s| &s.geometry), Some(Geometry::Group(_)))) {
-                            break;
-                        }
-                        self.ungroup();
-                    }
+                    self.ungroup_all();
                 }
                 if ui.button(&*crate::ui_style::keys("Combine             Ctrl+L")).clicked() {
                     self.combine();
@@ -2494,8 +2585,9 @@ impl App {
                 }
                 if ui.button("Convert All to Curves").on_hover_text("Every rectangle, ellipse, polygon and text in the document, inside groups and PowerClips too").clicked() {
                     let cmds: Vec<Command> = self.engine.doc.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.shapes).filter_map(|s| Some(Command::SetGeometry { id: s.id, geometry: curvexa_core::edit::curves_deep(&s.geometry)? })).collect();
-                    self.status = format!("{} objects converted to curves", cmds.len());
+                    let n = cmds.len();
                     self.apply(Command::Batch(cmds));
+                    self.status = format!("{n} objects converted to curves");
                 }
                 self.object_menu_more(ui);
                 if ui.button("Transformations...    Alt+F7").on_hover_text("Move, rotate, scale, size or skew by numbers, on the objects or on copies").clicked() {
@@ -2503,7 +2595,8 @@ impl App {
                 }
                 if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Clear Transformations")).on_hover_text("Undo every rotation, scaling, mirroring and skew of the object; it stays where it is").clicked() {
                     let doc = &self.engine.doc;
-                    let cmds = self.sel.iter().filter_map(|&id| doc.find(id)).map(|s| Command::Transform { id: s.id, by: Affine::translate(s.transform.translation()) * s.transform.inverse() }).collect();
+                    let turned = |s: &&curvexa_core::Shape| s.transform.as_coeffs()[..4] != [1.0, 0.0, 0.0, 1.0];
+                    let cmds = self.sel.iter().filter_map(|&id| doc.find(id)).filter(turned).map(|s| Command::Transform { id: s.id, by: Affine::translate(s.transform.translation()) * s.transform.inverse() }).collect();
                     self.apply(Command::Batch(cmds));
                 }
                 ui.menu_button("Order", |ui| self.order_menu(ui));

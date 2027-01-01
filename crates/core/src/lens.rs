@@ -114,6 +114,10 @@ pub struct Options {
 pub fn views(lens: &Lens, lens_shape: &Shape, below: &[&Shape]) -> Vec<Shape> {
     let o = &lens_shape.lens_opts;
     let mut out = vec![];
+    // An open curve has no area to see through.
+    if outline::closed_only(&lens_shape.to_path()).elements().is_empty() {
+        return out;
+    }
     let white = Color::Rgb { r: 1.0, g: 1.0, b: 1.0 };
     if let Some(paper) = lens.recolor(white).filter(|c| !o.remove_face && *c != white) {
         let mut p = lens_shape.clone();
@@ -285,5 +289,13 @@ mod tests {
         assert_eq!((wire.fill.clone(), wire.stroke.unwrap().width), (Fill::Solid(Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }), 0.5));
         assert_eq!(face(&Lens::Transparency { rate: 0.25 }, &lens_shape).opacity, 0.75);
         assert_eq!(face(&Lens::Invert, &lens_shape).fill, Fill::None);
+        // Of no area, or next to none, over something large: it must end, and soon.
+        let mut page = dot.clone();
+        page.geometry = Geometry::Rect { w: 900.0, h: 900.0, radius: 0.0 };
+        let eye = Lens::FishEye { rate: 1.5 };
+        lens_shape.geometry = Geometry::Ellipse { rx: 1e-7, ry: 1e-7 };
+        assert!(view(&eye, &lens_shape, &page).to_path().elements().len() < 30_000);
+        lens_shape.geometry = Geometry::Path(kurbo::BezPath::from_svg("M0 0 C40 -60 80 60 120 0").unwrap());
+        assert!(views(&eye, &lens_shape, &[&page]).is_empty());
     }
 }
