@@ -69,7 +69,7 @@ fn colour(c: &hayro_interpret::color::Color) -> (Color, f64) {
     let v = c.components();
     let col = match c.color_space().num_components() {
         4 if v.len() == 4 => Color::Cmyk { c: tidy(v[0]), m: tidy(v[1]), y: tidy(v[2]), k: tidy(v[3]) },
-        1 if (r - g).abs() < 0.004 && (g - b).abs() < 0.004 => Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 - r },
+        1 if (r - g).abs() < 0.004 && (g - b).abs() < 0.004 => Color::cmyk(0.0, 0.0, 0.0, curvexa_core::cms::black(r)),
         _ => Color::Rgb { r, g, b },
     };
     (col, a)

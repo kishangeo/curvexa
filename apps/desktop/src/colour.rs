@@ -172,7 +172,7 @@ impl Model {
             (Model::Hls, [h, l, s]) => rgb(hls_to_rgb([h / 360.0, l / 100.0, s / 100.0])),
             (Model::Lab, [l, a, b]) => curvexa_core::edit::lab_to_rgb(*l, *a, *b),
             (Model::Yiq, [y, i, q]) => rgb(yiq_to_rgb([y / 255.0, (i / 127.5 - 1.0) * YIQ_I, (q / 127.5 - 1.0) * YIQ_Q])),
-            (Model::Gray, [l]) => Color::cmyk(0.0, 0.0, 0.0, 1.0 - l / 255.0),
+            (Model::Gray, [l]) => Color::cmyk(0.0, 0.0, 0.0, curvexa_core::cms::black(l / 255.0)),
             (Model::Registration, _) => Color::cmyk(1.0, 1.0, 1.0, 1.0),
             _ => Color::BLACK,
         }

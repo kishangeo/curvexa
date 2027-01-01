@@ -774,7 +774,19 @@ impl Shape {
             plain.mask = None;
             let mut over = Shape::new(Geometry::Path(self.geometry.to_local_path()), self.transform);
             (over.fill, over.stroke, over.even_odd) = (m.as_ref().clone(), None, self.even_odd);
-            let pieces = std::sync::Arc::new(over.leaves());
+            let mut pieces = over.leaves();
+            for p in &mut pieces {
+                match &mut p.fill {
+                    Fill::Solid(c) => *c = cms::share(*c),
+                    Fill::Linear { start, end, .. } => (*start, *end) = (cms::share(*start), cms::share(*end)),
+                    Fill::Fountain(f) => f.stops.iter_mut().for_each(|s| s.color = cms::share(s.color)),
+                    _ => {}
+                }
+                if let Some(s) = &mut p.stroke {
+                    s.color = cms::share(s.color);
+                }
+            }
+            let pieces = std::sync::Arc::new(pieces);
             plain.mask_pieces = Some(pieces.clone());
             return plain
                 .parts(flat)

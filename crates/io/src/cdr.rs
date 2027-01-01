@@ -96,6 +96,8 @@ pub(crate) fn color(c: td::Color) -> Color {
     match c {
         td::Color::Rgb { r, g, b } => Color::Rgb { r: r as f64, g: g as f64, b: b as f64 },
         td::Color::Cmyk { c, m, y, k } => Color::cmyk(c as f64, m as f64, y as f64, k as f64),
+        // A grey is a share of black ink there, and shows as one.
+        td::Color::Gray { v } => Color::cmyk(0.0, 0.0, 0.0, 1.0 - v as f64),
         td::Color::Spot { ink, tint, c, m, y, k } => Color::Spot { ink, tint: tint as f64, c: c as f64, m: m as f64, y: y as f64, k: k as f64 },
         other => {
             let [r, g, b] = other.to_rgb_f32();
@@ -672,7 +674,8 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
             use curvexa_core::fountain::Kind;
             f.settle(b);
             if let ([first, last], Kind::Linear | Kind::Radial) = (&f.stops[..], f.kind) {
-                let fade = curvexa_core::Fade { radial: f.kind == Kind::Radial, angle: f.angle, start: first.color.to_rgb()[1], end: last.color.to_rgb()[1] };
+                let share = |c| curvexa_core::cms::share(c).to_rgb()[1];
+                let fade = curvexa_core::Fade { radial: f.kind == Kind::Radial, angle: f.angle, start: share(first.color), end: share(last.color) };
                 if f.edge_pad == 0.0 && f.runs_like(&fade.fountain(b), b) {
                     (out.fade, out.mask) = (Some(fade), None);
                 }

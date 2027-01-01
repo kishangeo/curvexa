@@ -100,44 +100,85 @@ impl Cms {
     }
 }
 
+/// How light black ink alone looks at some shares of it, on coated paper by the ISO standard for
+/// offset printing (FOGRA39), of 255. Full black counts as black, not as the dark grey it prints.
+const GREYS: [(f64, f64); 13] =
+    [(0.0, 255.0), (0.05, 246.0), (0.1, 236.0), (0.2, 218.0), (0.3, 199.0), (0.4, 179.0), (0.5, 159.0), (0.6, 137.0), (0.7, 115.0), (0.8, 92.0), (0.9, 68.0), (0.95, 52.0), (1.0, 0.0)];
+
+/// `x` on the line through `points`, which run one way in both directions.
+fn along(x: f64, points: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let mut last: Option<(f64, f64)> = None;
+    for (a, b) in points {
+        match last {
+            Some((a0, b0)) if (x - a0) * (x - a) <= 0.0 && a != a0 => return b0 + (b - b0) * (x - a0) / (a - a0),
+            _ => last = Some((a, b)),
+        }
+    }
+    last.map_or(x, |p| p.1)
+}
+
+/// How light (0..1) the share `k` of black ink looks.
+pub fn grey(k: f64) -> f64 {
+    along(k.clamp(0.0, 1.0), GREYS.into_iter()) / 255.0
+}
+
+/// The share of black ink that looks as light as `grey` (0..1).
+pub fn black(grey: f64) -> f64 {
+    along(grey.clamp(0.0, 1.0) * 255.0, GREYS.into_iter().map(|(k, g)| (g, k)))
+}
+
+/// A colour of a transparency pattern: black ink alone there is a share (K40 lets 60 % show), no print.
+pub fn share(c: Color) -> Color {
+    match c {
+        Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k } => Color::Rgb { r: 1.0 - k, g: 1.0 - k, b: 1.0 - k },
+        other => other,
+    }
+}
+
 /// How process inks look where no press profile is chosen: as a common press prints them (SWOP; the
-/// profile is from github.com/saucecontrol/Compact-ICC-Profiles, CC0-1.0). By the plain formula
-/// C100 Y100 would be a neon green no press can print.
-/// Black alone stays the plain grey: plates, masks and fades are written in it.
+/// profile is from github.com/saucecontrol/Compact-ICC-Profiles, CC0-1.0), with black as in [`grey`].
+/// By the plain formula C100 Y100 would be a neon green no press can print.
 pub fn shown([c, m, y, k]: [f64; 4]) -> [f64; 3] {
-    static PRESS: std::sync::LazyLock<Option<(Transform, [f64; 3])>> = std::sync::LazyLock::new(|| {
+    /// The press, the dark grey of its full black, and how light its black alone looks from none to full.
+    type Press = (Transform, [f64; 3], Vec<(f64, f64)>);
+    // A press's black is a dark grey; here it is black, as black alone is.
+    fn print((t, black, _): &Press, inks: [f64; 4]) -> Option<[f64; 3]> {
+        let mut out = [0f32; 3];
+        t.transform(&inks.map(|v| v.clamp(0.0, 1.0) as f32), &mut out).ok()?;
+        Some(std::array::from_fn(|i| {
+            let b = black[i] * inks[3].clamp(0.0, 1.0).powi(8);
+            ((out[i] as f64 - b) / (1.0 - b)).clamp(0.0, 1.0)
+        }))
+    }
+    static PRESS: std::sync::LazyLock<Option<Press>> = std::sync::LazyLock::new(|| {
         let icc = include_bytes!("../../../third_party/tracedraw/crates/cdr/assets/CGATS001Compat-v2-micro.icc");
         let o = TransformOptions { prefer_fixed_point: false, ..Default::default() };
         let t = ColorProfile::new_from_slice(icc).ok()?.create_transform_f32(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgb, o).ok()?;
         let mut black = [0f32; 3];
         t.transform(&[0.0, 0.0, 0.0, 1.0], &mut black).ok()?;
-        Some((t, black.map(f64::from)))
+        let mut press = (t, black.map(f64::from), vec![]);
+        press.2 = (0..=100).map(|k| k as f64 / 100.0).map(|k| print(&press, [0.0, 0.0, 0.0, k]).map(|v| (v[1], k))).collect::<Option<_>>()?;
+        Some(press)
     });
-    let plain = [c, m, y].map(|v| (1.0 - v) * (1.0 - k));
+    let light = grey(k);
+    let plain = [c, m, y].map(|v| (1.0 - v) * light);
     // The first tenth of a coloured ink leads over from the greys.
     let part = (c.max(m).max(y) * 10.0).clamp(0.0, 1.0);
-    let (Some((t, black)), true) = (&*PRESS, part > 0.0) else { return plain };
-    let mut out = [0f32; 3];
-    if t.transform(&[c, m, y, k].map(|v| v.clamp(0.0, 1.0) as f32), &mut out).is_err() {
-        return plain;
-    }
-    std::array::from_fn(|i| {
-        // A press's black is a dark grey; here it is black, as black alone is.
-        let b = black[i] * k.clamp(0.0, 1.0);
-        plain[i] + (((out[i] as f64 - b) / (1.0 - b)).clamp(0.0, 1.0) - plain[i]) * part
-    })
+    let (Some(press), true) = (&*PRESS, part > 0.0) else { return plain };
+    let Some(out) = print(press, [c, m, y, along(light, press.2.iter().copied())]) else { return plain };
+    std::array::from_fn(|i| plain[i] + (out[i] - plain[i]) * part)
 }
 
 /// The process inks that show as `rgb` (see [`shown`]), or come nearest to it; greys are black alone.
 pub fn inks(rgb: [f64; 3]) -> [f64; 4] {
     let rgb = rgb.map(|v| v.clamp(0.0, 1.0));
-    let k = 1.0 - rgb[0].max(rgb[1]).max(rgb[2]);
-    if k >= 1.0 || rgb.iter().all(|v| 1.0 - v - k < 1e-4) { [0.0, 0.0, 0.0, k] } else { inks_over(rgb, k) }
+    let light = rgb[0].max(rgb[1]).max(rgb[2]);
+    if light <= 0.0 || rgb.iter().all(|v| light - v < 1e-4) { [0.0, 0.0, 0.0, black(light)] } else { inks_over(rgb, black(light)) }
 }
 
 /// As [`inks`], with no more black than `k` (below 1).
 pub fn inks_over(rgb: [f64; 3], mut k: f64) -> [f64; 4] {
-    let mut cmy = rgb.map(|v| (1.0 - v - k) / (1.0 - k));
+    let mut cmy = rgb.map(|v| (1.0 - v / grey(k)).clamp(0.0, 1.0));
     // Each ink mostly dims the light opposite to it.
     for _ in 0..40 {
         let now = shown([cmy[0], cmy[1], cmy[2], k]);
@@ -214,13 +255,38 @@ mod tests {
         let (green, yellow) = (at(shown([1.0, 0.0, 1.0, 0.0])), at(shown([0.0, 0.0, 1.0, 0.0])));
         assert!(green[0] < 20 && (140..180).contains(&green[1]) && (50..100).contains(&green[2]), "{green:?}");
         assert!(yellow[0] > 245 && (230..250).contains(&yellow[1]) && yellow[2] < 20, "{yellow:?}");
-        // Black alone is the plain grey, paper is white, and nothing jumps where a first trace of ink comes in.
-        assert_eq!((shown([0.0; 4]), at(shown([0.0, 0.0, 0.0, 0.4])), shown([0.0, 0.0, 0.0, 1.0])), ([1.0; 3], [153; 3], [0.0; 3]));
-        assert!((0..3).all(|i| (shown([0.001, 0.0, 0.0, 0.4])[i] - 0.6).abs() < 0.01));
+        // Black alone as other programs show it (K40 as 179), paper white, full black black, and
+        // nothing jumps where a first trace of ink comes in.
+        assert_eq!((shown([0.0; 4]), at(shown([0.0, 0.0, 0.0, 0.4])), shown([0.0, 0.0, 0.0, 1.0])), ([1.0; 3], [179; 3], [0.0; 3]));
+        assert!((0..3).all(|i| (shown([0.001, 0.0, 0.0, 0.4])[i] - 179.0 / 255.0).abs() < 0.01));
+        // More black is darker, with and without colour, and comes back from the grey it gives.
+        for k in (0..100).map(|k| k as f64 / 100.0) {
+            assert!(grey(k) > grey(k + 0.01) && (black(grey(k)) - k).abs() < 1e-9, "{k}");
+            let (a, b) = (shown([0.3, 0.1, 0.0, k]), shown([0.3, 0.1, 0.0, k + 0.01]));
+            assert!((0..3).all(|i| b[i] <= a[i] + 1e-3), "{k}: {a:?} {b:?}");
+        }
         // Colours a press can print come back from their inks.
         for c in [[0.8, 0.3, 0.1], [0.2, 0.5, 0.7], [0.6, 0.6, 0.6], [0.95, 0.9, 0.8], [0.3, 0.2, 0.1], [0.0; 3], [1.0; 3]] {
             let back = shown(inks(c));
             assert!((0..3).all(|i| (back[i] - c[i]).abs() < 0.01), "{c:?} came back {back:?}");
+        }
+    }
+
+    /// 40 % black in a transparency pattern lets 60 % show, however light it prints.
+    #[test]
+    fn black_in_a_transparency_is_a_share() {
+        use crate::{Fill, Geometry, Shape, fountain};
+        let k = Color::cmyk(0.0, 0.0, 0.0, 0.4);
+        let mut s = Shape::new(Geometry::Rect { w: 50.0, h: 50.0, radius: 0.0 }, Default::default());
+        for mask in [Fill::Solid(k), Fill::Fountain(Box::new(fountain::Fountain::two(fountain::Kind::Linear, k, k, 0.0)))] {
+            s.mask = Some(Box::new(mask));
+            let pieces = s.leaves()[0].mask_pieces.clone().unwrap();
+            let seen = match &pieces[0].fill {
+                Fill::Solid(c) => *c,
+                Fill::Fountain(f) => f.stops[0].color,
+                f => panic!("{f:?}"),
+            };
+            assert!(seen.to_rgb().iter().all(|v| (v - 0.6).abs() < 1e-9), "{seen:?}");
         }
     }
 }
