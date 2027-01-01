@@ -36,18 +36,17 @@ fn svg_matrix(a: kurbo::Affine) -> String {
     format!("matrix({} {} {} {} {} {})", c[0], c[1], c[2], c[3], c[4], c[5])
 }
 
-/// A picture as PDF takes it: width, height, data, samples to a pixel (None: a JPEG), and the
+/// A picture as PDF takes it: width, height, data, samples to a pixel and bits to a sample (None: a JPEG), and the
 /// packed rows of its opacity, if it is not opaque. Resampled to `fit` pixels and/or stored as
 /// JPEG (`jpeg` quality, 0 = no). Greys stay one sample to a pixel if `greys`.
-type Streams = (u32, u32, Vec<u8>, Option<usize>, Option<Vec<u8>>);
+type Streams = (u32, u32, Vec<u8>, Option<(usize, u8)>, Option<Vec<u8>>);
 fn image_streams(png: &[u8], fit: Option<(u32, u32)>, jpeg: u8, greys: bool) -> Option<Streams> {
     use curvexa_trace::pack;
-    // Nothing to change: its rows go in as they are.
+    // Nothing to change: its rows go in as they are. (Black and white is no matter for JPEG.)
     if fit.is_none()
-        && jpeg == 0
-        && let Some((w, h, n, data)) = pack::rows(png).filter(|r| r.2 == 3 || r.2 == 1 && greys)
+        && let Some(r) = pack::rows(png).filter(|r| (jpeg == 0 || r.bits == 1) && (r.n == 3 || r.n == 1 && greys))
     {
-        return Some((w, h, data, Some(n), None));
+        return Some((r.w, r.h, r.data, Some((r.n, r.bits)), None));
     }
     let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
     let mut img = image::RgbaImage::new(pm.width(), pm.height());
@@ -71,13 +70,13 @@ fn image_streams(png: &[u8], fit: Option<(u32, u32)>, jpeg: u8, greys: bool) -> 
             return Some((w, h, out, None, alpha));
         }
     }
-    Some((w, h, data, Some(3), alpha))
+    Some((w, h, data, Some((3, 8)), alpha))
 }
 
-/// Says that an image's data are the packed rows of a PNG, `n` samples to a pixel.
-fn png_rows(img: &mut pdf_writer::writers::ImageXObject<'_>, w: u32, n: usize) {
+/// Says that an image's data are the packed rows of a PNG, `n` samples of `bits` to a pixel.
+fn png_rows(img: &mut pdf_writer::writers::ImageXObject<'_>, w: u32, n: usize, bits: u8) {
     img.filter(pdf_writer::Filter::FlateDecode);
-    img.decode_parms().predictor(pdf_writer::types::Predictor::PngOptimum).colors(n as i32).bits_per_component(8).columns(w as i32);
+    img.decode_parms().predictor(pdf_writer::types::Predictor::PngOptimum).colors(n as i32).bits_per_component(bits as i32).columns(w as i32);
 }
 
 /// A PNG's pixel size, from its header.
@@ -694,7 +693,7 @@ fn embed_image(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut st
     let mask = alpha.map(|a| {
         let mid = alloc();
         let mut m = pdf.image_xobject(mid, &a);
-        png_rows(&mut m, pw, 1);
+        png_rows(&mut m, pw, 1, 8);
         m.width(pw as i32).height(ph as i32).bits_per_component(8);
         m.color_space().device_gray();
         mid
@@ -704,12 +703,12 @@ fn embed_image(pdf: &mut Pdf, alloc: &mut impl FnMut() -> Ref, embedded: &mut st
         None => {
             img.filter(pdf_writer::Filter::DctDecode);
         }
-        Some(n) => png_rows(&mut img, pw, n),
+        Some((n, bits)) => png_rows(&mut img, pw, n, bits),
     }
-    img.width(pw as i32).height(ph as i32).bits_per_component(8);
+    img.width(pw as i32).height(ph as i32).bits_per_component(parts.map_or(8, |p| p.1 as i32));
     match srgb_icc {
         Some(icc) => img.color_space().icc_based(icc),
-        None if parts == Some(1) => img.color_space().device_gray(),
+        None if parts.is_some_and(|p| p.0 == 1) => img.color_space().device_gray(),
         None => img.color_space().device_rgb(),
     }
     if let Some(m) = mask {
@@ -1587,6 +1586,11 @@ pub(crate) fn guarded<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, 
 /// Opens any drawing Curvexa reads as a document, with notes on what was
 /// approximated (the reader's summary and first warnings).
 pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
+    load_as(path, &Default::default())
+}
+
+/// The same; of a PDF, what is `wanted` of it.
+pub fn load_as(path: &std::path::Path, wanted: &pdf_import::Wanted) -> Result<(Document, Vec<String>), String> {
     let lower = path.extension().map_or(String::new(), |e| e.to_string_lossy().to_ascii_lowercase());
     let bytes = || std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
     Ok(match lower.as_str() {
@@ -1601,8 +1605,8 @@ pub fn load(path: &std::path::Path) -> Result<(Document, Vec<String>), String> {
         "pdf" | "ai" | "eps" | "ps" => {
             // (Illustrator files are PDF since version 9 and PostScript before it.)
             let b = bytes()?;
-            let read = if b[..b.len().min(1024)].windows(5).any(|w| w == b"%PDF-") { pdf_import::import } else { ps_import::import };
-            read(&b).map(|(d, r)| (d, vec![r.summary().replacen("PDF", &lower.to_uppercase(), 1)]))?
+            let read = if pdf_import::is(&b) { pdf_import::import_as } else { ps_import::import_as };
+            read(&b, wanted).map(|(d, r)| (d, vec![r.summary().replacen("PDF", &lower.to_uppercase(), 1)]))?
         }
         "vsdx" => vsdx::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         "psd" => (psd::import(&bytes()?)?, vec![]),

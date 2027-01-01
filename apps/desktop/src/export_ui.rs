@@ -882,7 +882,7 @@ mod tests {
     fn write_all_formats() {
         let mut app = App::default();
         let out = PathBuf::from(std::env::var("CX_OUT").unwrap());
-        app.engine.doc = crate::load_any(std::path::Path::new(&std::env::var("CX_IN").unwrap())).unwrap().0;
+        app.engine.doc = crate::load_any(std::path::Path::new(&std::env::var("CX_IN").unwrap()), &Default::default()).unwrap().0;
         app.page = std::env::var("CX_PAGE").map_or(0, |p| p.parse::<usize>().unwrap() - 1);
         let ids: Vec<_> = app.engine.doc.pages[app.page].layers.iter().flat_map(|l| &l.shapes).map(|s| s.id).collect();
         app.sel = ids[..ids.len().min(12)].to_vec();

@@ -2124,8 +2124,12 @@ fn run(b: Vec<u8>) -> Result<(Vec<u8>, String), String> {
 
 /// Reads an EPS or PostScript file into a document.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    import_as(bytes, &Default::default())
+}
+
+pub fn import_as(bytes: &[u8], wanted: &crate::pdf_import::Wanted) -> Result<(Document, Report), String> {
     let (pdf, note) = to_pdf(bytes)?;
-    let (doc, mut report) = crate::pdf_import::import(&pdf)?;
+    let (doc, mut report) = crate::pdf_import::import_as(&pdf, wanted)?;
     if !note.is_empty() {
         report.note(&note);
     }

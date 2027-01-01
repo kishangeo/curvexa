@@ -70,7 +70,25 @@ fn deflate(data: &[u8], last: bool) -> Vec<u8> {
 /// A PNG of 8-bit samples, `n` to a pixel (1 grey, 2 grey and opacity, 3 RGB, 4 RGB and opacity).
 /// `row` fills in the samples of a row.
 pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut [u8]) + Sync)) -> Vec<u8> {
-    let (wide, high) = (w as usize * n, h as usize);
+    file(w, h, n, 8, dpi, row)
+}
+
+/// The PNG of `w` x `h` greys: of one bit each where they are only black and white, as scans are.
+pub fn greys(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+    let row = |y: usize| &data[y * w as usize..][..w as usize];
+    if !data.iter().all(|v| matches!(v, 0 | 255)) {
+        return png(w, h, 1, None, &|y, to| to.copy_from_slice(row(y)));
+    }
+    file(w, h, 1, 1, None, &|y, to| {
+        for (t, px) in to.iter_mut().zip(row(y).chunks(8)) {
+            *t = px.iter().enumerate().fold(0, |b, (i, v)| b | (v & 128) >> i);
+        }
+    })
+}
+
+/// `bits` to a sample; `row` fills in a row's bytes.
+fn file(w: u32, h: u32, n: usize, bits: u8, dpi: Option<f64>, row: &(dyn Fn(usize, &mut [u8]) + Sync)) -> Vec<u8> {
+    let (wide, high) = ((w as usize * n * bits as usize).div_ceil(8), h as usize);
     let rows = (STRIP / wide.max(1)).max(1);
     let strip = |k: usize| {
         let (from, to) = (k * rows, ((k + 1) * rows).min(high));
@@ -85,7 +103,9 @@ pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut
             row(y, &mut now);
             // The way that leaves the smallest numbers packs best.
             let mut least = (u64::MAX, 0);
-            for how in [4, 1, 2, 3, 0] {
+            // (Single bits pack best as they are.)
+            for how in if bits == 1 { &[0][..] } else { &[4, 1, 2, 3, 0] } {
+                let how = *how;
                 differ(how, n, &now, &up, &mut other);
                 let size = other.iter().map(|v| (*v as i8).unsigned_abs() as u64).sum();
                 if size < least.0 {
@@ -113,7 +133,7 @@ pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut
     let strips = spread(count, processors().min(count), &strip);
     let kind = [0, 0, 4, 2, 6][n];
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    out.extend(chunk(b"IHDR", &[&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, kind, 0, 0, 0]].concat()));
+    out.extend(chunk(b"IHDR", &[&w.to_be_bytes()[..], &h.to_be_bytes(), &[bits, kind, 0, 0, 0]].concat()));
     if let Some(dpi) = dpi {
         let n = ((dpi / 0.0254).round() as u32).to_be_bytes();
         out.extend(chunk(b"pHYs", &[&n[..], &n, &[1]].concat()));
@@ -129,9 +149,18 @@ pub fn png(w: u32, h: u32, n: usize, dpi: Option<f64>, row: &(dyn Fn(usize, &mut
 }
 
 /// The rows of a PNG as they are packed in it, which PDF and PostScript take as they are
-/// (FlateDecode with predictor 15): width, height, 8-bit samples to a pixel, and the stream.
+/// (FlateDecode with predictor 15).
+pub struct Rows {
+    pub w: u32,
+    pub h: u32,
+    /// Samples to a pixel, and bits to a sample: 8, or 1 for black and white.
+    pub n: usize,
+    pub bits: u8,
+    pub data: Vec<u8>,
+}
+
 /// None for the kinds they do not take: other depths, palettes, interlaced, a colour left out.
-pub fn rows(png: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
+pub fn rows(png: &[u8]) -> Option<Rows> {
     let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     let (mut head, mut data) = (None, vec![]);
     loop {
@@ -139,13 +168,13 @@ pub fn rows(png: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
         let (name, body) = (rest.get(4..8)?, rest.get(8..8 + len)?);
         match name {
             b"IHDR" => {
-                let &[a, b, c, d, e, f, g, h, 8, kind, 0, 0, 0] = body else { return None };
-                let parts = [1, 0, 3, 0, 2, 0, 4].get(kind as usize).copied().filter(|n| *n > 0)?;
-                head = Some((u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]), parts));
+                let &[a, b, c, d, e, f, g, h, bits, kind, 0, 0, 0] = body else { return None };
+                let parts = [1, 0, 3, 0, 2, 0, 4].get(kind as usize).copied().filter(|n| *n > 0 && (bits == 8 || bits == 1 && *n == 1))?;
+                head = Some((u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]), parts, bits));
             }
             b"tRNS" => return None,
             b"IDAT" => data.extend_from_slice(body),
-            b"IEND" => return head.map(|(w, h, n)| (w, h, n, data)),
+            b"IEND" => return head.map(|(w, h, n, bits)| Rows { w, h, n, bits, data }),
             _ => {}
         }
         rest = rest.get(12 + len..)?;
@@ -155,7 +184,7 @@ pub fn rows(png: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
 /// `data`, `n` samples to a pixel, packed as [`rows`] gives it.
 pub fn packed(w: u32, h: u32, n: usize, data: &[u8]) -> Vec<u8> {
     let file = png(w, h, n, None, &|y, to| to.copy_from_slice(&data[y * to.len()..][..to.len()]));
-    rows(&file).map_or(vec![], |r| r.3)
+    rows(&file).map_or(vec![], |r| r.data)
 }
 
 #[cfg(test)]
@@ -182,9 +211,24 @@ mod tests {
             r.next_frame(&mut back).unwrap();
             r.finish().unwrap();
             assert!(back == px, "{n}");
-            let (rw, rh, rn, _) = super::rows(&file).unwrap();
-            assert_eq!((rw, rh, rn), (w as u32, h as u32, n));
+            let r = super::rows(&file).unwrap();
+            assert_eq!((r.w, r.h, r.n, r.bits), (w as u32, h as u32, n, 8));
             assert!(file.len() < px.len() * 6 / 10, "{n}: {} of {}", file.len(), px.len());
         }
+    }
+
+    #[test]
+    fn black_and_white_takes_one_bit() {
+        // Several strips, and rows that end within a byte.
+        let (w, h) = (2003usize, 5001usize);
+        let mut px: Vec<u8> = (0..w * h).map(|i| if i * i / 777 % 5 < 2 || i % w == w - 1 { 255 } else { 0 }).collect();
+        let back = |file: &[u8]| crate::Bitmap::decode(file).unwrap().rgba.iter().step_by(4).copied().collect::<Vec<_>>();
+        let file = super::greys(w as u32, h as u32, &px);
+        let r = super::rows(&file).unwrap();
+        assert_eq!((r.w, r.h, r.n, r.bits), (w as u32, h as u32, 1, 1));
+        assert!(back(&file) == px);
+        px[777] = 9;
+        let file = super::greys(w as u32, h as u32, &px);
+        assert!(super::rows(&file).unwrap().bits == 8 && back(&file) == px);
     }
 }

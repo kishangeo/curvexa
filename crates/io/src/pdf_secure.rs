@@ -87,6 +87,11 @@ mod tests {
         assert!(lopdf::Document::load_mem(&out).unwrap().is_encrypted());
         assert!(lopdf::Document::load_mem_with_password(&out, "wrong").is_err());
         let back = lopdf::Document::load_mem_with_password(&out, "open sesame").unwrap();
+        // Opened in Curvexa with its password only, and then as the one without.
+        use crate::pdf_import::{LOCKED, Wanted, import, import_as, pages};
+        assert_eq!((import(&out).err().as_deref(), pages(&out, "wrong").err().as_deref(), pages(&out, "open sesame")), (Some(LOCKED), Some(LOCKED), Ok(2)));
+        let doc = import_as(&out, &Wanted { password: "open sesame".into(), ..Default::default() }).unwrap().0;
+        assert_eq!(crate::to_svg(&doc, 1).unwrap(), crate::to_svg(&import(&pdf).unwrap().0, 1).unwrap());
         assert_eq!(back.get_pages().len(), 2);
         let cat = back.catalog().unwrap();
         assert!(cat.get(b"Outlines").is_ok());

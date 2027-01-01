@@ -99,7 +99,7 @@ enum Flat {
 }
 
 fn is_clear(png: &[u8]) -> bool {
-    pack::rows(png).is_none_or(|r| r.2 % 2 == 0) && tiny_skia::Pixmap::decode_png(png).is_ok_and(|p| p.pixels().iter().any(|p| p.alpha() < 255))
+    pack::rows(png).is_none_or(|r| r.n % 2 == 0) && tiny_skia::Pixmap::decode_png(png).is_ok_and(|p| p.pixels().iter().any(|p| p.alpha() < 255))
 }
 
 /// `top` laid over `under`, `a` opaque.
@@ -200,13 +200,13 @@ fn inks(s: &Shape) -> (bool, bool) {
 }
 
 /// An image filling the unit square under `place`, from rows of `comps` bytes a pixel, packed as in a PNG.
-fn picture(out: &mut String, place: Affine, w: u32, h: u32, comps: usize, data: &[u8]) {
+fn picture(out: &mut String, place: Affine, w: u32, h: u32, comps: usize, bits: u8, data: &[u8]) {
     let c = place.as_coeffs();
     writeln!(out, "[{:.4} {:.4} {:.4} {:.4} {:.4} {:.4}] concat /Device{} setcolorspace", c[0], c[1], c[2], c[3], c[4], c[5], ["Gray", "", "RGB", "CMYK"][comps - 1]).unwrap();
     // One procedure, so that all of it is read before the data that follows.
     writeln!(
         out,
-        "/src currentfile /ASCII85Decode filter def\n{{ << /ImageType 1 /Width {w} /Height {h} /BitsPerComponent 8 /Decode [{}] /ImageMatrix [{w} 0 0 {h} 0 0] /DataSource src << /Predictor 15 /Colors {comps} /Columns {w} >> /FlateDecode filter >> image src flushfile }} exec",
+        "/src currentfile /ASCII85Decode filter def\n{{ << /ImageType 1 /Width {w} /Height {h} /BitsPerComponent {bits} /Decode [{}] /ImageMatrix [{w} 0 0 {h} 0 0] /DataSource src << /Predictor 15 /Colors {comps} /BitsPerComponent {bits} /Columns {w} >> /FlateDecode filter >> image src flushfile }} exec",
         vec!["0 1"; comps].join(" ")
     )
     .unwrap();
@@ -312,7 +312,7 @@ pub fn to_ps_at(doc: &Document, title: &str, flat_dpi: f64) -> String {
                     }
                     let px = 72.0 / dpi;
                     let n = if layers.len() == 4 { 4 } else { 3 };
-                    picture(&mut out, Affine::new([w as f64 * px, 0.0, 0.0, h as f64 * px, area.x0, area.y0]), w, h, n, &pack::packed(w, h, n, &data));
+                    picture(&mut out, Affine::new([w as f64 * px, 0.0, 0.0, h as f64 * px, area.x0, area.y0]), w, h, n, 8, &pack::packed(w, h, n, &data));
                     out.push_str("grestore\n");
                     continue;
                 }
@@ -324,8 +324,8 @@ pub fn to_ps_at(doc: &Document, title: &str, flat_dpi: f64) -> String {
             }
             if let Geometry::Image { w, h, png } = &s.geometry {
                 let place = s.transform * Affine::new([*w, 0.0, 0.0, *h, 0.0, 0.0]);
-                if let Some((pw, ph, n, data)) = pack::rows(png).filter(|r| s.opacity >= 1.0 && r.2 % 2 == 1) {
-                    picture(&mut out, place, pw, ph, n, &data);
+                if let Some(r) = pack::rows(png).filter(|r| s.opacity >= 1.0 && r.n % 2 == 1) {
+                    picture(&mut out, place, r.w, r.h, r.n, r.bits, &r.data);
                 } else if let Ok(pm) = tiny_skia::Pixmap::decode_png(png) {
                     // Laid on the colour beneath (the pixels are premultiplied).
                     let u = under.to_rgb().map(|v| v * 255.0);
@@ -337,7 +337,7 @@ pub fn to_ps_at(doc: &Document, title: &str, flat_dpi: f64) -> String {
                             [(p.red(), u[0]), (p.green(), u[1]), (p.blue(), u[2])].map(|(v, u)| (v as f64 * s.opacity + u * rest).round() as u8)
                         })
                         .collect();
-                    picture(&mut out, place, pm.width(), pm.height(), 3, &pack::packed(pm.width(), pm.height(), 3, &data));
+                    picture(&mut out, place, pm.width(), pm.height(), 3, 8, &pack::packed(pm.width(), pm.height(), 3, &data));
                 }
                 out.push_str("grestore\n");
                 continue;

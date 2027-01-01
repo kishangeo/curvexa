@@ -119,7 +119,7 @@ fn thumbnail(p: &Path, store: &Path) -> Option<egui::ColorImage> {
     }
     // A damaged drawing must not end the thread: the others still get their pictures.
     let png = std::panic::catch_unwind(|| {
-        let doc = crate::load_opened(p).ok()?.0;
+        let doc = crate::load_any(p, &curvexa_io::pdf_import::Wanted { pages: Some(vec![0]), ..Default::default() }).ok()?.0;
         let pg = doc.pages.first()?;
         curvexa_render::render_page(&doc, 0, 72.0 * THUMB / pg.width.max(pg.height)).ok()?.encode_png().ok()
     })

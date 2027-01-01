@@ -43,6 +43,7 @@ mod text_ui;
 mod files_ui;
 mod export_ui;
 mod import_ui;
+mod pdf_ui;
 mod welcome_ui;
 mod library_ui;
 mod colour;
@@ -54,6 +55,7 @@ use eframe::egui::{self, Color32, ComboBox, Key, Modifiers, Sense, Vec2};
 use crate::ui_style::{DragValue, Slider};
 use kurbo::Affine;
 use curvexa_core::{Arrow, Cap, Color, Command, Document, Engine, Fill, Geometry, Join, ShapeId, Stroke};
+use curvexa_io::pdf_import::Wanted;
 use std::path::PathBuf;
 
 pub const MM: f64 = 72.0 / 25.4;
@@ -95,11 +97,12 @@ pub use curvexa_io::PICTURES;
 
 /// Reads any drawing Curvexa opens: the document, the path Save should use
 /// (None for other formats, so Save never overwrites them) and a status note.
-fn load_any(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), String> {
+/// `wanted`: what of a PDF.
+fn load_any(p: &std::path::Path, wanted: &Wanted) -> Result<(Document, Option<PathBuf>, String), String> {
     let fail = |e: String| format!("Could not open {}: {e}", p.display());
     let ext = p.extension().map_or(String::new(), |e| e.to_string_lossy().to_ascii_lowercase());
     if !matches!(ext.as_str(), "cvx" | "odraw") && (curvexa_io::LOADABLE.contains(&ext.as_str()) || PICTURES.contains(&ext.as_str())) {
-        let (doc, notes) = curvexa_io::load(p).map_err(fail)?;
+        let (doc, notes) = curvexa_io::load_as(p, wanted).map_err(fail)?;
         let note = notes.into_iter().next().unwrap_or_else(|| format!("Opened {}", p.display()));
         return Ok((doc, None, note));
     }
@@ -363,6 +366,7 @@ pub struct App {
     clipboard_inks: Vec<curvexa_core::Ink>,
     /// Files being read to be placed on the page.
     importing: Vec<import_ui::Importing>,
+    pdf: Option<pdf_ui::Ask>,
     pub snap_grid: bool,
     pub snap_guides: bool,
     pub snap_objects: bool,
@@ -449,6 +453,7 @@ impl Default for App {
             clipboard: vec![],
             clipboard_inks: vec![],
             importing: vec![],
+            pdf: None,
             snap_grid: false,
             snap_guides: true,
             snap_objects: true,
@@ -621,8 +626,8 @@ fn holds_content(s: &curvexa_core::Shape) -> bool {
 const OUTLINE_ONLY: &str = "Bitmaps and PowerClips cannot be shaped or combined (their contents would be lost)";
 
 /// Opens a drawing as [`load_any`] does, adding it to the recent drawings when it opens.
-fn load_opened(p: &std::path::Path) -> Result<(Document, Option<PathBuf>, String), String> {
-    let r = load_any(p);
+fn load_opened(p: &std::path::Path, wanted: &Wanted) -> Result<(Document, Option<PathBuf>, String), String> {
+    let r = load_any(p, wanted);
     if r.is_ok() {
         files_ui::remember(p);
     }
@@ -1610,13 +1615,22 @@ impl App {
         }
     }
 
+    /// Opens `p`, a PDF after asking what of it.
+    fn open_path_bg(&mut self, p: PathBuf) {
+        if pdf_ui::asks(&p) {
+            self.ask_pdf(p, pdf_ui::Then::Open);
+        } else {
+            self.open_as(p, Wanted::default());
+        }
+    }
+
     /// Opens `p` on a worker thread, so a large drawing does not freeze the window;
     /// `poll_open` takes the result.
-    fn open_path_bg(&mut self, p: PathBuf) {
+    fn open_as(&mut self, p: PathBuf, wanted: Wanted) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.status = format!("Opening {}...", p.display());
         std::thread::spawn(move || {
-            let r = load_opened(&p);
+            let r = load_opened(&p, &wanted);
             // Its pictures are ready to draw when it appears.
             if let Some(page) = r.as_ref().ok().and_then(|r| r.0.pages.first()) {
                 curvexa_render::unpack(page);
@@ -3618,6 +3632,19 @@ impl eframe::App for App {
             }
             return;
         }
+        // "text:<words>" types them; "wait:<seconds>" gives work on other threads time.
+        if let Some(words) = item.strip_prefix("text:") {
+            if (n - 4) % 6 == 1 {
+                raw.events.push(egui::Event::Text(words.into()));
+            }
+            return;
+        }
+        if let Some(s) = item.strip_prefix("wait:") {
+            if (n - 4) % 6 == 1 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(s.parse().unwrap_or(1.0)));
+            }
+            return;
+        }
         // "key:ctrl+1", "key:alt+2", "key:delete": a key press (letters, digits, delete, escape).
         if let Some(chord) = item.strip_prefix("key:") {
             if (n - 4) % 6 == 1 {
@@ -3731,7 +3758,7 @@ impl eframe::App for App {
             if let Some(id) = std::env::var("CURVEXA_SHOT_SELECT").ok().and_then(|v| v.parse().ok()) {
                 self.sel = vec![id];
             }
-            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates|export|new|para opens that window.
+            // CURVEXA_SHOT_TOOL=<toolbox label> picks a tool; CURVEXA_SHOT_OPEN=fill|pen|updates|export|new|para opens that window (pdf: the question a PDF is opened with).
             if let Some(t) = std::env::var("CURVEXA_SHOT_TOOL").ok().and_then(|v| TOOLS.iter().find(|t| t.1.eq_ignore_ascii_case(&v))) {
                 self.set_tool(t.0);
             }
@@ -3836,6 +3863,7 @@ impl eframe::App for App {
         self.text_windows(&ctx);
         self.files_windows(&ctx);
         self.export_window(&ctx);
+        self.pdf_window(&ctx);
         self.library_windows(&ctx);
     }
 }
@@ -3849,7 +3877,7 @@ mod tests {
     fn a_picture_opens_on_a_page_of_its_size() {
         let p = std::env::temp_dir().join(format!("curvexa-picture-{}.PNG", std::process::id()));
         std::fs::write(&p, curvexa_trace::Bitmap { w: 40, h: 20, rgba: vec![90; 3200] }.png()).unwrap();
-        let (doc, save, _) = load_any(&p).unwrap();
+        let (doc, save, _) = load_any(&p, &Default::default()).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert_eq!((doc.pages[0].width, doc.pages[0].height, doc.shapes().count()), (30.0, 15.0, 1));
         // Save never writes a drawing over the picture.

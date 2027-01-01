@@ -173,13 +173,17 @@ pub(crate) use crate::cdr::force_closed;
 
 /// RGBA pixels as a picture; `place` puts the unit square (top left at 0, 0) on the page.
 pub fn picture(w: u32, h: u32, rgba: &[u8], place: Affine) -> Option<Shape> {
-    let png = crate::psd::png(w, h, rgba)?;
+    Some(placed(crate::psd::png(w, h, rgba)?, place))
+}
+
+/// The PNG `png` over the unit square of `place`.
+pub fn placed(png: Vec<u8>, place: Affine) -> Shape {
     let [a, b, c, d, ..] = place.as_coeffs();
     // Sized in points, so what is left of the placing is a turn, a flip or a slant.
     let (iw, ih) = (a.hypot(b).max(1e-6), c.hypot(d).max(1e-6));
     let mut s = Shape::new(Geometry::Image { w: iw, h: ih, png: png.into() }, place * Affine::scale_non_uniform(1.0 / iw, 1.0 / ih));
     s.stroke = None;
-    Some(s)
+    s
 }
 
 /// A picture that may be a piece of a larger one: how its pixels lie on the page, how many there are,

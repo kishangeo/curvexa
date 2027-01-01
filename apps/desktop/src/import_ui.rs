@@ -4,7 +4,7 @@
 
 use crate::{App, MM, PICTURES};
 use curvexa_core::{Color, Command, Document, Fill, Geometry, Ink, Page, Shape, ShapeId, text::TextSpan};
-use curvexa_io::LOADABLE;
+use curvexa_io::{LOADABLE, pdf_import::Wanted};
 use eframe::egui::{self, Pos2, Rect as ERect};
 use kurbo::{Affine, Point, Vec2};
 use std::path::{Path, PathBuf};
@@ -42,13 +42,13 @@ fn name(p: &Path) -> String {
 }
 
 /// Any file that can be placed on a page; texts as paragraph text `wide` across.
-fn read(p: &Path, wide: f64, font: &str) -> Result<(Document, String), String> {
+fn read(p: &Path, wide: f64, font: &str, wanted: &Wanted) -> Result<(Document, String), String> {
     let kind = ending(p);
     if !TEXTS.contains(&kind.as_str()) {
         if !LOADABLE.contains(&kind.as_str()) && !PICTURES.contains(&kind.as_str()) {
             return Err(format!("Curvexa does not read .{kind} files"));
         }
-        return curvexa_io::load(p).map(|(doc, notes)| (doc, notes.into_iter().next().unwrap_or_default()));
+        return curvexa_io::load_as(p, wanted).map(|(doc, notes)| (doc, notes.into_iter().next().unwrap_or_default()));
     }
     let b = std::fs::read(p).map_err(|e| e.to_string())?;
     let text = match kind.as_str() {
@@ -84,15 +84,24 @@ impl App {
         self.import(pick.unwrap_or_default(), None);
     }
 
+    /// Imports `files`, one PDF after asking what of it.
+    pub fn import(&mut self, mut files: Vec<PathBuf>, at: Option<Point>) {
+        if files.len() == 1 && crate::pdf_ui::asks(&files[0]) {
+            self.ask_pdf(files.remove(0), crate::pdf_ui::Then::Import(at));
+        } else {
+            self.import_as(files, at, Wanted::default());
+        }
+    }
+
     /// Reads `files` on a worker thread; `poll_import` places each as it comes.
-    pub fn import(&mut self, files: Vec<PathBuf>, at: Option<Point>) {
+    pub fn import_as(&mut self, files: Vec<PathBuf>, at: Option<Point>, wanted: Wanted) {
         let [first, rest @ ..] = &files[..] else { return };
         self.status = if rest.is_empty() { format!("Reading {}...", name(first)) } else { format!("Reading {} files...", files.len()) };
         let (send, from) = std::sync::mpsc::channel();
         let (wide, font) = ((self.engine.doc.pages[self.page].width - 40.0 * MM).max(40.0 * MM), self.font.clone());
         std::thread::spawn(move || {
             for p in files {
-                let r = read(&p, wide, &font);
+                let r = read(&p, wide, &font, &wanted);
                 if send.send((p, r)).is_err() {
                     break;
                 }

@@ -89,6 +89,7 @@ fn ink_look(s: &hayro_interpret::color::ColorSpace, tint: f32) -> Option<[f32; 3
 #[derive(Default)]
 struct Spots {
     file: Arc<Vec<u8>>,
+    password: String,
     /// Name, process stand-in, and the look at full strength and at half.
     known: OnceLock<Vec<(String, [f64; 4], [[f32; 3]; 2])>>,
     /// Numbered by their place in `known`, so that pages read side by side agree.
@@ -112,7 +113,7 @@ impl Spots {
             use StandardFont::*;
             let ours = [Helvetica, HelveticaBold, HelveticaOblique, HelveticaBoldOblique, Courier, CourierBold, CourierOblique, CourierBoldOblique, TimesRoman, TimesBold, TimesItalic, TimesBoldItalic, ZapfDingBats, Symbol];
             let mut names: HashMap<_, _> = ours.iter().map(|f| (key((*f.get_font_data().0).as_ref()), (f.postscript_name().to_string(), true))).collect();
-            let Ok(pdf) = Pdf::new(self.file.clone()) else { return names };
+            let Ok(pdf) = open(self.file.clone(), &self.password) else { return names };
             for o in pdf.objects() {
                 let object::Object::Dict(d) = o else { continue };
                 let file = d.get::<object::Stream<'_>>("FontFile3").or_else(|| d.get::<object::Stream<'_>>("FontFile"));
@@ -128,7 +129,7 @@ impl Spots {
     /// The ink of `space` at each of `tints`.
     fn inks(&self, space: &hayro_interpret::color::ColorSpace, tints: &[f64]) -> Option<Vec<Color>> {
         let look = [ink_look(space, 1.0)?, ink_look(space, 0.5)?];
-        let known = self.known.get_or_init(|| file_inks(&self.file).unwrap_or_default());
+        let known = self.known.get_or_init(|| file_inks(&self.file, &self.password).unwrap_or_default());
         let mut same = known.iter().filter(|k| k.2.iter().flatten().zip(look.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.006));
         let (name, cmyk, _) = same.next()?;
         // Two inks that look alike can't be told apart: better no ink than the wrong plate.
@@ -197,7 +198,7 @@ impl Spots {
 
 /// Every spot ink the file names, as [`Spots::known`] has them. How they look is found by
 /// drawing each on a page of its own making, by the same reader.
-fn file_inks(file: &[u8]) -> Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>> {
+fn file_inks(file: &[u8], password: &str) -> Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>> {
     use lopdf::{Dictionary, Object, Stream, dictionary};
     fn walk(o: &Object, out: &mut Vec<(String, Vec<Object>)>) {
         match o {
@@ -221,7 +222,11 @@ fn file_inks(file: &[u8]) -> Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>> {
             _ => {}
         }
     }
-    let mut pdf = lopdf::Document::load_mem(file).ok()?;
+    let mut pdf = match password {
+        "" => lopdf::Document::load_mem(file),
+        p => lopdf::Document::load_mem_with_options(file, lopdf::LoadOptions::with_password(p)),
+    }
+    .ok()?;
     let mut inks = vec![];
     pdf.objects.values().for_each(|o| walk(o, &mut inks));
     let mut spaces = Dictionary::new();
@@ -357,10 +362,15 @@ struct Face {
 }
 
 impl Face {
-    /// `c` drawn 1000 units high in this font: its box, y up, and how much of it is ink.
-    fn glyph(&self, c: &str) -> (Rect, f64) {
+    /// `c` drawn 1000 units high in this font, y down.
+    fn outline(&self, c: &str) -> BezPath {
         let spans = vec![text::TextSpan { text: c.into(), bold: self.bold, italic: self.italic, ..Default::default() }];
-        let p = Geometry::Text { text: c.into(), font: self.family.clone(), size: 1000.0, spans, align: text::Align::Left, wrap: None, para: Default::default() }.to_local_path();
+        Geometry::Text { text: c.into(), font: self.family.clone(), size: 1000.0, spans, align: text::Align::Left, wrap: None, para: Default::default() }.to_local_path()
+    }
+
+    /// Its box, y up, and how much of it is ink.
+    fn glyph(&self, c: &str) -> (Rect, f64) {
+        let p = self.outline(c);
         let b = p.bounding_box();
         (Rect::new(b.x0, -b.y1, b.x1, -b.y0), p.area().abs())
     }
@@ -383,19 +393,156 @@ struct Faces {
     /// that a short text on this page would have needed.
     proven: Arc<Mutex<HashSet<(String, bool, bool)>>>,
     asked: HashSet<(String, bool, bool)>,
+    /// Text is wanted in any case: the letters of each font and whether nothing here looks like some of them, and once
+    /// the whole file is seen the face that stands in for each font that lacks one.
+    lacking: Arc<Mutex<Lacking>>,
+    stand_ins: Arc<OnceLock<StandIns>>,
+    lacks: bool,
+}
+
+/// A letter `up` or down in pixels, 48 to the size or in a box as high and wide as any: that shows its serifs, weight
+/// and slant.
+fn ink(p: &BezPath, up: f64, boxed: bool) -> Option<Vec<u8>> {
+    // (Room for letters that hang over.)
+    let mut m = tiny_skia::Mask::new(80, 72)?;
+    let b = p.bounding_box();
+    // Strokes lying or standing by themselves (- l) keep their thickness.
+    let fit = |long: f64| 40.0 / long.max(250.0);
+    let at = if boxed { Affine::new([fit(b.width()), 0.0, 0.0, fit(b.height()) * up, 40.0, 36.0]) * Affine::translate(-b.center().to_vec2()) } else { Affine::new([0.048, 0.0, 0.0, 0.048 * up, 16.0, 54.0]) };
+    m.fill_path(&curvexa_render::to_skia(&(at * p.clone()))?, tiny_skia::FillRule::Winding, true, Default::default());
+    Some(m.data().to_vec())
+}
+
+fn differ(a: &[u8], b: &[u8]) -> u64 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u64).sum()
+}
+
+/// Codes of signs that few papers use and many files give to others: \u{A2} to a phi, \u{BC} to an =, ^ to a dash.
+fn doubtful(c: &str) -> bool {
+    c.chars().any(|c| "^\u{A1}\u{A2}\u{A3}\u{A4}\u{A5}\u{A6}\u{A7}\u{AA}\u{AB}\u{AC}\u{B6}\u{BB}\u{BC}\u{BD}\u{BE}\u{BF}\u{D0}\u{D7}\u{DE}\u{F0}\u{F7}\u{FE}\u{20AC}".contains(c))
+}
+
+/// How unlike in shape a letter is to a face's, whatever their sizes: 0 the same, 1 nothing in common.
+fn unlikeness(f: &Face, c: &str, p: &BezPath) -> f64 {
+    let (Some(a), Some(b)) = (ink(p, -1.0, true), ink(&f.outline(c), 1.0, true)) else { return 1.0 };
+    differ(&a, &b) as f64 / a.iter().chain(&b).map(|v| *v as u64).sum::<u64>().max(1) as f64
+}
+
+/// The same for the first letters of a text.
+fn unlike(f: &Face, glyphs: &[(&OutlineGlyph, String)]) -> f64 {
+    let (mut off, mut all, mut done) = (0, 0, HashSet::new());
+    for (g, c) in glyphs {
+        if done.len() == 8 || c.trim().is_empty() || !done.insert(c) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (ink(&g.outline(), -1.0, true), ink(&f.outline(c), 1.0, true)) else { return 1.0 };
+        off += differ(&a, &b);
+        all += a.iter().chain(&b).map(|v| *v as u64).sum::<u64>();
+    }
+    off as f64 / all.max(1) as f64
+}
+
+#[derive(Default)]
+struct StandIns {
+    /// The face, and whether most of the font's letters look like its: then it is a text font, and they are what they say.
+    fonts: HashMap<String, (Face, bool)>,
+    /// Letters of theirs that one of the standard fonts does not have: those of other scripts.
+    missing: HashSet<char>,
+}
+
+type Lacking = BTreeMap<String, Used>;
+
+/// A font in the file.
+#[derive(Default)]
+struct Used {
+    /// Nothing here looks like some of its text.
+    lacks: bool,
+    /// How much text is in it.
+    signs: usize,
+    /// Each letter as on the first page that has it.
+    letters: BTreeMap<String, (usize, BezPath)>,
+}
+
+/// The installed fonts of exactly this name.
+fn called<'a>(name: Option<&'a str>) -> impl Iterator<Item = Face> + 'a {
+    text::fonts().faces().filter(move |f| Some(f.post_script_name.as_str()) == name).filter_map(|f| Some(Face { family: f.families.first()?.0.clone(), bold: f.weight.0 >= 600, italic: f.style != usvg::fontdb::Style::Normal }))
+}
+
+/// The standard face whose letters cover most nearly what those of each font do.
+fn stand_ins(fonts: &Lacking) -> StandIns {
+    use usvg::fontdb::Family as F;
+    let db = text::fonts();
+    let faces: Vec<Face> = [F::Serif, F::SansSerif, F::Monospace]
+        .iter()
+        .flat_map(|f| [(false, false), (true, false), (false, true), (true, true)].map(|(bold, italic)| Face { family: db.family_name(f).to_string(), bold, italic }))
+        .collect();
+    let fonts = || fonts.iter().filter(|f| f.1.lacks);
+    let letters = || fonts().flat_map(|f| f.1.letters.keys()).flat_map(|c| c.chars());
+    let missing: HashSet<char> = [F::Serif, F::SansSerif, F::Monospace].into_iter().flat_map(|f| missing(f, letters())).collect();
+    let mut drawn: HashMap<(usize, &str), Option<[Vec<u8>; 2]>> = HashMap::new();
+    let mut all = vec![];
+    for (name, Used { letters, signs, .. }) in fonts() {
+        let (heavy, slanted) = says(Some(name));
+        let mut off = vec![0u64; faces.len()];
+        // (The first 60 in the alphabet tell enough.)
+        for (c, (_, p)) in letters.iter().filter(|l| !l.0.chars().any(|c| missing.contains(&c))).take(60) {
+            let (Some(page), Some(boxed)) = (ink(p, -1.0, false), ink(p, -1.0, true)) else { continue };
+            for (i, f) in faces.iter().enumerate() {
+                let here = drawn.entry((i, c)).or_insert_with(|| Some([ink(&f.outline(c), 1.0, false)?, ink(&f.outline(c), 1.0, true)?]));
+                off[i] += here.as_ref().map_or(255 * 3000, |h| 2 * differ(&h[0], &page) + 3 * differ(&h[1], &boxed));
+            }
+        }
+        // The best style of each family.
+        let fits = |i: &usize| (faces[*i].bold || !heavy) && (faces[*i].italic || !slanted);
+        let best = [0, 4, 8].map(|k| (k..k + 4).filter(fits).map(|i| (off[i], i)).min().unwrap());
+        all.push((name, name.split(['-', ',']).next(), best, *signs));
+    }
+    // The fonts of one family (Gulliver, Gulliver-Italic) get one.
+    let family = |kin: Option<&str>| (0..3).min_by_key(|k| all.iter().filter(|a| a.1 == kin).map(|a| a.2[*k].0).sum::<u64>()).unwrap();
+    let main = all.iter().max_by_key(|a| a.3).map_or(0, |a| family(a.1));
+    let fonts = all
+        .iter()
+        .map(|(name, kin, best, _)| {
+            // Names often don't tell (AdvOT863180fb, AdvOTb92eb7df.I): where it is close, it is that of most of the text.
+            // (Of 480 pages: up to 1.12 times as far for the slanted letters of the same family, from 1.2 for another.)
+            let own = family(*kin);
+            let k = if best[main].0 * 100 <= best[own].0 * 113 { main } else { own };
+            let face = called(Some(name)).next().unwrap_or_else(|| faces[best[k].1].clone());
+            let told = fonts().find(|f| f.0 == *name).unwrap().1.letters.iter().filter(|l| l.0.chars().all(|c| c.is_alphanumeric() && !missing.contains(&c)) && !doubtful(l.0));
+            let (mut alike, mut of) = (0, 0);
+            for (c, (_, p)) in told.take(60) {
+                of += 1;
+                alike += (unlikeness(&face, c, p) < 0.45) as usize;
+            }
+            (name.to_string(), (face, !name.is_empty() && of >= 3 && alike * 10 >= of * 7))
+        })
+        .collect();
+    StandIns { fonts, missing }
 }
 
 /// The serif font, if it has all these letters.
 fn serif_with(letters: impl Iterator<Item = char>) -> Option<Face> {
-    use usvg::fontdb::{Family, Query};
+    use usvg::fontdb::Family::Serif;
+    missing(Serif, letters).is_empty().then(|| Face { family: text::fonts().family_name(&Serif).to_string(), bold: false, italic: false })
+}
+
+/// Those of these letters that a standard font does not have.
+fn missing(family: usvg::fontdb::Family<'_>, letters: impl Iterator<Item = char>) -> HashSet<char> {
     let db = text::fonts();
-    let id = db.query(&Query { families: &[Family::Serif], ..Default::default() })?;
-    let all = db.with_face_data(id, |data, i| {
-        let f = text::ttf_parser::Face::parse(data, i).ok()?;
-        letters.filter(|c| !c.is_whitespace()).all(|c| f.glyph_index(c).is_some()).then_some(())
+    let letters: HashSet<char> = letters.filter(|c| !c.is_whitespace()).collect();
+    let id = db.query(&usvg::fontdb::Query { families: &[family], ..Default::default() });
+    let has = id.and_then(|id| {
+        db.with_face_data(id, |data, i| {
+            let f = text::ttf_parser::Face::parse(data, i).ok()?;
+            Some(letters.iter().copied().filter(|c| f.glyph_index(*c).is_none()).collect())
+        })
     });
-    all??;
-    Some(Face { family: db.family_name(&Family::Serif).to_string(), bold: false, italic: false })
+    has.flatten().unwrap_or(letters)
+}
+
+/// A font's name without the mark of a part of it (ABCDEF+Name); "" if it has none.
+fn bare(name: Option<&str>) -> &str {
+    name.map_or("", |n| n.split_once('+').map_or(n, |x| x.1))
 }
 
 /// Whether a font's name says that it is bold, and slanted.
@@ -450,7 +597,10 @@ impl Faces {
         let letters: HashSet<&str> = glyphs.iter().map(|g| g.1.trim()).filter(|c| !c.is_empty()).collect();
         if letters.len() > 3 {
             let f = self.look(Some(n), |(bold, italic)| (bold || !heavy) && (italic || !slanted), glyphs, 25.0)?;
+            // Upright letters can be as wide and high as slanted ones: a style the name does not tell of must show.
+            let f = if (f.bold, f.italic) == (heavy, slanted) || unlike(&f, glyphs) < 0.28 { f } else { self.look(Some(n), |style| style == (heavy, slanted), glyphs, 25.0)? };
             self.proven.lock().unwrap().insert((own.to_string(), f.bold, f.italic));
+            self.found.insert(n.to_string());
             return Some(f);
         }
         let known = ["Arial", "Helvetica", "Times", "Courier", "Symbol", "Nimbus", "Liberation"].iter().any(|w| n.contains(w));
@@ -465,14 +615,58 @@ impl Faces {
         self.look(Some(n), |(bold, italic)| proven[bold as usize + 2 * italic as usize], glyphs, 25.0)
     }
 
+    /// The face that stands in for a font nothing here looks like. Fonts of signs often have them under the codes of
+    /// letters (an 8 for the degrees of 45\u{B0}): there only those come as text that look like what they say.
+    fn stand_in(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)]) -> Option<Face> {
+        let name = bare(name);
+        let all = self.stand_ins.get()?;
+        let (f, text) = all.fonts.get(name)?.clone();
+        if glyphs.iter().any(|g| g.1.chars().any(|c| all.missing.contains(&c))) {
+            return None;
+        }
+        // (Of 480 pages: wrong letters from 0.37 on, right ones up to 0.35; a small + or a low = is still one.)
+        let is = |g: &(&OutlineGlyph, String)| {
+            let off = unlikeness(&f, &g.1, &g.0.outline());
+            if g.1.chars().any(char::is_alphanumeric) { off < 0.3 || off < 0.35 && self.far(&f, &seen(std::slice::from_ref(g))) < 150.0 } else { off < 0.5 }
+        };
+        (text || glyphs.iter().all(is)).then_some(f)
+    }
+
+    /// Keeps a font's letters to choose its stand-in by: all of them, as the few that nothing here looks like (a dash,
+    /// an \u{F3}) tell little of the rest. Fonts without a name are many: of those only what `lacks` a face.
+    fn keep(&mut self, name: Option<&str>, glyphs: &[(&OutlineGlyph, String)], lacks: bool) {
+        let name = bare(name);
+        if self.stand_ins.get().is_some() || name.is_empty() && !lacks {
+            return;
+        }
+        self.lacks |= lacks;
+        let mut fonts = self.lacking.lock().unwrap();
+        let font = fonts.entry(name.to_string()).or_default();
+        font.lacks |= lacks;
+        font.signs += glyphs.len();
+        for (g, c) in glyphs {
+            if !c.trim().is_empty() && font.letters.get(c).is_none_or(|l| l.0 > self.page) {
+                font.letters.insert(c.clone(), (self.page, g.outline()));
+            }
+        }
+    }
+
+    /// How far these letters are from a face's, in thousandths of the size.
+    fn far(&mut self, f: &Face, seen: &[(&str, Rect, f64)]) -> f64 {
+        let mut off = 0.0;
+        for (c, b, ink) in seen {
+            let (a, own) = *self.boxes.entry((f.family.clone(), f.bold, f.italic, c.to_string())).or_insert_with(|| f.glyph(c));
+            off += ((a.x0 - b.x0).abs() + (a.x1 - b.x1).abs() + (a.y0 - b.y0).abs() + (a.y1 - b.y1).abs()) / 4.0;
+            // A tenth more ink counts as much as ten thousandths of the size.
+            off += 100.0 * (own - ink).abs() / own.max(*ink).max(1.0);
+        }
+        off / seen.len().max(1) as f64
+    }
+
     /// The installed face most like these glyphs, no further off than `most` thousandths of the size.
     fn look(&mut self, name: Option<&str>, style: impl Fn((bool, bool)) -> bool, glyphs: &[(&OutlineGlyph, String)], most: f64) -> Option<Face> {
         let db = text::fonts();
-        let mut all: Vec<Face> = db
-            .faces()
-            .filter(|f| Some(f.post_script_name.as_str()) == name)
-            .filter_map(|f| Some(Face { family: f.families.first()?.0.clone(), bold: f.weight.0 >= 600, italic: f.style != usvg::fontdb::Style::Normal }))
-            .collect();
+        let mut all: Vec<Face> = called(name).collect();
         // The PDF's own standard fonts have stand-ins.
         use usvg::fontdb::Family as F;
         let kinds = [(F::SansSerif, "Helvetica"), (F::Serif, "Times"), (F::Monospace, "Courier")];
@@ -487,13 +681,7 @@ impl Faces {
                 }
             }
         }
-        let mut seen: Vec<(&str, Rect, f64)> = vec![];
-        for (g, c) in glyphs {
-            if seen.len() < 8 && !c.trim().is_empty() && !seen.iter().any(|s| s.0 == c) {
-                let p = g.outline();
-                seen.push((c, p.bounding_box(), p.area().abs()));
-            }
-        }
+        let seen = seen(glyphs);
         if all.is_empty() {
             return None;
         }
@@ -503,20 +691,25 @@ impl Faces {
         }
         let mut best: Option<(f64, Face)> = None;
         for f in all {
-            let mut off = 0.0;
-            for (c, b, ink) in &seen {
-                let (a, own) = *self.boxes.entry((f.family.clone(), f.bold, f.italic, c.to_string())).or_insert_with(|| f.glyph(c));
-                off += ((a.x0 - b.x0).abs() + (a.x1 - b.x1).abs() + (a.y0 - b.y0).abs() + (a.y1 - b.y1).abs()) / 4.0;
-                // A tenth more ink counts as much as ten thousandths of the size.
-                off += 100.0 * (own - ink).abs() / own.max(*ink).max(1.0);
-            }
-            off /= seen.len() as f64;
+            let off = self.far(&f, &seen);
             if best.as_ref().is_none_or(|b| off < b.0) {
                 best = Some((off, f));
             }
         }
         best.filter(|b| b.0 < most).map(|b| b.1)
     }
+}
+
+/// The first letters of a text, each once: their boxes, and how much of them is ink.
+fn seen<'a>(glyphs: &'a [(&OutlineGlyph, String)]) -> Vec<(&'a str, Rect, f64)> {
+    let mut seen: Vec<(&str, Rect, f64)> = vec![];
+    for (g, c) in glyphs {
+        if seen.len() < 8 && !c.trim().is_empty() && !seen.iter().any(|s| s.0 == c) {
+            let p = g.outline();
+            seen.push((c, p.bounding_box(), p.area().abs()));
+        }
+    }
+    seen
 }
 
 /// Letters kept as outlines, one object for each word: a page of them one by one is
@@ -548,6 +741,7 @@ struct Art {
     grad: Option<(Rect, Grad)>,
     page: Rect,
     spots: Arc<Spots>,
+    words: Words,
 }
 
 impl Art {
@@ -569,10 +763,18 @@ impl Art {
         self.out.extend(v);
     }
 
+    fn outlined(&mut self) {
+        match self.words {
+            Words::Alike => self.report.note("words kept as outlines (font not installed)"),
+            Words::Text => self.report.note("words kept as outlines (no font here has such signs)"),
+            Words::Curves => {}
+        }
+    }
+
     /// The line of text or the word under way becomes an object.
     fn flush(&mut self) {
         if let Some(w) = self.word.take() {
-            self.report.note("words kept as outlines (font not installed)");
+            self.outlined();
             self.put(vec![art::solid(&w.path, false, w.fill, w.opacity)], None, Blend::Normal);
             self.room = w.path;
             self.room.truncate(0);
@@ -876,7 +1078,7 @@ impl Art {
     /// Adds the letters to the line under way, or starts one; false if they can't be live text.
     fn letters(&mut self, run: &GlyphRun<'_, '_>, props: &DrawProps<'_>, mode: &DrawMode) -> bool {
         let Paint::Color(c) = &props.paint else { return false };
-        if !matches!(mode, DrawMode::Fill(_)) || props.soft_mask.is_some() || !matches!(props.blend_mode, BlendMode::Normal) {
+        if self.words == Words::Curves || !matches!(mode, DrawMode::Fill(_)) || props.soft_mask.is_some() || !matches!(props.blend_mode, BlendMode::Normal) {
             return false;
         }
         let mut glyphs = vec![];
@@ -893,7 +1095,11 @@ impl Art {
             glyphs.push((o, word));
         }
         let Some(first) = run.glyphs().first() else { return true };
-        let face = match glyphs[0].0.font_data().and_then(|f| f.postscript_name) {
+        let name = glyphs[0].0.font_data().and_then(|f| f.postscript_name).or_else(|| self.spots.font(glyphs[0].0).map(|n| n.0.to_string()));
+        let (always, named) = (self.words == Words::Text, !bare(name.as_deref()).is_empty());
+        // A font with a stand-in has it in the whole file, also where a few letters look like another font's.
+        let stand_in = if always && named { self.faces.stand_in(name.as_deref(), &glyphs) } else { None };
+        let face = stand_in.or_else(|| match glyphs[0].0.font_data().and_then(|f| f.postscript_name) {
             Some(n) => self.faces.find(Some(&n), &glyphs),
             None => match self.spots.font(glyphs[0].0) {
                 // The file has no Symbol of its own to look like: Greek letters are as good in Times.
@@ -904,8 +1110,16 @@ impl Art {
                 Some((n, true)) => self.faces.look(Some(n), |style| style == says(Some(n)), &glyphs, 60.0),
                 n => self.faces.find_unnamed(n.map(|n| n.0), &glyphs),
             },
-        };
+        });
+        let face = face.or_else(|| if always && !named { self.faces.stand_in(None, &glyphs) } else { None });
+        if always {
+            self.faces.keep(name.as_deref(), &glyphs, face.is_none());
+        }
         let Some(face) = face else { return false };
+        // One wrong sign among many right letters: the text would say something else.
+        if glyphs.iter().any(|(g, c)| doubtful(c) && unlikeness(&face, c, &g.outline()) > 0.4) {
+            return false;
+        }
         // Letters joined in one sign are the letters they are, to be found and edited: the font joins them again.
         for (_, word) in &mut glyphs {
             for (sign, letters) in [('\u{FB00}', "ff"), ('\u{FB01}', "fi"), ('\u{FB02}', "fl"), ('\u{FB03}', "ffi"), ('\u{FB04}', "ffl")] {
@@ -1018,30 +1232,36 @@ impl Art {
     }
 }
 
-fn rgba(img: &ImageData, alpha: Option<&LumaData>) -> Vec<u8> {
+/// A picture without transparency as a PNG, packed from the samples as they are: a scan can have 80 million.
+fn plain(img: &ImageData) -> Option<Vec<u8>> {
+    let (w, h) = (img.width(), img.height());
+    let size = w as usize * h as usize;
+    use curvexa_trace::pack;
+    let whole = match img {
+        ImageData::Luma(d) => d.data.len() == size,
+        ImageData::Rgb(d) => d.data.len() == size * 3,
+    };
+    if size == 0 || !whole {
+        return None;
+    }
+    Some(match img {
+        ImageData::Luma(d) => pack::greys(w, h, &d.data),
+        // Greys are kept as greys.
+        ImageData::Rgb(d) if d.data.as_chunks::<3>().0.iter().all(|c| c[0] == c[1] && c[1] == c[2]) => pack::greys(w, h, &d.data.iter().step_by(3).copied().collect::<Vec<_>>()),
+        ImageData::Rgb(d) => pack::png(w, h, 3, None, &|y, to| to.copy_from_slice(&d.data[y * to.len()..][..to.len()])),
+    })
+}
+
+fn rgba(img: &ImageData, a: &LumaData) -> Vec<u8> {
     let (w, h) = (img.width(), img.height());
     let mut out = vec![255; w as usize * h as usize * 4];
-    let px = out.as_chunks_mut::<4>().0;
-    match (img, alpha) {
-        (ImageData::Rgb(d), None) => {
-            px.iter_mut().zip(d.data.as_chunks::<3>().0).for_each(|(p, c)| *p = [c[0], c[1], c[2], 255]);
-            return out;
-        }
-        (ImageData::Luma(d), None) => {
-            px.iter_mut().zip(&d.data).for_each(|(p, c)| *p = [*c, *c, *c, 255]);
-            return out;
-        }
-        _ => {}
-    }
-    for (i, p) in px.iter_mut().enumerate() {
+    for (i, p) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let c = match img {
             ImageData::Rgb(d) => [d.data[i * 3], d.data[i * 3 + 1], d.data[i * 3 + 2]],
             ImageData::Luma(d) => [d.data[i]; 3],
         };
-        let a = alpha.map_or(255, |a| {
-            let (x, y) = (i as u64 % w as u64, i as u64 / w as u64);
-            a.data[((y * a.height as u64 / h as u64) * a.width as u64 + x * a.width as u64 / w as u64) as usize]
-        });
+        let (x, y) = (i as u64 % w as u64, i as u64 / w as u64);
+        let a = a.data[((y * a.height as u64 / h as u64) * a.width as u64 + x * a.width as u64 / w as u64) as usize];
         *p = [c[0], c[1], c[2], a];
     }
     out
@@ -1096,7 +1316,7 @@ impl<'a> Device<'a> for Art {
             let [scale, .., x, _] = (w.place.inverse() * last).as_coeffs();
             w.end = x + wide * scale;
         } else {
-            self.report.note("words kept as outlines (font not installed)");
+            self.outlined();
             self.draw(path, props.transform.determinant().abs().sqrt(), &props, mode);
         }
     }
@@ -1106,7 +1326,17 @@ impl<'a> Device<'a> for Art {
         let mut made = None;
         let place = |w: u32, h: u32, k: (f32, f32)| props.transform * Affine::scale_non_uniform(w as f64 * k.0 as f64, h as f64 * k.1 as f64);
         match &image {
-            Image::Raster(r) => r.with_rgba(|img, alpha| made = art::picture(img.width(), img.height(), &rgba(&img, alpha.as_ref()), place(img.width(), img.height(), img.scale_factors())), None),
+            Image::Raster(r) => r.with_rgba(
+                |img, alpha| {
+                    let (w, h) = (img.width(), img.height());
+                    let at = place(w, h, img.scale_factors());
+                    made = match alpha {
+                        None => plain(&img).map(|png| art::placed(png, at)),
+                        Some(a) => art::picture(w, h, &rgba(&img, &a), at),
+                    }
+                },
+                None,
+            ),
             Image::Stencil(s) => s.with_stencil(
                 |d, paint| {
                     let [r, g, b, a] = match paint {
@@ -1137,39 +1367,108 @@ impl<'a> Device<'a> for Art {
     }
 }
 
-/// Reads a PDF (or a PDF-compatible .ai) into a document, page by page.
-pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
-    crate::guarded(|| read(bytes))
+/// What becomes of a PDF's words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Words {
+    /// Text where a font here looks like the page's, else outlines: the page looks as it should.
+    #[default]
+    Alike,
+    /// Text, in the nearest font where there is none alike.
+    Text,
+    Curves,
 }
 
-fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
-    let file = Arc::new(bytes.to_vec());
-    let pdf = Pdf::new(file.clone()).map_err(|e| match e {
-        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => "the PDF is locked with a password".to_string(),
+/// What is wanted of a PDF, and how.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wanted {
+    pub words: Words,
+    /// Pages from 0; None: all.
+    pub pages: Option<Vec<usize>>,
+    pub password: String,
+}
+
+/// The pages that "1-3, 5, 8-" asks for, from 0, of `total`; None where that is no such list, or there are none of them.
+pub fn page_list(s: &str, total: usize) -> Option<Vec<usize>> {
+    let mut out = vec![];
+    for part in s.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once(['-', '\u{2013}']).unwrap_or((part, part));
+        let number = |s: &str, none: usize| if s.trim().is_empty() { Some(none) } else { s.trim().parse::<usize>().ok() };
+        let (a, b) = (number(a, 1)?, number(b, total)?);
+        if a == 0 || b < a {
+            return None;
+        }
+        out.extend((a..=b.min(total)).map(|p| p - 1));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The error of a file that opens with a password only.
+pub const LOCKED: &str = "the PDF is locked with a password";
+
+/// Reads a PDF (or a PDF-compatible .ai) into a document, page by page.
+pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    import_as(bytes, &Wanted::default())
+}
+
+pub fn import_as(bytes: &[u8], wanted: &Wanted) -> Result<(Document, Report), String> {
+    crate::guarded(|| read(bytes, wanted))
+}
+
+/// Whether a file is a PDF: Illustrator's are since version 9, whatever their names end with.
+pub fn is(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
+}
+
+/// How many pages a PDF has.
+pub fn pages(bytes: &[u8], password: &str) -> Result<usize, String> {
+    crate::guarded(|| Ok(open(Arc::new(bytes.to_vec()), password)?.pages().len()))
+}
+
+fn open(file: Arc<Vec<u8>>, password: &str) -> Result<Pdf, String> {
+    Pdf::new_with_password(file, password).map_err(|e| match e {
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => LOCKED.to_string(),
         LoadPdfError::Decryption(e) => format!("the PDF is locked: {e}"),
         LoadPdfError::Invalid => "not a readable PDF".to_string(),
-    })?;
+    })
+}
+
+fn read(bytes: &[u8], wanted: &Wanted) -> Result<(Document, Report), String> {
+    let file = Arc::new(bytes.to_vec());
+    let pdf = open(file.clone(), &wanted.password)?;
     let mut doc = Document::default();
     doc.pages.clear();
     doc.next_id = 1;
-    let spots = Arc::new(Spots { file, ..Default::default() });
+    let spots = Arc::new(Spots { file, password: wanted.password.clone(), ..Default::default() });
     let mut report = Report::default();
     // Several pages at a time. One read before an earlier page ruled out one of its fonts, or
     // before a page showed what one is, is read again: a file always reads the same.
-    let pages: Vec<_> = pdf.pages().iter().map(|p| (p, Mutex::new(None::<Read>))).collect();
+    let all = pdf.pages();
+    let pages: Vec<_> = match &wanted.pages {
+        None => all.iter().collect(),
+        Some(l) => l.iter().filter_map(|i| all.get(*i)).collect(),
+    };
+    if pages.is_empty() {
+        return Err(if all.is_empty() { "the PDF has no pages".into() } else { format!("the PDF has {} pages, none of those asked for", all.len()) });
+    }
+    let pages: Vec<_> = pages.into_iter().map(|p| (p, Mutex::new(None::<Read>))).collect();
     let first = Arc::new(Mutex::new(HashMap::new()));
     let proven = Arc::new(Mutex::new(HashSet::new()));
+    let (lacking, stand) = (Arc::new(Mutex::new(Lacking::new())), Arc::new(OnceLock::new()));
     for again in [false, true] {
+        if again {
+            let _ = stand.set(stand_ins(&lacking.lock().unwrap()));
+        }
         let next = AtomicUsize::new(0);
         let work = || {
             let cache = InterpreterCache::new();
-            let mut art = Art { spots: spots.clone(), ..Default::default() };
+            let mut art = Art { spots: spots.clone(), words: wanted.words, ..Default::default() };
             (art.faces.first, art.faces.proven) = (first.clone(), proven.clone());
+            (art.faces.lacking, art.faces.stand_ins) = (lacking.clone(), stand.clone());
             loop {
                 art.faces.page = next.fetch_add(1, Ordering::Relaxed);
                 let Some((page, done)) = pages.get(art.faces.page) else { break };
                 let mut done = done.lock().unwrap();
-                if !again || done.as_ref().is_some_and(|r| r.found.iter().any(|n| art.faces.ruled_out(n)) || !r.asked.is_disjoint(&proven.lock().unwrap())) {
+                if !again || done.as_ref().is_some_and(|r| r.lacks || r.found.iter().any(|n| art.faces.ruled_out(n) || stand.get().is_some_and(|s: &StandIns| s.fonts.contains_key(n))) || !r.asked.is_disjoint(&proven.lock().unwrap())) {
                     *done = Some(one_page(&pdf, page, &cache, &mut art));
                 }
             }
@@ -1195,9 +1494,6 @@ fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
         report.objects += l.shapes.len();
         art::number(&mut l.shapes, &mut doc.next_id);
     }
-    if doc.pages.is_empty() {
-        return Err("the PDF has no pages".into());
-    }
     Ok((doc, report))
 }
 
@@ -1207,6 +1503,7 @@ struct Read {
     skipped: BTreeMap<String, usize>,
     found: HashSet<String>,
     asked: HashSet<(String, bool, bool)>,
+    lacks: bool,
 }
 
 fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Page<'a>, cache: &InterpreterCache<'a>, art: &mut Art) -> Read {
@@ -1221,7 +1518,7 @@ fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Pag
     layer.shapes = std::mem::take(&mut art.out);
     art::join_pictures(&mut layer.shapes);
     let page = Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() };
-    Read { page, skipped: std::mem::take(&mut art.report.skipped), found: std::mem::take(&mut art.faces.found), asked: std::mem::take(&mut art.faces.asked) }
+    Read { page, skipped: std::mem::take(&mut art.report.skipped), found: std::mem::take(&mut art.faces.found), asked: std::mem::take(&mut art.faces.asked), lacks: std::mem::take(&mut art.faces.lacks) }
 }
 
 #[cfg(test)]
@@ -1299,6 +1596,64 @@ mod tests {
             let (want, got) = (was.layers[0].shapes[0].bbox(), shapes[0].bbox().union(shapes[1].bbox()));
             assert!((want.x0 - got.x0).abs() < 0.1 && (want.x1 - got.x1).abs() < 0.1 && (want.y1 - got.y1).abs() < 0.1, "{want:?} {got:?}");
         }
+        // Asked for as text, they are, in a heavy font without serifs, as long as they were: here on two of the pages, in that order.
+        let (back, _) = import_as(&bytes, &Wanted { words: Words::Text, pages: Some(vec![7, 2]), ..Default::default() }).unwrap();
+        let is: Vec<&Shape> = back.shapes().collect();
+        assert_eq!((back.pages.len(), is.len()), (2, 2));
+        for (s, n) in is.into_iter().zip([7, 2]) {
+            let Geometry::Text { text, spans, font, .. } = &s.geometry else { panic!("{:?}", s.geometry) };
+            assert!(text == "Seven words" && spans.iter().all(|s| s.bold && !s.italic) && !spans.is_empty() && !font.contains("Times"), "{font} {spans:?}");
+            let (want, got) = (doc.pages[n].layers[0].shapes[0].bbox(), s.bbox());
+            assert!((want.x0 - got.x0).abs() < 1.0 && (want.x1 - got.x1).abs() < 0.5 && (want.y1 - got.y1).abs() < 0.5, "{want:?} {got:?}");
+        }
+        assert!(import_as(&bytes, &Wanted { pages: Some(vec![20]), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn signs_under_wrong_codes_stay_shapes() {
+        let mut doc = curvexa_core::Document::new(300.0, 200.0);
+        let mut s = Shape::new(Geometry::Text { text: "Seven words".into(), font: "Arial".into(), size: 20.0, spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() }, Affine::translate((50.0, 40.0)));
+        (s.id, s.stroke, s.fill) = (1, None, Fill::Solid(Color::BLACK));
+        doc.pages[0].layers[0].shapes.push(s);
+        let mut pdf = lopdf::Document::load_mem(&crate::to_pdf_with(&doc, &crate::press::PressOptions { text_as_fonts: true, ..Default::default() })).unwrap();
+        let read = |pdf: &mut lopdf::Document, words| {
+            let mut bytes = vec![];
+            pdf.save_to(&mut bytes).unwrap();
+            let doc = import_as(&bytes, &Wanted { words, ..Default::default() }).unwrap().0;
+            let text = doc.shapes().filter_map(|s| if let Geometry::Text { text, .. } = &s.geometry { Some(text.as_str()) } else { None }).collect::<String>();
+            (text, doc.shapes().filter(|s| matches!(s.geometry, Geometry::Path(_))).count())
+        };
+        assert_eq!((read(&mut pdf, Words::Alike), read(&mut pdf, Words::Text)), (("Seven words".into(), 0), ("Seven words".into(), 0)));
+        // The w has the code of a cent sign.
+        let mut changed = 0;
+        for o in pdf.objects.values_mut() {
+            let Ok(s) = o.as_stream_mut() else { continue };
+            let Ok(t) = s.decompressed_content().map(|t| String::from_utf8_lossy(&t).into_owned()) else { continue };
+            if t.contains("beginbfchar") && t.contains("<0077>") {
+                s.dict.remove(b"Filter");
+                s.set_content(t.replace("<0077>", "<00A2>").into_bytes());
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 1);
+        for words in [Words::Alike, Words::Text] {
+            let (text, shapes) = read(&mut pdf, words);
+            assert!(!text.contains('\u{A2}') && shapes > 0, "{words:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn words_come_as_curves_when_asked_for() {
+        let pdf = crate::to_pdf_with(&curvexa_core::sample(), &crate::press::PressOptions { text_as_fonts: true, ..Default::default() });
+        let texts = |words| import_as(&pdf, &Wanted { words, ..Default::default() }).unwrap().0.shapes().filter(|s| matches!(s.geometry, Geometry::Text { .. })).count();
+        assert!(texts(Words::Alike) > 0 && texts(Words::Curves) == 0);
+    }
+
+    #[test]
+    fn page_lists() {
+        let list = |s| page_list(s, 9);
+        assert_eq!(list("1-3, 5; 8-"), Some(vec![0, 1, 2, 4, 7, 8]));
+        assert_eq!((list("-2"), list("9-4"), list("7,x"), list("0"), list(" , "), list("12")), (Some(vec![0, 1]), None, None, None, None, None));
     }
 
     #[test]

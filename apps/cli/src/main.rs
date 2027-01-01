@@ -2,6 +2,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use curvexa_core::{Document, sample};
+use curvexa_io::pdf_import::{self, Wanted, Words};
 use std::{fs, process::ExitCode};
 
 const USAGE: &str = "usage:
@@ -24,7 +25,9 @@ const USAGE: &str = "usage:
   curvexa-cli script <in.cvx|cdr|new> <script.rhai> <out.cvx|png|svg|pdf|cdr> [--select all]
                                                          run a script (\"new\": an empty A4 page); --select all starts with every object selected
   curvexa-cli trace <image> <out.cvx|svg|pdf|png> [--preset logo|lineart|detailed|clipart|low|high|technical|drawing] [--colours n] [--centreline] [--keep]
-                                                         trace a bitmap (PNG, JPEG, BMP, GIF, WebP, TIFF) into curves";
+                                                         trace a bitmap (PNG, JPEG, BMP, GIF, WebP, TIFF) into curves
+  of a PDF as input:  [--pdf-pages 1-3,5] [--pdf-password p] [--pdf-text alike|always|curves]
+                                                         alike: text where a font here looks like the page's, else outlines";
 
 /// Writes `doc` as the kind of file `out` ends with; one-page formats take `page` (from 1).
 fn export(doc: &Document, out: &str, page: usize, dpi: f64) -> Result<(), String> {
@@ -51,9 +54,29 @@ fn export(doc: &Document, out: &str, page: usize, dpi: f64) -> Result<(), String
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+/// Takes the options for reading a PDF out of `args`.
+fn wanted(args: &mut Vec<String>) -> Result<Wanted, String> {
+    let mut w = Wanted::default();
+    for name in ["--pdf-pages", "--pdf-text", "--pdf-password"] {
+        let Some(i) = args.iter().position(|a| a == name) else { continue };
+        let v = args.drain(i..(i + 2).min(args.len())).nth(1).ok_or(format!("{name} needs a value"))?;
+        match name {
+            "--pdf-pages" => w.pages = Some(pdf_import::page_list(&v, 100_000).ok_or("--pdf-pages is a list such as 1-3,5")?),
+            "--pdf-password" => w.password = v,
+            _ => w.words = match v.as_str() {
+                "always" => Words::Text,
+                "curves" => Words::Curves,
+                "alike" => Words::Alike,
+                _ => return Err("--pdf-text is alike, always or curves".into()),
+            },
+        }
+    }
+    Ok(w)
+}
+
+fn run(args: &[String], wanted: &Wanted) -> Result<(), String> {
     let load = |p: &str| -> Result<Document, String> {
-        let (doc, notes) = curvexa_io::load(std::path::Path::new(p))?;
+        let (doc, notes) = curvexa_io::load_as(std::path::Path::new(p), wanted)?;
         for n in notes {
             eprintln!("{n}");
         }
@@ -297,7 +320,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 let out = std::path::Path::new(out_dir).join(format!("{}.{ext}", p.file_stem().unwrap_or_default().to_string_lossy()));
                 let mut a = vec!["render".to_string(), p.to_string_lossy().into_owned(), out.to_string_lossy().into_owned()];
                 a.extend(rest.iter().map(|s| s.to_string()));
-                match run(&a) {
+                match run(&a, wanted) {
                     Ok(()) => done += 1,
                     Err(e) => {
                         failed += 1;
@@ -334,8 +357,8 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    match wanted(&mut args).and_then(|w| run(&args, &w)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
