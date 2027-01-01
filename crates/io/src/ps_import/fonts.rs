@@ -550,7 +550,7 @@ impl Ps {
 
     fn by_procedure(&mut self, font: &Rc<Dict>, name: u32, code: u8, to: Affine) -> R<Letter> {
         let mut fresh = G::default();
-        fresh.ctm = to;
+        (fresh.ctm, fresh.font, fresh.root) = (to, Some(font.clone()), self.g.font.clone());
         let g = std::mem::replace(&mut self.g, fresh);
         let before = self.out.letter.replace(Letter::default());
         let r = self.run_letter(font, name, code);
@@ -578,7 +578,7 @@ impl Ps {
                 if to == To::Page {
                     let mut now = self.g.clone();
                     now.ctm = m * base;
-                    now.font = Some(font.clone());
+                    now.root = now.font.replace(font.clone());
                     let before = std::mem::replace(&mut self.g, now);
                     self.new_path();
                     let r = self.run_letter(&font, from.3, code);
@@ -817,12 +817,12 @@ pub(super) const FONTS: &[(&str, F)] = &[
         }
         let f = p.dict()?;
         let d = p.scaled(&f, m)?;
-        p.g.font = Some(d);
+        (p.g.font, p.g.root) = (Some(d), None);
         Ok(())
     }),
     ("setfont", |p| {
         let f = p.dict()?;
-        p.g.font = Some(f);
+        (p.g.font, p.g.root) = (Some(f), None);
         Ok(())
     }),
     ("currentfont", |p| {
@@ -831,7 +831,7 @@ pub(super) const FONTS: &[(&str, F)] = &[
         Ok(())
     }),
     ("rootfont", |p| {
-        let f = p.g.font.clone().unwrap_or_default();
+        let f = p.g.root.clone().or(p.g.font.clone()).unwrap_or_default();
         p.push(V::Dict(f));
         Ok(())
     }),

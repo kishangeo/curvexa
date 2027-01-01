@@ -77,6 +77,8 @@ pub(super) struct G {
     /// Lines go on from the path's last point, without a new start.
     going: bool,
     clip: Option<Rc<Clip>>,
+    /// Clips kept by `clipsave`.
+    clips: Vec<Option<Rc<Clip>>>,
     paint: Paint,
     width: f64,
     cap: i64,
@@ -84,12 +86,14 @@ pub(super) struct G {
     miter: f64,
     dash: (Vec<f64>, f64),
     pub font: Option<Rc<Dict>>,
+    /// The font the letter under way was shown in, when `font` is only a part of it.
+    pub root: Option<Rc<Dict>>,
 }
 
 impl Default for G {
     fn default() -> G {
         let paint = Paint { space: Rc::new(Space::Grey), said: V::Null.into(), v: vec![0.0], pattern: None };
-        G { ctm: Affine::scale(FINE), path: Default::default(), at: None, from: Point::ZERO, going: false, clip: None, paint, width: 1.0, cap: 0, join: 0, miter: 10.0, dash: (vec![], 0.0), font: None }
+        G { ctm: Affine::scale(FINE), path: Default::default(), at: None, from: Point::ZERO, going: false, clip: None, clips: vec![], paint, width: 1.0, cap: 0, join: 0, miter: 10.0, dash: (vec![], 0.0), font: None, root: None }
     }
 }
 
@@ -1478,6 +1482,23 @@ pub(super) const DRAWING: &[(&str, F)] = &[
     ("initclip", |p| {
         p.g.clip = None;
         Ok(())
+    }),
+    ("clipsave", |p| {
+        if p.g.clips.len() > 1000 {
+            return Err(E::Err("limitcheck"));
+        }
+        p.g.clips.push(p.g.clip.clone());
+        Ok(())
+    }),
+    ("cliprestore", |p| {
+        if let Some(c) = p.g.clips.pop() {
+            p.g.clip = c;
+        }
+        Ok(())
+    }),
+    ("execform", |p| {
+        let program = b"gsave dup /Matrix get concat dup /BBox get aload pop 2 index sub exch 3 index sub exch rectclip newpath dup /PaintProc get exec grestore";
+        p.exec(Obj { v: V::Str(Slice::new(program.to_vec())), x: true })
     }),
     ("erasepage", |_| Ok(())),
     ("shfill", Ps::shade),

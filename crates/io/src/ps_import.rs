@@ -243,6 +243,8 @@ struct Ps {
     /// What went wrong, and where.
     wrong: String,
     failing: bool,
+    /// The name an operator looked for last.
+    sought: Option<u32>,
     g: draw::G,
     gs: Vec<draw::G>,
     /// The drawing states there were at each save, the last of them, and the changes to dictionaries.
@@ -279,6 +281,7 @@ impl Ps {
             began: std::time::Instant::now(),
             seed: 1,
             wrong: String::new(),
+            sought: None,
             failing: false,
             g: Default::default(),
             gs: vec![],
@@ -291,14 +294,23 @@ impl Ps {
             let n = p.name(p.ops[i].0);
             p.system.put(Key::Name(n), Obj { v: V::Op(i), x: true });
         }
+        // Programs wrap what an error does in something of their own.
+        let (errors, same) = (Rc::new(Dict::default()), p.key("handleerror"));
+        let nothing = p.system.get(same).unwrap();
+        for n in ["handleerror", "configurationerror", "dictfull", "dictstackoverflow", "dictstackunderflow", "execstackoverflow", "interrupt", "invalidaccess", "invalidexit", "invalidfileaccess", "invalidfont", "invalidrestore", "ioerror", "limitcheck", "nocurrentpoint", "rangecheck", "stackoverflow", "stackunderflow", "syntaxerror", "timeout", "typecheck", "undefined", "undefinedfilename", "undefinedresource", "undefinedresult", "unmatchedmark", "unregistered", "VMerror"] {
+            let k = p.key(n);
+            errors.put(k, nothing.clone());
+        }
         // Fonts are a kind of resource; systems before that had them in a dictionary of their own.
-        let fonts = p.category("Font");
+        let (fonts, shared) = (p.category("Font"), Rc::new(Dict::default()));
         for (n, v) in [
             ("systemdict", V::Dict(p.system.clone())),
-            ("globaldict", V::Dict(Default::default())),
+            ("globaldict", V::Dict(shared.clone())),
+            ("shareddict", V::Dict(shared.clone())),
+            ("SharedFontDirectory", V::Dict(fonts.clone())),
             ("userdict", V::Dict(p.user.clone())),
             ("$error", V::Dict(p.errors.clone())),
-            ("errordict", V::Dict(Default::default())),
+            ("errordict", V::Dict(errors)),
             ("statusdict", V::Dict(Default::default())),
             ("FontDirectory", V::Dict(fonts.clone())),
             ("GlobalFontDirectory", V::Dict(fonts)),
@@ -325,7 +337,7 @@ impl Ps {
             let k = p.key(n);
             p.errors.put(k, v.into());
         }
-        p.dicts = vec![p.system.clone(), p.user.clone()];
+        p.dicts = vec![p.system.clone(), shared, p.user.clone()];
         p
     }
 
@@ -437,6 +449,7 @@ impl Ps {
     }
 
     fn as_key(&mut self, o: &Obj) -> R<Key> {
+        self.sought = if let V::Name(n) = o.v { Some(n) } else { None };
         Ok(match &o.v {
             V::Str(s) => Key::Name(self.name_of(&s.vec())),
             V::Name(n) => Key::Name(*n),
@@ -449,6 +462,15 @@ impl Ps {
             V::Op(i) => Key::Ptr(*i),
             _ => return Err(TYPE),
         })
+    }
+
+    /// Limits a program may ask for: as much as it likes.
+    fn plenty(&mut self, of: &[&str]) {
+        let d = Dict::default();
+        for n in of {
+            d.put(Key::Name(self.name(n)), V::Int(1_000_000).into());
+        }
+        self.push(V::Dict(Rc::new(d)));
     }
 
     fn from_key(&self, k: Key) -> Obj {
@@ -514,12 +536,15 @@ impl Ps {
 
     fn call(&mut self, i: usize) -> R {
         self.taken.clear();
-        self.failing = false;
+        (self.failing, self.sought) = (false, None);
         let r = self.ops[i].1(self);
         // (Not when it failed inside a procedure the operator ran.)
         if matches!(r, Err(E::Err(_))) && !self.failing {
             self.failing = true;
-            self.wrong = self.ops[i].0.to_string();
+            self.wrong = match self.sought {
+                Some(n) if matches!(r, Err(E::Err("undefined"))) => format!("{} (no {})", self.ops[i].0, self.names[n as usize]),
+                _ => self.ops[i].0.to_string(),
+            };
             while let Some(o) = self.taken.pop() {
                 self.stack.push(o);
             }
@@ -1353,6 +1378,8 @@ fn decode(how: &Filter, b: &[u8]) -> (Vec<u8>, usize) {
             let img = image::load_from_memory_with_format(&b[..used], image::ImageFormat::Jpeg);
             (img.map(|i| if i.color().has_color() { i.into_rgb8().into_raw() } else { i.into_luma8().into_raw() }).unwrap_or_default(), used)
         }
+        // No count and no end: all there is.
+        Filter::Sub(0, end) if end.is_empty() => (b.to_vec(), b.len()),
         Filter::Sub(n, end) if end.is_empty() => (b[..(*n).min(b.len())].to_vec(), (*n).min(b.len())),
         Filter::Sub(n, end) => {
             let mut at = 0;
@@ -1604,7 +1631,7 @@ const LANGUAGE: &[(&str, F)] = &[
         Ok(())
     }),
     ("end", |p| {
-        if p.dicts.len() <= 2 {
+        if p.dicts.len() <= 3 {
             return Err(E::Err("dictstackunderflow"));
         }
         p.dicts.pop();
@@ -1661,7 +1688,7 @@ const LANGUAGE: &[(&str, F)] = &[
         Ok(())
     }),
     ("cleardictstack", |p| {
-        p.dicts.truncate(2);
+        p.dicts.truncate(3);
         Ok(())
     }),
     ("dictstack", |p| {
@@ -2031,19 +2058,34 @@ const LANGUAGE: &[(&str, F)] = &[
     ("setuserparams", |p| p.dict().map(drop)),
     ("setsystemparams", |p| p.dict().map(drop)),
     ("setdevparams", |p| p.pop().and_then(|_| p.pop()).map(drop)),
-    ("currentuserparams", |p| {
+    ("currentdevparams", |p| {
+        p.pop()?;
         p.push(V::Dict(Default::default()));
+        Ok(())
+    }),
+    ("currentuserparams", |p| {
+        p.plenty(&["MaxFontItem", "MinFontCompress", "MaxUPathItem", "MaxFormItem", "MaxPatternItem", "MaxScreenItem", "MaxOpStack", "MaxDictStack", "MaxExecStack", "MaxLocalVM", "VMReclaim", "VMThreshold"]);
         Ok(())
     }),
     ("currentsystemparams", |p| {
-        p.push(V::Dict(Default::default()));
+        p.plenty(&["MaxFontCache", "MaxOutlineCache", "MaxUPathCache", "MaxFormCache", "MaxPatternCache", "MaxScreenStorage", "MaxDisplayList", "MaxSourceList", "MaxImageBuffer"]);
         Ok(())
     }),
+    ("currentobjectformat", |p| {
+        p.push(V::Int(0));
+        Ok(())
+    }),
+    ("setobjectformat", |p| p.pop().map(drop)),
+    ("setucacheparams", |p| p.marked().map(drop)),
+    ("deletefile", |p| p.str().map(drop)),
     // Said to PDF makers only.
     ("pdfmark", |p| p.marked().map(drop)),
     ("setdistillerparams", |p| p.dict().map(drop)),
     ("currentdistillerparams", |p| {
-        p.push(V::Dict(Default::default()));
+        // Illustrator asks how new it is; for an old one it leaves out what only makers of PDF files want.
+        let (d, k) = (Dict::default(), p.name("CoreDistVersion"));
+        d.put(Key::Name(k), V::Int(4000).into());
+        p.push(V::Dict(Rc::new(d)));
         Ok(())
     }),
 ];
@@ -2142,6 +2184,24 @@ showpage
             let green = |x: f64, y: f64| px.px((x / 100.0 * px.w as f64) as u32, (y / 40.0 * px.h as f64) as u32) == [0, 255, 0, 255];
             assert!(green(10.0, 30.0) && !green(90.0, 5.0));
         }
+        // What Illustrator's own programs count on; each has to work for the box to be drawn.
+        let asks = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n\
+            currentdistillerparams /CoreDistVersion get 5000 lt currentsystemparams /MaxPatternCache get 0 gt and errordict /handleerror get pop SharedFontDirectory pop\n\
+            globaldict begin /kept 7 def end kept 7 eq and { clipsave 0 0 1 1 rectclip cliprestore (10 20 30 40 rectfill) 0 () /SubFileDecode filter cvx exec } if showpage";
+        let (doc, _) = super::import(asks.as_bytes()).unwrap();
+        let b = doc.shapes().next().unwrap().bbox();
+        assert!((b.x0 - 10.0).abs() < 0.1 && (b.width() - 30.0).abs() < 0.1 && (b.height() - 40.0).abs() < 0.1, "{b:?}");
+        // A letter drawn by a program that asks the whole font how wide it is; a form.
+        let whole = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 200\n\
+            /P << /FontType 3 /FontMatrix [.001 0 0 .001 0 0] /FontBBox [0 0 1000 1000] /Encoding 256 array 0 1 255 { 1 index exch /.notdef put } for\n\
+            /BuildChar { pop pop 1000 0 0 0 1000 1000 setcachedevice 0 0 rootfont /Wide get 500 rectfill } >> definefont pop\n\
+            /W << /FontType 0 /FMapType 2 /Wide 800 /FontMatrix matrix /Encoding [0] /FDepVector [/P findfont] >> definefont 100 scalefont setfont 10 50 moveto <0041> show\n\
+            << /FormType 1 /BBox [0 0 30 30] /Matrix [1 0 0 1 150 0] /PaintProc { pop 5 5 20 20 rectfill } >> execform showpage";
+        let (doc, _) = super::import(whole.as_bytes()).unwrap();
+        for (x, wide) in [(10.0, 80.0), (155.0, 20.0)] {
+            assert!(doc.shapes().map(|s| s.bbox()).any(|b| (b.x0 - x).abs() < 0.1 && (b.width() - wide).abs() < 0.1), "{x}: {:?}", doc.shapes().map(|s| s.bbox()).collect::<Vec<_>>());
+        }
+        assert_eq!(super::import(b"%!PS\n1 dict /Sought get showpage").unwrap_err(), "the PostScript program does not run: undefined in get (no Sought)");
         assert!(super::import(b"%!PS\n1 0 div showpage").is_err() && super::import(b"no such thing").is_err());
         // Damaged files take more and more: they end.
         for body in ["{ 60000 array } loop", "{ 1 } loop", "{ save } loop"] {
