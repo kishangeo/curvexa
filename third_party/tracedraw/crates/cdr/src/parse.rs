@@ -5225,7 +5225,6 @@ impl<'a> Ctx<'a> {
                 )),
             }
         }
-        let style_merges = self.v >= 16 && record_merge != tracedraw_core::live::MergeMode::Normal;
         let mut mask =
             v11_mask.or_else(|| style_transparency.and_then(text::object_transparency_mask));
         // A pattern transparency in the style string (a fill type other
@@ -5454,7 +5453,10 @@ impl<'a> Ctx<'a> {
                     target,
                 });
         } else if record_merge != tracedraw_core::live::MergeMode::Normal
-            && (shape.opacity < 1.0 || style_merges)
+            // Curvexa's patch: a version 13 to 15 record at 0 percent merges
+            // too (an Allende phase diagram: a grey pad at Subtract, whose
+            // preview shows the curves through it).
+            && (self.v >= 16 || lens.is_none())
         {
             // A uniform transparency that does not merge as Normal: a
             // mask of one grey, whose lightness is the opacity.
@@ -15911,11 +15913,18 @@ pub(crate) mod tests {
             }] => assert!((v - 0.5).abs() < 1e-6, "{v}"),
             other => panic!("{other:?}"),
         }
+        // 0 %, merge code 8: nothing see-through, but still merged.
+        let (s, _) = doc_of(record(0.0, 8));
+        assert!(
+            matches!(s.effects.as_slice(), [Effect::Transparency { merge: MergeMode::Subtract, .. }]),
+            "{:?}",
+            s.effects
+        );
         // A code not known yet: Normal, named in a warning.
-        let (s, rep) = doc_of(record(50.0, 6));
+        let (s, rep) = doc_of(record(50.0, 5));
         assert!((s.opacity - 0.5).abs() < 1e-9, "{}", s.opacity);
         assert!(
-            rep.warnings.iter().any(|w| w.contains("merge mode 6")),
+            rep.warnings.iter().any(|w| w.contains("merge mode 5")),
             "{:?}",
             rep.warnings
         );

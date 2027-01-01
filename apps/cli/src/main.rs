@@ -6,7 +6,7 @@ use std::{fs, process::ExitCode};
 
 const USAGE: &str = "usage:
   curvexa-cli sample <out.cvx>                         write a demo document
-  curvexa-cli render <in> <out.png|svg|pdf|eps|ps|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page] [--text]   (--text: SVG text stays text)
+  curvexa-cli render <in> <out.png|svg|pdf|eps|ps|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page|all] [--text]   (--text: SVG text stays text; all: a file for every page)
   curvexa-cli convert <folder> <out-folder> <png|svg|pdf|...> [dpi]   every drawing in a folder (page 1 for one-page formats)
                                                          export (PDF, PS, AI and CDR all pages; the rest one page). Inputs: .cvx, .cdr, .cmx, .dxf, .svg, .emf, .wmf, .psd, .vsdx, .cgm, .pdf, .ai, .eps, .ps
   curvexa-cli info <in.cvx|cdr>                          list pages, layers and shapes
@@ -26,6 +26,31 @@ const USAGE: &str = "usage:
   curvexa-cli trace <image> <out.cvx|svg|pdf|png> [--preset logo|lineart|detailed|clipart|low|high|technical|drawing] [--colours n] [--centreline] [--keep]
                                                          trace a bitmap (PNG, JPEG, BMP, GIF, WebP, TIFF) into curves";
 
+/// Writes `doc` as the kind of file `out` ends with; one-page formats take `page` (from 1).
+fn export(doc: &Document, out: &str, page: usize, dpi: f64) -> Result<(), String> {
+    let ext = out.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => curvexa_render::render_page(doc, page - 1, dpi)?.save_png(out).map_err(|e| e.to_string()),
+        "svg" => fs::write(out, curvexa_io::to_svg(doc, page - 1)?).map_err(|e| e.to_string()),
+        "pdf" => fs::write(out, curvexa_io::to_pdf(doc)).map_err(|e| e.to_string()),
+        // Illustrator opens PDF-compatible .ai files.
+        "ai" => fs::write(out, curvexa_io::to_pdf(doc)).map_err(|e| e.to_string()),
+        "ps" => fs::write(out, curvexa_io::ps::to_ps(doc, "Curvexa")).map_err(|e| e.to_string()),
+        "eps" => fs::write(out, curvexa_io::ps::to_eps(doc, page - 1, "Curvexa")?).map_err(|e| e.to_string()),
+        "dxf" => fs::write(out, curvexa_io::dxf::to_dxf(doc, page - 1, curvexa_io::dxf::DEFAULT_VERSION)?).map_err(|e| e.to_string()),
+        "plt" | "hpgl" => fs::write(out, curvexa_io::hpgl::to_hpgl(doc, page - 1)?).map_err(|e| e.to_string()),
+        "cdr" => fs::write(out, curvexa_io::cdr_write::export(doc, curvexa_io::cdr_write::DEFAULT_VERSION).0).map_err(|e| e.to_string()),
+        "cmx" => {
+            let (bytes, report) = curvexa_io::cmx_write::export(doc);
+            eprintln!("{}", report.summary());
+            fs::write(out, bytes).map_err(|e| e.to_string())
+        }
+        "obj" => fs::write(out, curvexa_core::revolve::to_obj(&doc.pages[page - 1]).ok_or("this page has no 3D objects (revolves or extrusions)")?).map_err(|e| e.to_string()),
+        "cvx" | "odraw" => fs::write(out, curvexa_io::save_cvx(doc)).map_err(|e| e.to_string()),
+        _ => Err(format!("unknown output type {ext:?}")),
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let load = |p: &str| -> Result<Document, String> {
         let (doc, notes) = curvexa_io::load(std::path::Path::new(p))?;
@@ -42,32 +67,16 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         ["render", input, out, ref rest @ ..] if rest.len() <= 2 => {
             let dpi: f64 = rest.first().map_or(Ok(96.0), |s| s.parse()).map_err(|_| "dpi must be a number")?;
-            let page: usize = rest.get(1).map_or(Ok(1), |s| s.parse()).map_err(|_| "page must be a number")?;
             let doc = load(input)?;
+            if rest.get(1) == Some(&"all") {
+                let (name, ext) = out.rsplit_once('.').ok_or("the output needs an ending")?;
+                return (1..=doc.pages.len()).try_for_each(|n| export(&doc, &format!("{name}-{n}.{ext}"), n, dpi));
+            }
+            let page: usize = rest.get(1).map_or(Ok(1), |s| s.parse()).map_err(|_| "page must be a number, or all")?;
             if page == 0 || page > doc.pages.len() {
                 return Err(format!("page {page} out of range (document has {})", doc.pages.len()));
             }
-            let ext = out.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-            match ext.as_str() {
-                "png" => curvexa_render::render_page(&doc, page - 1, dpi)?.save_png(out).map_err(|e| e.to_string()),
-                "svg" => fs::write(out, curvexa_io::to_svg(&doc, page - 1)?).map_err(|e| e.to_string()),
-                "pdf" => fs::write(out, curvexa_io::to_pdf(&doc)).map_err(|e| e.to_string()),
-                // Illustrator opens PDF-compatible .ai files.
-                "ai" => fs::write(out, curvexa_io::to_pdf(&doc)).map_err(|e| e.to_string()),
-                "ps" => fs::write(out, curvexa_io::ps::to_ps(&doc, "Curvexa")).map_err(|e| e.to_string()),
-                "eps" => fs::write(out, curvexa_io::ps::to_eps(&doc, page - 1, "Curvexa")?).map_err(|e| e.to_string()),
-                "dxf" => fs::write(out, curvexa_io::dxf::to_dxf(&doc, page - 1, curvexa_io::dxf::DEFAULT_VERSION)?).map_err(|e| e.to_string()),
-                "plt" | "hpgl" => fs::write(out, curvexa_io::hpgl::to_hpgl(&doc, page - 1)?).map_err(|e| e.to_string()),
-                "cdr" => fs::write(out, curvexa_io::cdr_write::export(&doc, curvexa_io::cdr_write::DEFAULT_VERSION).0).map_err(|e| e.to_string()),
-                "cmx" => {
-                    let (bytes, report) = curvexa_io::cmx_write::export(&doc);
-                    eprintln!("{}", report.summary());
-                    fs::write(out, bytes).map_err(|e| e.to_string())
-                }
-                "obj" => fs::write(out, curvexa_core::revolve::to_obj(&doc.pages[page - 1]).ok_or("this page has no 3D objects (revolves or extrusions)")?).map_err(|e| e.to_string()),
-                "cvx" | "odraw" => fs::write(out, curvexa_io::save_cvx(&doc)).map_err(|e| e.to_string()),
-                _ => Err(format!("unknown output type {ext:?}")),
-            }
+            export(&doc, out, page, dpi)
         }
         ["press", input, out, ref rest @ ..] => {
             let doc = load(input)?;
