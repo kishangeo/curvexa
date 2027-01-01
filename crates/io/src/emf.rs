@@ -1235,6 +1235,15 @@ fn dib_palette_len(h: &[u8]) -> usize {
     masks + if used > 0 { used } else if bpp <= 8 { 1 << bpp } else { 0 }
 }
 
+/// A bitmap as the clipboard holds it (header, palette, rows) as a BMP file.
+pub fn bmp(dib: &[u8]) -> Vec<u8> {
+    let head = if dib.len() < 40 { 0 } else { Reader { b: dib }.u32(0) as usize + 4 * dib_palette_len(dib) };
+    let mut f = b"BM".to_vec();
+    [dib.len() as u32 + 14, 0, head as u32 + 14].iter().for_each(|v| f.extend(v.to_le_bytes()));
+    f.extend(dib);
+    f
+}
+
 /// Decodes an uncompressed DIB (1, 4, 8, 16, 24 or 32 bits a pixel) to
 /// straight RGBA, top row first.
 // Limitation: RLE-compressed bitmaps are skipped.

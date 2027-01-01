@@ -7,7 +7,7 @@ use std::{fs, process::ExitCode};
 
 const USAGE: &str = "usage:
   curvexa-cli sample <out.cvx>                         write a demo document
-  curvexa-cli render <in> <out.png|svg|pdf|eps|ps|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page|all] [--text]   (--text: SVG text stays text; all: a file for every page)
+  curvexa-cli render <in> <out.png|svg|pdf|eps|ps|emf|dxf|plt|ai|cdr|cmx|obj|cvx> [dpi] [page|all] [--text]   (--text: SVG text stays text; all: a file for every page)
   curvexa-cli convert <folder> <out-folder> <png|svg|pdf|...> [dpi]   every drawing in a folder (page 1 for one-page formats)
                                                          export (PDF, PS, AI and CDR all pages; the rest one page). Inputs: .cvx, .cdr, .cmx, .dxf, .svg, .emf, .wmf, .psd, .vsdx, .cgm, .pdf, .ai, .eps, .ps
   curvexa-cli info <in.cvx|cdr>                          list pages, layers and shapes
@@ -40,6 +40,7 @@ fn export(doc: &Document, out: &str, page: usize, dpi: f64) -> Result<(), String
         "ai" => fs::write(out, curvexa_io::to_pdf(doc)).map_err(|e| e.to_string()),
         "ps" => fs::write(out, curvexa_io::ps::to_ps(doc, "Curvexa")).map_err(|e| e.to_string()),
         "eps" => fs::write(out, curvexa_io::ps::to_eps(doc, page - 1, "Curvexa")?).map_err(|e| e.to_string()),
+        "emf" => fs::write(out, curvexa_io::emf_write::to_emf(doc, page - 1, 300.0)?).map_err(|e| e.to_string()),
         "dxf" => fs::write(out, curvexa_io::dxf::to_dxf(doc, page - 1, curvexa_io::dxf::DEFAULT_VERSION)?).map_err(|e| e.to_string()),
         "plt" | "hpgl" => fs::write(out, curvexa_io::hpgl::to_hpgl(doc, page - 1)?).map_err(|e| e.to_string()),
         "cdr" => fs::write(out, curvexa_io::cdr_write::export(doc, curvexa_io::cdr_write::DEFAULT_VERSION).0).map_err(|e| e.to_string()),

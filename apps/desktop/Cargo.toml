@@ -24,7 +24,7 @@ embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
 # Windows' own spell checker (Text > Spell Check), so no dictionaries are shipped.
-windows = { version = "0.62", features = ["Win32_Globalization", "Win32_System_Com", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Services_Store", "Foundation", "Foundation_Collections", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_Globalization", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Services_Store", "Foundation", "Foundation_Collections", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Files opened from Finder, Quit, and the Mac's own spell checker (all already used by eframe).

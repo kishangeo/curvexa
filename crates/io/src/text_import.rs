@@ -1,7 +1,9 @@
 //! Text file import: plain text (UTF-8 or UTF-16 with a byte-order mark,
-//! else Windows-1252) and RTF (the text, paragraphs and tabs; formatting is
-//! left behind).
+//! else Windows-1252), RTF and Word (the text, paragraphs and tabs, and what is bold, italic,
+//! raised or lowered; fonts, sizes and colours are left behind).
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
+
+use curvexa_core::text::{Script, TextSpan};
 
 /// The text of a .txt file.
 pub fn plain(bytes: &[u8]) -> String {
@@ -28,28 +30,58 @@ fn cp1252(b: u8) -> char {
     if (0x80..0xA0).contains(&b) { char::from_u32(HI[(b - 0x80) as usize] as u32).unwrap_or('?') } else { b as char }
 }
 
-/// The text of an RTF document.
-/// The text of a Word document (.docx): paragraphs on lines, tabs and line breaks kept.
-pub fn docx(bytes: &[u8]) -> Result<String, String> {
+/// Adds `t` in the style of `like`.
+fn add(out: &mut Vec<TextSpan>, like: &TextSpan, t: &str) {
+    match out.last_mut() {
+        Some(l) if (l.bold, l.italic, l.script) == (like.bold, like.italic, like.script) => l.text.push_str(t),
+        _ => out.push(TextSpan { text: t.into(), ..like.clone() }),
+    }
+}
+
+/// Without the blanks at the end.
+fn trimmed(mut out: Vec<TextSpan>) -> Vec<TextSpan> {
+    while let Some(l) = out.last_mut() {
+        l.text.truncate(l.text.trim_end().len());
+        if !l.text.is_empty() {
+            break;
+        }
+        out.pop();
+    }
+    out
+}
+
+/// The text of a Word document (.docx): paragraphs on lines, tabs and line breaks kept, and
+/// what is bold, italic, raised or lowered.
+pub fn docx(bytes: &[u8]) -> Result<Vec<TextSpan>, String> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a Word document: {e}"))?;
     let mut xml = String::new();
     zip.by_name("word/document.xml").map_err(|e| format!("not a Word document: {e}"))?.read_to_string(&mut xml).map_err(|e| e.to_string())?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
-    let mut out: Vec<String> = vec![];
-    for p in doc.descendants().filter(|n| n.tag_name().name() == "p") {
-        let mut line = String::new();
-        for n in p.descendants() {
-            match n.tag_name().name() {
-                "t" => line.push_str(n.text().unwrap_or("")),
-                "tab" if n.parent().is_some_and(|r| r.tag_name().name() == "r") => line.push('\t'),
-                "br" | "cr" => line.push('\n'),
-                _ => {}
-            }
+    let mut out = vec![];
+    for (i, p) in doc.descendants().filter(|n| n.tag_name().name() == "p").enumerate() {
+        if i > 0 {
+            let last = out.last().cloned().unwrap_or_default();
+            add(&mut out, &last, "\n");
         }
-        out.push(line);
+        for n in p.descendants() {
+            let t = match n.tag_name().name() {
+                "t" => n.text().unwrap_or(""),
+                "tab" if n.parent().is_some_and(|r| r.tag_name().name() == "r") => "\t",
+                "br" | "cr" => "\n",
+                _ => continue,
+            };
+            let set = |name: &str| n.parent()?.children().find(|c| c.tag_name().name() == "rPr")?.children().find(|c| c.tag_name().name() == name).map(|c| c.attributes().find(|a| a.name() == "val").map_or("1", |a| a.value()));
+            let on = |name: &str| set(name).is_some_and(|v| !matches!(v, "0" | "false" | "off"));
+            let script = match set("vertAlign") {
+                Some("superscript") => Script::Super,
+                Some("subscript") => Script::Sub,
+                _ => Script::Normal,
+            };
+            add(&mut out, &TextSpan { bold: on("b"), italic: on("i"), script, ..Default::default() }, t);
+        }
     }
-    Ok(out.join("\n").trim_end().to_string())
+    Ok(trimmed(out))
 }
 
 /// The first worksheet of an Excel workbook (.xlsx) as rows of cell text
@@ -99,12 +131,16 @@ pub fn xlsx_cells(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     }
     Ok(rows)
 }
-pub fn rtf(src: &str) -> Result<String, String> {
+
+/// The text of an RTF document, and what of it is bold, italic, raised or lowered.
+pub fn rtf(src: &str) -> Result<Vec<TextSpan>, String> {
     if !src.trim_start().starts_with("{\\rtf") {
         return Err("not an RTF file".into());
     }
     let b: Vec<char> = src.chars().collect();
-    let mut out = String::new();
+    let mut out = vec![];
+    // The style now, and those of the groups round it.
+    let (mut now, mut outer) = (TextSpan::default(), vec![]);
     // Groups whose text is not shown (font tables, pictures, ...): skip by depth.
     let mut depth = 0i32;
     let mut skip_from: Option<i32> = None;
@@ -116,6 +152,7 @@ pub fn rtf(src: &str) -> Result<String, String> {
         match c {
             '{' => {
                 depth += 1;
+                outer.push(now.clone());
                 i += 1;
             }
             '}' => {
@@ -123,6 +160,7 @@ pub fn rtf(src: &str) -> Result<String, String> {
                     skip_from = None;
                 }
                 depth -= 1;
+                now = outer.pop().unwrap_or_default();
                 i += 1;
             }
             '\\' => {
@@ -150,20 +188,25 @@ pub fn rtf(src: &str) -> Result<String, String> {
                     }
                     match word.as_str() {
                         "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "header" | "footer" | "footnote" | "object" | "listtable" | "listoverridetable" | "themedata" | "colorschememapping" | "datastore" | "latentstyles" | "generator" | "rsidtbl" | "xmlnstbl" => skip_from = Some(depth),
-                        "par" | "line" | "sect" | "page" => out.push('\n'),
-                        "tab" => out.push('\t'),
-                        "emdash" => out.push('—'),
-                        "endash" => out.push('–'),
-                        "bullet" => out.push('•'),
-                        "lquote" => out.push('‘'),
-                        "rquote" => out.push('’'),
-                        "ldblquote" => out.push('“'),
-                        "rdblquote" => out.push('”'),
+                        "par" | "line" | "sect" | "page" => add(&mut out, &now, "\n"),
+                        "tab" => add(&mut out, &now, "\t"),
+                        "emdash" => add(&mut out, &now, "—"),
+                        "endash" => add(&mut out, &now, "–"),
+                        "bullet" => add(&mut out, &now, "•"),
+                        "lquote" => add(&mut out, &now, "‘"),
+                        "rquote" => add(&mut out, &now, "’"),
+                        "ldblquote" => add(&mut out, &now, "“"),
+                        "rdblquote" => add(&mut out, &now, "”"),
+                        "b" => now.bold = arg != Some(0),
+                        "i" => now.italic = arg != Some(0),
+                        "super" | "sub" if arg != Some(0) => now.script = if word == "sub" { Script::Sub } else { Script::Super },
+                        "super" | "sub" | "nosupersub" => now.script = Script::Normal,
+                        "plain" => now = TextSpan::default(),
                         "uc" => uc_skip = arg.unwrap_or(1).max(0) as usize,
                         "u" => {
                             let v = arg.unwrap_or(0);
                             let code = if v < 0 { (v + 65536) as u32 } else { v as u32 };
-                            out.extend(char::from_u32(code));
+                            char::from_u32(code).iter().for_each(|c| add(&mut out, &now, c.encode_utf8(&mut [0; 4])));
                             pending_skip = uc_skip;
                         }
                         _ => {}
@@ -176,7 +219,7 @@ pub fn rtf(src: &str) -> Result<String, String> {
                         if pending_skip > 0 {
                             pending_skip -= 1;
                         } else if let Ok(v) = u8::from_str_radix(&hex, 16) {
-                            out.push(cp1252(v));
+                            add(&mut out, &now, cp1252(v).encode_utf8(&mut [0; 4]));
                         }
                     }
                 } else if n == '*' {
@@ -185,9 +228,9 @@ pub fn rtf(src: &str) -> Result<String, String> {
                     i += 1;
                 } else {
                     if skip_from.is_none() && matches!(n, '\\' | '{' | '}') {
-                        out.push(n);
+                        add(&mut out, &now, n.encode_utf8(&mut [0; 4]));
                     } else if skip_from.is_none() && n == '~' {
-                        out.push('\u{A0}');
+                        add(&mut out, &now, "\u{A0}");
                     }
                     i += 1;
                 }
@@ -198,19 +241,20 @@ pub fn rtf(src: &str) -> Result<String, String> {
                     if pending_skip > 0 {
                         pending_skip -= 1;
                     } else {
-                        out.push(c);
+                        add(&mut out, &now, c.encode_utf8(&mut [0; 4]));
                     }
                 }
                 i += 1;
             }
         }
     }
-    Ok(out.trim_end().to_string())
+    Ok(trimmed(out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use curvexa_core::text;
 
     #[test]
     fn plain_text_encodings() {
@@ -223,8 +267,11 @@ mod tests {
     #[test]
     fn rtf_text() {
         let src = r"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}\f0\fs24 Fusion \b crust\b0\par Olivine\tab Pyroxene \'e9t\'e9 \u8212? end\par{\*\generator Word}}";
-        assert_eq!(rtf(src).unwrap(), "Fusion crust\nOlivine\tPyroxene été — end");
+        assert_eq!(text::plain(&rtf(src).unwrap()), "Fusion crust\nOlivine\tPyroxene été — end");
         assert!(rtf("plain").is_err());
+        let styled: Vec<(String, bool, Script)> = rtf(r"{\rtf1 SiO{\sub 2} and cm{\super \u8722?1}{\b  vein}\par}").unwrap().into_iter().map(|s| (s.text, s.bold, s.script)).collect();
+        let n = Script::Normal;
+        assert_eq!(styled, [("SiO".into(), false, n), ("2".into(), false, Script::Sub), (" and cm".into(), false, n), ("−1".into(), false, Script::Super), (" vein".into(), true, n)]);
     }
 
     #[test]
@@ -233,9 +280,11 @@ mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         let mut z = zip::ZipWriter::new(&mut buf);
         z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
-        z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:tab/><w:t xml:space="preserve"> world</w:t></w:r></w:p><w:p><w:r><w:t>Line two</w:t><w:br/><w:t>after break</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+        z.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:b/><w:vertAlign w:val="subscript"/></w:rPr><w:t>Hello</w:t></w:r><w:r><w:tab/><w:t xml:space="preserve"> world</w:t></w:r></w:p><w:p><w:r><w:t>Line two</w:t><w:br/><w:t>after break</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
         z.finish().unwrap();
-        assert_eq!(docx(buf.get_ref()).unwrap(), "Hello\t world\nLine two\nafter break");
+        let d = docx(buf.get_ref()).unwrap();
+        assert_eq!(text::plain(&d), "Hello\t world\nLine two\nafter break");
+        assert!(d.len() == 2 && d[0].bold && d[0].script == Script::Sub && !d[1].bold);
     }
 
     #[test]

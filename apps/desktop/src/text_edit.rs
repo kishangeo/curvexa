@@ -335,7 +335,7 @@ impl App {
                     self.replace_chars(r, &s);
                     self.quick_correct_after(&s);
                 }
-                Event::Paste(s) => self.replace_chars(r, &s.replace("\r\n", "\n")),
+                Event::Paste(s) if !s.is_empty() => self.replace_chars(r, &s.replace("\r\n", "\n")),
                 Event::Copy | Event::Cut => {
                     if let Some(sel) = self.selected_runs() {
                         ctx.copy_text(text::plain(&sel));

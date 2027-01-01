@@ -26,13 +26,14 @@ enum Kind {
 use Kind::{Page, Pages, Picture};
 
 /// The formats: (ending, name, kind), the usual ones first.
-const FORMATS: [(&str, &str, Kind); 19] = [
+const FORMATS: [(&str, &str, Kind); 20] = [
     ("pdf", "PDF document", Pages),
     ("jpg", "JPEG picture", Picture),
     ("png", "PNG picture", Picture),
     ("tif", "TIFF picture", Picture),
     ("svg", "SVG drawing", Page),
     ("eps", "EPS (Encapsulated PostScript)", Page),
+    ("emf", "EMF for Word and PowerPoint", Page),
     ("ai", "Adobe Illustrator (PDF-compatible)", Pages),
     ("cdr", "CDR drawing", Pages),
     ("cmx", "CMX exchange", Pages),
@@ -233,6 +234,7 @@ fn make(doc: &Document, page: usize, o: &Options, title: &str) -> Result<(Vec<u8
     match o.format.as_str() {
         "svg" => plain(curvexa_io::to_svg_with(doc, page, o.svg_text)?.into_bytes()),
         "eps" => plain(ps::to_eps_at(doc, page, title, o.flat_dpi)?.into_bytes()),
+        "emf" => plain(curvexa_io::emf_write::to_emf(doc, page, o.flat_dpi)?),
         "ps" => plain(ps::to_ps_at(doc, title, o.flat_dpi).into_bytes()),
         "dxf" => plain(dxf::to_dxf(doc, page, dxf::VERSIONS.get(o.dxf).map_or(dxf::DEFAULT_VERSION, |v| v.1))?),
         "obj" => plain(doc.pages.get(page).and_then(curvexa_core::revolve::to_obj).ok_or("there are no 3D objects (revolves or extrusions) in it")?.into_bytes()),
@@ -258,6 +260,12 @@ pub fn convert(doc: &Document, page: usize, ext: &str, dpi: f64, title: &str) ->
     let mut o = Options { format: ext.into(), dpi, ..Default::default() };
     o.tidy();
     make(doc, page, &o, title).map(|r| r.0)
+}
+
+/// The first page as a PNG with a clear background (the clipboard).
+#[cfg(windows)]
+pub fn clear_png(doc: &Document, dpi: f64) -> Result<Vec<u8>, String> {
+    picture(doc, 0, &Options { format: "png".into(), dpi, transparent: true, ..Default::default() }).map(|p| p.1)
 }
 
 /// Whether files of this format hold one page only.
@@ -749,11 +757,11 @@ fn options_ui(ui: &mut egui::Ui, o: &mut Options, size: Option<(f64, f64)>, prin
                 });
             }
         }
-        "eps" | "ps" => {
+        "eps" | "ps" | "emf" => {
             bitmaps(ui, &mut o.max_dpi);
             ui.horizontal(|ui| {
                 ui.label("See-through parts as pictures of");
-                dpi_box(ui, &mut o.flat_dpi, 72.0).on_hover_text("PostScript has no transparency: such parts go in as pictures, already mixed with what is beneath");
+                dpi_box(ui, &mut o.flat_dpi, 72.0).on_hover_text("This format has no transparency: such parts go in as pictures, already mixed with what is beneath");
             });
         }
         "cdr" => {

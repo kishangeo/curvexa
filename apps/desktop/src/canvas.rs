@@ -1602,7 +1602,7 @@ impl App {
             self.copy();
         }
         if item(ui, true, &*crate::ui_style::keys("Paste          Ctrl+V")) {
-            self.paste();
+            self.paste_from_menu(ui.ctx());
         }
         if item(ui, has, &*crate::ui_style::keys("Duplicate      Ctrl+D")) {
             self.duplicate();

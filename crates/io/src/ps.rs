@@ -84,10 +84,10 @@ fn function(out: &mut String, stops: &[(f64, Color)], cmyk: bool) {
 /// See-through parts of the page are turned into pictures this fine.
 const FLAT_DPI: f64 = 300.0;
 /// The most pixels in one such picture; larger ones are made coarser.
-const FLAT_PIXELS: f64 = 40e6;
+pub(crate) const FLAT_PIXELS: f64 = 40e6;
 
 /// How a drawn piece goes into PostScript, which has no transparency.
-enum Flat {
+pub(crate) enum Flat {
     /// Opaque: as it is.
     Whole(Shape),
     /// See-through, over one plain colour: opaque, in the colour the two make.
@@ -135,7 +135,7 @@ fn beneath(area: Rect, below: &[Shape], boxes: &[Rect]) -> Option<Color> {
 }
 
 /// How each of a page's drawn pieces goes out.
-fn flatten(drawn: &[Shape], page: Rect) -> Vec<Flat> {
+pub(crate) fn flatten(drawn: &[Shape], page: Rect) -> Vec<Flat> {
     let boxes: Vec<Rect> = drawn
         .iter()
         .map(|s| s.clip.iter().fold(curvexa_render::marked(s), |r, (c, _)| r.intersect(c.bounding_box())))
@@ -184,6 +184,16 @@ fn flatten(drawn: &[Shape], page: Rect) -> Vec<Flat> {
         out.push(Flat::Picture(area, clip));
     }
     out
+}
+
+/// A picture's pixels (premultiplied), `opacity` opaque, laid on the colour beneath: rows of RGB.
+pub(crate) fn laid(pm: &tiny_skia::Pixmap, opacity: f64, under: Color) -> Vec<u8> {
+    let u = under.to_rgb().map(|v| v * 255.0);
+    let over = |p: &tiny_skia::PremultipliedColorU8| {
+        let rest = 1.0 - p.alpha() as f64 / 255.0 * opacity;
+        [(p.red(), u[0]), (p.green(), u[1]), (p.blue(), u[2])].map(|(v, u)| (v as f64 * opacity + u * rest).round() as u8)
+    };
+    pm.pixels().iter().flat_map(over).collect()
 }
 
 /// Whether a piece has process or spot inks in it, and whether it has RGB colours other than greys.
@@ -327,17 +337,7 @@ pub fn to_ps_at(doc: &Document, title: &str, flat_dpi: f64) -> String {
                 if let Some(r) = pack::rows(png).filter(|r| s.opacity >= 1.0 && r.n % 2 == 1) {
                     picture(&mut out, place, r.w, r.h, r.n, r.bits, &r.data);
                 } else if let Ok(pm) = tiny_skia::Pixmap::decode_png(png) {
-                    // Laid on the colour beneath (the pixels are premultiplied).
-                    let u = under.to_rgb().map(|v| v * 255.0);
-                    let data: Vec<u8> = pm
-                        .pixels()
-                        .iter()
-                        .flat_map(|p| {
-                            let rest = 1.0 - p.alpha() as f64 / 255.0 * s.opacity;
-                            [(p.red(), u[0]), (p.green(), u[1]), (p.blue(), u[2])].map(|(v, u)| (v as f64 * s.opacity + u * rest).round() as u8)
-                        })
-                        .collect();
-                    picture(&mut out, place, pm.width(), pm.height(), 3, 8, &pack::packed(pm.width(), pm.height(), 3, &data));
+                    picture(&mut out, place, pm.width(), pm.height(), 3, 8, &pack::packed(pm.width(), pm.height(), 3, &laid(&pm, s.opacity, under)));
                 }
                 out.push_str("grestore\n");
                 continue;

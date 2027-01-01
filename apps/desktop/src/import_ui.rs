@@ -3,7 +3,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::{App, MM, PICTURES};
-use curvexa_core::{Color, Command, Document, Fill, Geometry, Ink, Page, Shape, ShapeId, text::TextSpan};
+use curvexa_core::{Color, Command, Document, Fill, Geometry, Ink, Page, Shape, ShapeId, text, text::TextSpan};
 use curvexa_io::{LOADABLE, pdf_import::Wanted};
 use eframe::egui::{self, Pos2, Rect as ERect};
 use kurbo::{Affine, Point, Vec2};
@@ -51,17 +51,28 @@ fn read(p: &Path, wide: f64, font: &str, wanted: &Wanted) -> Result<(Document, S
         return curvexa_io::load_as(p, wanted).map(|(doc, notes)| (doc, notes.into_iter().next().unwrap_or_default()));
     }
     let b = std::fs::read(p).map_err(|e| e.to_string())?;
-    let text = match kind.as_str() {
+    let runs = match kind.as_str() {
         "rtf" => curvexa_io::text_import::rtf(&String::from_utf8_lossy(&b))?,
         "docx" => curvexa_io::text_import::docx(&b)?,
-        _ => curvexa_io::text_import::plain(&b),
+        _ => text::runs(&curvexa_io::text_import::plain(&b), &[]),
     };
-    let geometry = Geometry::Text { text, font: font.into(), size: 11.0, spans: Vec::<TextSpan>::new(), align: Default::default(), wrap: Some(wide), para: Default::default() };
+    Ok((text_page(runs, wide, font), "imported as paragraph text".into()))
+}
+
+/// How wide a paragraph is that fills a page: between margins of 20 mm.
+pub fn text_width(page: f64) -> f64 {
+    (page - 40.0 * MM).max(40.0 * MM)
+}
+
+/// A page with a paragraph on it.
+pub fn text_page(runs: Vec<TextSpan>, wide: f64, font: &str) -> Document {
+    let spans = if runs.iter().all(text::is_unstyled) { vec![] } else { runs.clone() };
+    let geometry = Geometry::Text { text: text::plain(&runs), font: font.into(), size: 11.0, spans, align: Default::default(), wrap: Some(wide), para: Default::default() };
     let mut s = Shape::new(geometry, Affine::translate((20.0 * MM, 20.0 * MM + 11.0)));
     (s.fill, s.stroke) = (Fill::Solid(Color::BLACK), None);
     let mut doc = Document::default();
     doc.pages[0].layers[0].shapes.push(s);
-    Ok((doc, "imported as paragraph text".into()))
+    doc
 }
 
 /// The mouse over the window, in its points. While a file is dragged in from another program the
@@ -98,7 +109,7 @@ impl App {
         let [first, rest @ ..] = &files[..] else { return };
         self.status = if rest.is_empty() { format!("Reading {}...", name(first)) } else { format!("Reading {} files...", files.len()) };
         let (send, from) = std::sync::mpsc::channel();
-        let (wide, font) = ((self.engine.doc.pages[self.page].width - 40.0 * MM).max(40.0 * MM), self.font.clone());
+        let (wide, font) = (text_width(self.engine.doc.pages[self.page].width), self.font.clone());
         std::thread::spawn(move || {
             for p in files {
                 let r = read(&p, wide, &font, &wanted);

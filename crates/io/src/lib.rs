@@ -6,6 +6,7 @@ pub mod cdr_write;
 pub mod cmx_write;
 pub mod dxf;
 pub mod emf;
+pub mod emf_write;
 pub mod psd;
 pub mod vsdx;
 pub mod cgm;
@@ -1613,18 +1614,22 @@ pub fn load_as(path: &std::path::Path, wanted: &pdf_import::Wanted) -> Result<(D
         "dxf" => dxf::import(&bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         "svg" | "svgz" => svg_import::import(bytes()?).map(|(d, r)| (d, vec![r.summary()]))?,
         e if PICTURES.contains(&e) => {
-            // On a page of its own size.
-            let (b, text) = (bytes()?, beside(path));
-            let (mut s, note) = guarded(|| curvexa_trace::read::shape(b, text.as_deref()))?;
-            let curvexa_core::Geometry::Image { w, h, .. } = s.geometry else { return Err("not a readable image".into()) };
-            let mut doc = Document::new(w, h);
-            s.id = doc.next_id;
-            doc.next_id += 1;
-            doc.pages[0].layers[0].shapes.push(s);
+            let (doc, note) = picture_page(bytes()?, beside(path).as_deref())?;
             (doc, vec![note])
         }
         _ => (read_cvx(&bytes()?)?, vec![]),
     })
+}
+
+/// A picture file's bytes on a page of its own size, and a note on it. `text`: what a microscope wrote beside it.
+pub fn picture_page(bytes: Vec<u8>, text: Option<&str>) -> Result<(Document, String), String> {
+    let (mut s, note) = guarded(|| curvexa_trace::read::shape(bytes, text))?;
+    let curvexa_core::Geometry::Image { w, h, .. } = s.geometry else { return Err("not a readable image".into()) };
+    let mut doc = Document::new(w, h);
+    s.id = doc.next_id;
+    doc.next_id += 1;
+    doc.pages[0].layers[0].shapes.push(s);
+    Ok((doc, note))
 }
 
 /// A Curvexa drawing file: a ZIP holding the document as compact JSON

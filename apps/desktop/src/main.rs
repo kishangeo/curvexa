@@ -13,6 +13,7 @@ pub use monkey::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult}
 #[cfg(test)]
 mod monkey;
 mod canvas;
+mod clip;
 mod text_edit;
 mod press_ui;
 mod prepress_ui;
@@ -150,6 +151,7 @@ fn main() -> eframe::Result {
                 Err(_) => v,
             }
         },
+        clipboard_shortcuts: cfg!(not(windows)),
         ..Default::default()
     };
     #[cfg(target_os = "macos")]
@@ -162,6 +164,8 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             ui_style::apply_theme(&cc.egui_ctx);
             let mut app = App::default();
+            // (CURVEXA_SHOT_CLIP: the clipboard tried out too.)
+            app.clip.on = std::env::var_os("CURVEXA_SHOT").is_none() || std::env::var_os("CURVEXA_SHOT_CLIP").is_some();
             if let Some(o) = options_ui::load() {
                 app.set_options(&o);
             }
@@ -364,6 +368,8 @@ pub struct App {
     clipboard: Vec<curvexa_core::Shape>,
     /// The inks of the document the clipboard came from.
     clipboard_inks: Vec<curvexa_core::Ink>,
+    /// What is shared with other programs.
+    clip: clip::Clip,
     /// Files being read to be placed on the page.
     importing: Vec<import_ui::Importing>,
     pdf: Option<pdf_ui::Ask>,
@@ -452,6 +458,7 @@ impl Default for App {
             close_when_back: None,
             clipboard: vec![],
             clipboard_inks: vec![],
+            clip: Default::default(),
             importing: vec![],
             pdf: None,
             snap_grid: false,
@@ -864,6 +871,7 @@ impl App {
             fonts: old.fonts,
             clipboard: old.clipboard,
             clipboard_inks: old.clipboard_inks,
+            clip: old.clip,
             updates: old.updates,
             scripting: old.scripting,
             files: old.files.kept(),
@@ -877,19 +885,6 @@ impl App {
         };
         (self.text_tools.rules, self.extras.timer) = (old.text_tools.rules, old.extras.timer);
         self.set_options(&options);
-    }
-
-    fn copy(&mut self) {
-        self.clipboard = self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).cloned().collect();
-        self.clipboard_inks = self.engine.doc.inks.clone();
-    }
-
-    /// Pastes in place on the active layer, like CorelDRAW.
-    fn paste(&mut self) {
-        let mut from = Document::new(1.0, 1.0);
-        from.pages[0].layers[0].shapes = self.clipboard.clone();
-        let inks = self.clipboard_inks.clone();
-        self.place(from.pages, &inks, None);
     }
 
     fn group(&mut self) {
@@ -1911,6 +1906,7 @@ impl App {
         if ctx.egui_wants_keyboard_input() || self.fill_dialog_open() || self.export.open || self.welcome.asking() || egui::Popup::is_any_open(ctx) {
             return;
         }
+        self.clip_keys(ctx);
         let cmd = Modifiers::COMMAND;
         let pressed = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
         self.run_keymap(ctx);
@@ -2135,8 +2131,8 @@ impl App {
                 if ui.button(&*crate::ui_style::keys("Copy      Ctrl+C")).clicked() {
                     self.copy();
                 }
-                if ui.add_enabled(!self.clipboard.is_empty(), egui::Button::new(&*crate::ui_style::keys("Paste     Ctrl+V"))).clicked() {
-                    self.paste();
+                if ui.button(&*crate::ui_style::keys("Paste     Ctrl+V")).clicked() {
+                    self.paste_from_menu(ui.ctx());
                 }
                 if ui.button(&*crate::ui_style::keys("Duplicate Ctrl+D")).clicked() {
                     self.duplicate();
@@ -3609,12 +3605,15 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+impl App {
+    /// The mouse and keys of a test script (CURVEXA_SHOT) in place of the real mouse.
+    fn scripted(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let (script, n) = (shot_script(), ctx.cumulative_frame_nr());
         if script.is_empty() {
             return;
         }
+        // (A click stays one where a frame takes long, without a graphics card.)
+        ctx.options_mut(|o| o.input_options.max_click_duration = 60.0);
         // Only the script moves the mouse: a real one over the window would spoil the run.
         raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::MouseMoved(_) | egui::Event::PointerGone | egui::Event::Zoom(_)));
         if n < 4 {
@@ -3688,10 +3687,20 @@ impl eframe::App for App {
             _ => {}
         }
     }
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.scripted(ctx, raw);
+        if cfg!(windows) {
+            clip::key_events(&mut raw.events, self.clip.on);
+        }
+    }
 
     /// What must happen even while the window is minimised, when nothing is drawn and `ui` is
     /// not called: closing (it asks about unsaved work) and a screen capture falling due.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_clip(ctx);
         #[cfg(target_os = "macos")]
         {
             let (file, quit) = mac::asked(ctx, self.dirty());
