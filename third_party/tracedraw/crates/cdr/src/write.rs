@@ -812,11 +812,13 @@ fn serialize(nodes: &[Node], out: &mut Vec<u8>) {
     }
 }
 
-/// A `CPng` block written piece by piece: the tag, `01 00 04 00` and the zlib
-/// stream of what is put in. The stream is packed in strips, several at a
-/// time, so that large pictures take neither its length in memory nor long.
-struct Packer {
+/// A zlib stream written piece by piece, as in a `CPng` block (the tag,
+/// `01 00 04 00` and the stream of what is put in) or a PNG file. It is
+/// packed in strips, several at a time, so that large pictures take
+/// neither its length in memory nor long.
+pub(crate) struct Packer {
     out: Vec<u8>,
+    level: flate2::Compression,
     strips: Vec<Vec<u8>>,
     len: usize,
     /// The two sums the stream ends with.
@@ -828,15 +830,21 @@ impl Packer {
     const ADLER: u64 = 65521;
 
     fn new() -> Packer {
+        Packer::with(b"CPng\x01\x00\x04\x00\x78\x9c", flate2::Compression::default())
+    }
+
+    /// `start` ends with the two bytes a zlib stream begins with.
+    pub(crate) fn with(start: &[u8], level: flate2::Compression) -> Packer {
         Packer {
-            out: b"CPng\x01\x00\x04\x00\x78\x9c".to_vec(),
+            out: start.to_vec(),
+            level,
             strips: vec![Vec::new()],
             len: 0,
             sums: (1, 0),
         }
     }
 
-    fn put(&mut self, mut data: &[u8]) {
+    pub(crate) fn put(&mut self, mut data: &[u8]) {
         self.len += data.len();
         while let Some(strip) = self.strips.last_mut() {
             let n = data.len().min(Self::STRIP - strip.len());
@@ -854,11 +862,11 @@ impl Packer {
     }
 
     fn pack(&mut self, last: bool) {
-        let count = self.strips.len();
+        let (count, level) = (self.strips.len(), self.level);
         let one = |(i, data): (usize, &Vec<u8>)| {
-            use flate2::{Compress, Compression, FlushCompress, Status};
+            use flate2::{Compress, FlushCompress, Status};
             let how = if last && i + 1 == count { FlushCompress::Finish } else { FlushCompress::Sync };
-            let (mut out, mut z) = (Vec::new(), Compress::new(Compression::default(), false));
+            let (mut out, mut z) = (Vec::new(), Compress::new(level, false));
             loop {
                 out.reserve(data.len() / 3 + 1024);
                 let all = data.get(z.total_in() as usize..).unwrap_or_default();
@@ -897,7 +905,7 @@ impl Packer {
         self.strips.clear();
     }
 
-    fn done(mut self) -> Vec<u8> {
+    pub(crate) fn done(mut self) -> Vec<u8> {
         self.pack(true);
         let (a, b) = self.sums;
         self.out.extend_from_slice(&((b << 16 | a) as u32).to_be_bytes());

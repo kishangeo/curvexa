@@ -63,7 +63,7 @@ Drawings are saved as `.cvx` files: a ZIP holding the document as JSON (`documen
 - `assets` — the logo and app icons
 - `packaging` — installers: icons, the Microsoft Store package (`msix/`) and the Windows installer script (`nsis/`); `packaging/store/demo` holds the drawings the release checks open
 - `website` — the project website (static HTML and CSS)
-- `third_party/tracedraw` — TraceDraw's CDR reader, with a patch so named spot colours (PANTONE and others) import as spot inks
+- `third_party/tracedraw` — TraceDraw's CDR reader and writer, with patches for named spot colours (PANTONE and others), pattern and texture fills, and large pictures
 
 Installers for every system are built, installed and launch-checked by `.github/workflows/release.yml` on each `v*` tag.
 

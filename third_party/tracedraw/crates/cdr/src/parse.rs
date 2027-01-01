@@ -77,47 +77,44 @@ pub fn set_free_ram(bytes: u64) {
     FREE_RAM.store(bytes, Ordering::Relaxed);
 }
 
-/// How much the file's pictures may shrink so they fit the RAM the caller
-/// saw and the 32 768 px pixmap side. 1.0 = draw as stored.
-fn plan_bitmap_scale(datas: &[&[u8]], v: u16, free_ram: u64) -> f64 {
-    let mut px = 0u64;
-    let mut max_side = 0u64;
-    let mut n = 0usize;
-    for d in datas {
-        if let Some(h) = bitmap_header(d, v) {
-            n += 1;
-            px = px.saturating_add(h.width as u64 * h.height as u64);
-            max_side = max_side.max(h.width.max(h.height) as u64);
-        }
-    }
-    if px == 0 {
-        return 1.0;
-    }
-    // Unknown RAM: assume 2 GiB free (a small desktop).
-    let free = if free_ram >= 512 << 20 {
-        free_ram
-    } else {
-        2 << 30
-    };
-    // Pictures together may take 35% of free RAM, 96 MiB at least,
-    // 1536 MiB at most.
-    let budget = (free * 35 / 100).clamp(96 << 20, 1536 << 20);
-    let rgba = px.saturating_mul(4);
-    let mut k = if rgba > budget {
-        (budget as f64 / rgba as f64).sqrt()
-    } else {
-        1.0
-    };
-    // The renderer's pixmap limit is 32 768 on a side (8192 is only the
-    // screen window of the Pixels view, not the stored bitmap).
-    if max_side as f64 * k > 32_768.0 {
-        k = 32_768.0 / max_side as f64;
-    }
-    let k = k.clamp(0.02, 1.0);
-    if k < 1.0 {
-        log::warn!("bitmaps: {n} picture(s), {px} px, sampling to {k:.2} (free {free} bytes)");
-    }
-    k
+/// The longest side of a picture read.
+const MAX_BITMAP_SIDE: u32 = 65_535;
+
+/// The most memory one unpacked picture may take (402 million pixels);
+/// a larger one is sampled down to it.
+const MAX_BITMAP_BYTES: u64 = 1536 << 20;
+
+/// Curvexa's patch: how many of the file's pictures (their sizes) are read
+/// side by side, and how far each is sampled down (1.0 = as stored). Only
+/// the unpacked pixels count, as each picture is packed again at once.
+/// Before, all pictures of a file shared one limit, so that a file with
+/// many of them showed each at less than half its size.
+fn plan_bitmaps(sizes: &[(u32, u32)], free_ram: u64) -> (usize, Vec<f64>) {
+    let bytes = |&(w, h): &(u32, u32)| w as u64 * h as u64 * 4;
+    let scales = sizes
+        .iter()
+        .map(|s| {
+            let k = (MAX_BITMAP_BYTES as f64 / bytes(s).max(1) as f64).sqrt();
+            let side = s.0.max(s.1).max(1);
+            k.min(MAX_BITMAP_SIDE as f64 / side as f64).clamp(0.02, 1.0)
+        })
+        .collect();
+    // Unknown RAM: assume 2 GiB free (a small desktop). The largest
+    // pictures read side by side may take 35% of it.
+    let free = if free_ram >= 512 << 20 { free_ram } else { 2 << 30 };
+    let mut largest: Vec<u64> = sizes.iter().map(bytes).collect();
+    largest.sort_unstable_by(|a, b| b.cmp(a));
+    let mut left = free * 35 / 100;
+    let fit = largest
+        .iter()
+        .take(4)
+        .take_while(|&&b| {
+            let fits = b <= left;
+            left = left.saturating_sub(b);
+            fits
+        })
+        .count();
+    (fit.max(1), scales)
 }
 /// CDR coordinate unit (version 6 and later) to millimetres.
 const UNIT_MM: f64 = 25.4 / 254000.0;
@@ -6835,13 +6832,17 @@ impl<'a> Ctx<'a> {
                 tracedraw_core::icc::CmykLut::new(&t)
             });
         }
-        let lut = self.cmyk_lut.as_ref();
-        let scale = plan_bitmap_scale(&datas, v, FREE_RAM.load(Ordering::Relaxed));
-        if scale < 1.0 {
-            // Curvexa's patch: said, not only logged.
-            self.report.warn(format!("pictures read at {:.0} % of their size to save memory", scale * 100.0));
+        let lut = if cmyk { self.cmyk_lut.as_ref().or_else(|| press_table()) } else { None };
+        let sizes: Vec<(u32, u32)> = datas
+            .iter()
+            .map(|d| bitmap_header(d, v).map_or((0, 0), |h| (h.width, h.height)))
+            .collect();
+        let (threads, scales) = plan_bitmaps(&sizes, FREE_RAM.load(Ordering::Relaxed));
+        for k in scales.iter().filter(|k| **k < 1.0) {
+            self.report.warn(format!("a very large picture read at {:.0} % of its size", k * 100.0));
         }
-        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, scale)) {
+        let planned: Vec<(&[u8], f64)> = datas.iter().copied().zip(scales).collect();
+        for decoded in parallel_map(&planned, threads, |(d, k)| decode_bitmap(d, v, lut, *k)) {
             match decoded {
                 Some(Ok((id, def))) => {
                     self.bitmaps.insert(id, def);
@@ -6856,6 +6857,22 @@ impl<'a> Ctx<'a> {
     fn read_bitmap(&mut self, c: &Chunk) {
         self.read_bitmaps(&[c]);
     }
+}
+
+/// Curvexa's patch: CMYK pictures of files without a profile of their own
+/// are shown as a common press prints them (SWOP; the profile is from
+/// github.com/saucecontrol/Compact-ICC-Profiles, CC0-1.0). By the plain
+/// formula greys made of four inks came out blue. 11 points fall on the 6
+/// of the profile's own table.
+fn press_table() -> Option<&'static tracedraw_core::icc::CmykLut> {
+    use tracedraw_core::icc::{CmykLut, Profile, Transform};
+    static TABLE: std::sync::OnceLock<Option<CmykLut>> = std::sync::OnceLock::new();
+    let make = || {
+        let press = Profile::parse(include_bytes!("../assets/CGATS001Compat-v2-micro.icc")).ok()?;
+        let t = Transform::new(&press, &Profile::srgb(), Default::default(), false)?;
+        CmykLut::with_points(11, |ink| t.cmyk_to_rgb(ink))
+    };
+    TABLE.get_or_init(make).as_ref()
 }
 
 /// The header of a `bmp ` chunk.
@@ -6942,7 +6959,7 @@ fn decode_bitmap(
         1.0
     };
     let full = scale >= 1.0;
-    if full && (width > 32_768 || height > 32_768) {
+    if full && width.max(height) > MAX_BITMAP_SIDE {
         return Some(Err(format!(
             "bitmap {image_id}: size {width}x{height} rejected"
         )));
@@ -7215,15 +7232,15 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2]) {
     *png = encode_png(pm.width(), pm.height(), &rgba).into();
 }
 
-/// `f` over `items` in order, on up to four threads where the platform
+/// `f` over `items` in order, on up to `most` threads where the platform
 /// has them (a browser does not).
-fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+fn parallel_map<T: Sync, R: Send>(items: &[T], most: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(4)
+            .min(most)
             .min(items.len());
         if threads > 1 {
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -8771,58 +8788,43 @@ pub(crate) fn raw_rows(png: &[u8]) -> Vec<u8> {
 /// pixels for photos (40 MB for a 4000 x 3000 one, 22 MB like this), and
 /// every undo step and copy of the drawing used to hold it.
 pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    use std::io::Write;
     let row = width as usize * 4;
     let pixels = rgba.get(..row * height as usize).unwrap_or(rgba);
     // Rows the data does not reach are blank (clear).
     let opaque =
         pixels.len() == row * height as usize && pixels.chunks_exact(4).all(|p| p[3] == 255);
     let bpp = if opaque { 3 } else { 4 };
-    let mut enc = flate2::write::ZlibEncoder::new(
-        Vec::with_capacity(rgba.len() / 4),
-        flate2::Compression::fast(),
-    );
+    let mut enc = crate::write::Packer::with(b"\x78\x01", flate2::Compression::fast());
     let blank = vec![0u8; row];
     let mut line = Vec::with_capacity(1 + width as usize * bpp);
-    let mut ok = true;
+    let mut raw = vec![0u8; width as usize * bpp];
     for y in 0..height as usize {
         let src = rgba.get(y * row..(y + 1) * row).unwrap_or(&blank[..]);
         line.clear();
         line.push(1);
         if opaque {
-            src.chunks_exact(4)
-                .for_each(|p| line.extend_from_slice(&p[..3]));
+            for (to, p) in raw.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                to.copy_from_slice(&p[..3]);
+            }
         } else {
-            line.extend_from_slice(src);
+            raw.copy_from_slice(src);
         }
         // Filter type 1 (Sub): each byte less the same byte of the pixel
-        // to its left (from the end, so the left ones are still raw).
-        let px = &mut line[1..];
-        for i in (bpp..px.len()).rev() {
-            px[i] = px[i].wrapping_sub(px[i - bpp]);
-        }
-        ok &= enc.write_all(&line).is_ok();
+        // to its left.
+        line.extend_from_slice(&raw[..bpp.min(raw.len())]);
+        line.extend(raw.iter().skip(bpp).zip(&raw).map(|(x, a)| x.wrapping_sub(*a)));
+        enc.put(&line);
     }
-    let idat = if ok {
-        enc.finish().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    png_file(width, height, if opaque { 2 } else { 6 }, &idat)
+    png_file(width, height, if opaque { 2 } else { 6 }, &enc.done())
 }
 
 /// 8-bit grey levels, row by row, as PNG bytes; rows the data does not
 /// reach are zeros.
 pub(crate) fn encode_gray_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
-    use std::io::Write;
     let row = width as usize;
-    let mut enc = flate2::write::ZlibEncoder::new(
-        Vec::with_capacity(gray.len() / 4),
-        flate2::Compression::fast(),
-    );
+    let mut enc = crate::write::Packer::with(b"\x78\x01", flate2::Compression::fast());
     let blank = vec![0u8; row];
     let mut line = Vec::with_capacity(1 + row);
-    let mut ok = true;
     for y in 0..height as usize {
         let src = gray.get(y * row..(y + 1) * row).unwrap_or(&blank[..]);
         line.clear();
@@ -8833,14 +8835,9 @@ pub(crate) fn encode_gray_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
         for i in (1..px.len()).rev() {
             px[i] = px[i].wrapping_sub(px[i - 1]);
         }
-        ok &= enc.write_all(&line).is_ok();
+        enc.put(&line);
     }
-    let idat = if ok {
-        enc.finish().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    png_file(width, height, 0, &idat)
+    png_file(width, height, 0, &enc.done())
 }
 
 /// A PNG file of 8-bit samples of the colour type `color_type` from its
@@ -12145,9 +12142,9 @@ pub(crate) mod tests {
             panic!("a bitmap");
         };
         let raw = raw_rows(png);
-        // Without a profile: one minus the ink, times one minus the black.
-        assert_eq!(&raw[1..5], &[0, 255, 255, 255]);
-        assert_eq!(&raw[5..9], &[127, 127, 127, 255]);
+        // Without a profile: as a common press prints them.
+        assert!(raw[1] < 20 && raw[2] > 150 && raw[3] > 220, "cyan: {:?}", &raw[1..4]);
+        assert!(raw[5..8].iter().all(|v| (135..165).contains(v)), "grey: {:?}", &raw[5..8]);
         // The ink bytes are kept for separations (#1659): one grey plane
         // per ink, cyan, magenta, yellow, black, fitting the pixels.
         let inks = first_shape(&doc).picture_inks.clone().expect("inks kept");
@@ -15350,12 +15347,32 @@ pub(crate) mod tests {
         assert!(matches!(first_shape(&doc).kind, ShapeKind::Group { .. }));
     }
 
+    /// A grey made of all four inks looks grey through the press profile.
+    #[test]
+    fn four_ink_greys_stay_grey() {
+        for ink in [[0, 0, 0, 0], [128, 102, 102, 26], [191, 173, 171, 230]] {
+            let [r, g, b, _] = cmyk_pixel(ink, press_table());
+            assert!(r.max(g).max(b) - r.min(g).min(b) < 16, "{ink:?}: {r} {g} {b}");
+        }
+    }
+
+    /// Many pictures of ordinary size keep it; large ones are read one
+    /// after the other, and only one too large by itself is sampled.
+    #[test]
+    fn pictures_keep_their_size() {
+        let (threads, k) = plan_bitmaps(&[(8000, 6000); 60], 0);
+        assert_eq!((threads, k), (3, vec![1.0; 60]));
+        let (threads, k) = plan_bitmaps(&[(300, 200), (18_000, 18_000), (40_000, 40_000), (70_000, 100)], 0);
+        assert_eq!((threads, k[0], k[1]), (1, 1.0, 1.0));
+        assert!((k[2] - 0.5017).abs() < 1e-3 && (k[3] - 0.9362).abs() < 1e-3, "{k:?}");
+    }
+
     #[test]
     fn work_shared_between_threads_comes_back_in_order() {
         let items: Vec<u64> = (0..257).collect();
-        let squares = parallel_map(&items, |x| x * x);
+        let squares = parallel_map(&items, 4, |x| x * x);
         assert_eq!(squares, items.iter().map(|x| x * x).collect::<Vec<_>>());
-        assert!(parallel_map(&[] as &[u8], |x| *x).is_empty());
+        assert!(parallel_map(&[] as &[u8], 4, |x| *x).is_empty());
     }
 
     #[test]

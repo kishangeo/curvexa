@@ -222,15 +222,32 @@ pub fn external_streams(bytes: &[u8], container: &Container) -> Vec<Vec<u8>> {
     let ContainerKind::Zip { data_files, .. } = &container.kind else {
         return Vec::new();
     };
-    data_files
-        .iter()
-        .map(|name| {
-            external_member(bytes, container, name).unwrap_or_else(|| {
-                log::warn!("data stream {name} listed but missing from the archive");
-                Vec::new()
-            })
+    let read = |name: &String| {
+        external_member(bytes, container, name).unwrap_or_else(|| {
+            log::warn!("data stream {name} listed but missing from the archive");
+            Vec::new()
         })
-        .collect()
+    };
+    // Curvexa's patch: side by side, as large drawings have several streams
+    // of 800 MB. What is kept of damaged ones is noted by thread.
+    if cfg!(target_arch = "wasm32") || data_files.len() < 2 || accepting_damaged() {
+        return data_files.iter().map(read).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<_> = data_files.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..data_files.len().min(4) {
+            scope.spawn(|| {
+                while let Some((slot, name)) = {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    done.get(i).zip(data_files.get(i))
+                } {
+                    let _ = slot.set(read(name));
+                }
+            });
+        }
+    });
+    done.into_iter().map(|d| d.into_inner().unwrap_or_default()).collect()
 }
 
 /// Read an external data member (`content/data/<name>`) from a ZIP file.
@@ -255,7 +272,11 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
             // inflates to and stops there.
             let declared = f.size();
             let limit = member_limit(declared);
-            let mut out = Vec::with_capacity(declared.min(MAX_STREAM) as usize);
+            // Curvexa's patch: room for all of it at once, as growing takes up
+            // to three times as much; no more than so few bytes can unpack to.
+            let most = f.compressed_size().saturating_mul(1100);
+            let mut out = Vec::new();
+            let _ = out.try_reserve_exact(declared.min(limit).min(most) as usize);
             let read = match f.take(limit).read_to_end(&mut out) {
                 Ok(_) => true,
                 // A damaged data stream: what was read, when asked for.
