@@ -7,6 +7,7 @@ use curvexa_core::{Geometry, Page, Shape};
 use kurbo::{Affine, Point};
 
 /// A line as it stands on the page: its runs, where it ends.
+#[derive(Clone)]
 struct Line {
     spans: Vec<TextSpan>,
     words: String,
@@ -32,7 +33,7 @@ fn line(s: &Shape) -> Option<Line> {
 /// Where `b` starts seen from `a`, if both are set alike.
 fn below(a: &Shape, b: &Shape) -> Option<Point> {
     let (Geometry::Text { font: f0, size: z0, para: p0, .. }, Geometry::Text { font: f1, size: z1, para: p1, .. }) = (&a.geometry, &b.geometry) else { return None };
-    let alike = f0 == f1 && (z0 - z1).abs() < 0.005 * z0 && (p0.char_spacing - p1.char_spacing).abs() < 0.012 * z0 && a.fill == b.fill && a.opacity == b.opacity && a.blend == b.blend && a.clip == b.clip && a.fade.is_none() && b.fade.is_none() && a.mask.is_none() && b.mask.is_none() && a.shadow.is_none() && b.shadow.is_none();
+    let alike = f0 == f1 && (z0 - z1).abs() < 0.005 * z0 && (p0.char_spacing - p1.char_spacing).abs() < 0.03 * z0 && a.fill == b.fill && a.opacity == b.opacity && a.blend == b.blend && a.clip == b.clip && a.fade.is_none() && b.fade.is_none() && a.mask.is_none() && b.mask.is_none() && a.shadow.is_none() && b.shadow.is_none();
     let [m, n, o, p, x, y] = (a.transform.inverse() * b.transform).as_coeffs();
     (alike && a.transform.determinant().abs() > 1e-12 && (m - 1.0).abs() < 0.005 && n.abs() < 0.002 && o.abs() < 0.002 && (p - 1.0).abs() < 0.005).then_some(Point::new(x, y))
 }
@@ -390,6 +391,15 @@ fn paragraph(first: &Shape, lines: &[&Line], at: &[Point], size: f64) -> Option<
     let mut letters: Vec<f64> = lines.iter().map(|l| l.letters).collect();
     letters.sort_by(f64::total_cmp);
     let para = &Para { char_spacing: letters[n / 2], ..para.clone() };
+    // A line in several looks can keep its own.
+    let mut exact: Vec<Line> = lines.iter().map(|l| Line::clone(l)).collect();
+    for l in exact.iter_mut().filter(|l| l.spans.len() > 1 && (l.letters - para.char_spacing).abs() > 0.004 * size) {
+        for s in &mut l.spans {
+            let high = s.size.unwrap_or(size) * if s.script == text::Script::Normal { 1.0 } else { text::SCRIPT_SCALE };
+            s.tracking += (l.letters - para.char_spacing) / high;
+        }
+    }
+    let lines: &[&Line] = &exact.iter().collect::<Vec<_>>();
     // Left edge and ends of the lines, from the left edge of all but the first.
     let left = at[1].x;
     let ends: Vec<f64> = lines.iter().zip(at).map(|(l, p)| p.x + l.end - left).collect();
