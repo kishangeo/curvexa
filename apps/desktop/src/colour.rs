@@ -73,11 +73,7 @@ fn yiq_to_rgb([y, i, q]: [f64; 3]) -> [f64; 3] {
 pub fn cmyk_of(c: Color) -> [f64; 4] {
     match c.process() {
         Color::Cmyk { c, m, y, k } => [c, m, y, k],
-        other => {
-            let [r, g, b] = other.to_rgb();
-            let k = 1.0 - r.max(g).max(b);
-            if k >= 1.0 { [0.0, 0.0, 0.0, 1.0] } else { [(1.0 - r - k) / (1.0 - k), (1.0 - g - k) / (1.0 - k), (1.0 - b - k) / (1.0 - k), k] }
-        }
+        other => curvexa_core::cms::inks(other.to_rgb()),
     }
 }
 
@@ -139,7 +135,11 @@ impl Model {
     pub fn values(self, c: Color) -> Vec<f64> {
         let rgb = c.to_rgb();
         match self {
-            Model::Cmy => rgb.iter().map(|v| (1.0 - v) * 255.0).collect(),
+            Model::Cmy => {
+                let own = cmyk_of(c);
+                let inks = if own[3] > 0.0 { curvexa_core::cms::inks_over(rgb, 0.0) } else { own };
+                inks[..3].iter().map(|v| v * 255.0).collect()
+            }
             Model::Cmyk => cmyk_of(c).iter().map(|v| v * 100.0).collect(),
             Model::Rgb => rgb.iter().map(|v| v * 255.0).collect(),
             Model::Hsb => {
@@ -363,7 +363,9 @@ mod tests {
             for c in samples {
                 let back = m.color(&m.values(c)).to_rgb();
                 let want = c.to_rgb();
-                assert!((0..3).all(|i| (back[i] - want[i]).abs() < 0.01), "{name}: {want:?} came back {back:?}");
+                // A press cannot reach every colour; inks come near.
+                let most = if matches!(m, Model::Cmy | Model::Cmyk) { 0.08 } else { 0.01 };
+                assert!((0..3).all(|i| (back[i] - want[i]).abs() < most), "{name}: {want:?} came back {back:?}");
                 for (v, (_, lo, hi)) in m.values(c).iter().zip(m.parts()) {
                     assert!(*v >= lo - 0.5 && *v <= hi + 1.5, "{name}: {v} outside {lo}..{hi}");
                 }

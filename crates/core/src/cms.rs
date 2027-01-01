@@ -100,6 +100,55 @@ impl Cms {
     }
 }
 
+/// How process inks look where no press profile is chosen: as a common press prints them (SWOP; the
+/// profile is from github.com/saucecontrol/Compact-ICC-Profiles, CC0-1.0). By the plain formula
+/// C100 Y100 would be a neon green no press can print.
+/// Black alone stays the plain grey: plates, masks and fades are written in it.
+pub fn shown([c, m, y, k]: [f64; 4]) -> [f64; 3] {
+    static PRESS: std::sync::LazyLock<Option<(Transform, [f64; 3])>> = std::sync::LazyLock::new(|| {
+        let icc = include_bytes!("../../../third_party/tracedraw/crates/cdr/assets/CGATS001Compat-v2-micro.icc");
+        let o = TransformOptions { prefer_fixed_point: false, ..Default::default() };
+        let t = ColorProfile::new_from_slice(icc).ok()?.create_transform_f32(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgb, o).ok()?;
+        let mut black = [0f32; 3];
+        t.transform(&[0.0, 0.0, 0.0, 1.0], &mut black).ok()?;
+        Some((t, black.map(f64::from)))
+    });
+    let plain = [c, m, y].map(|v| (1.0 - v) * (1.0 - k));
+    // The first tenth of a coloured ink leads over from the greys.
+    let part = (c.max(m).max(y) * 10.0).clamp(0.0, 1.0);
+    let (Some((t, black)), true) = (&*PRESS, part > 0.0) else { return plain };
+    let mut out = [0f32; 3];
+    if t.transform(&[c, m, y, k].map(|v| v.clamp(0.0, 1.0) as f32), &mut out).is_err() {
+        return plain;
+    }
+    std::array::from_fn(|i| {
+        // A press's black is a dark grey; here it is black, as black alone is.
+        let b = black[i] * k.clamp(0.0, 1.0);
+        plain[i] + (((out[i] as f64 - b) / (1.0 - b)).clamp(0.0, 1.0) - plain[i]) * part
+    })
+}
+
+/// The process inks that show as `rgb` (see [`shown`]), or come nearest to it; greys are black alone.
+pub fn inks(rgb: [f64; 3]) -> [f64; 4] {
+    let rgb = rgb.map(|v| v.clamp(0.0, 1.0));
+    let k = 1.0 - rgb[0].max(rgb[1]).max(rgb[2]);
+    if k >= 1.0 || rgb.iter().all(|v| 1.0 - v - k < 1e-4) { [0.0, 0.0, 0.0, k] } else { inks_over(rgb, k) }
+}
+
+/// As [`inks`], with no more black than `k` (below 1).
+pub fn inks_over(rgb: [f64; 3], mut k: f64) -> [f64; 4] {
+    let mut cmy = rgb.map(|v| (1.0 - v - k) / (1.0 - k));
+    // Each ink mostly dims the light opposite to it.
+    for _ in 0..40 {
+        let now = shown([cmy[0], cmy[1], cmy[2], k]);
+        // Too dark where no ink is left to take away: less black.
+        let dark = (0..3).filter(|&i| cmy[i] <= 0.0).map(|i| rgb[i] - now[i]).fold(0.0, f64::max);
+        k = (k - 0.5 * dark).max(0.0);
+        cmy = std::array::from_fn(|i| (cmy[i] + 0.7 * (now[i] - rgb[i])).clamp(0.0, 1.0));
+    }
+    [cmy[0], cmy[1], cmy[2], k]
+}
+
 /// The pixels of a picture with an ICC profile of its own, as sRGB: `n` bytes each in (1 grey,
 /// 3 RGB, 4 CMYK), three out. None if the profile is not for such pixels or its colours are sRGB's.
 pub fn to_srgb(icc: &[u8], n: usize, px: &[u8]) -> Option<Vec<u8>> {
@@ -157,5 +206,21 @@ mod tests {
         assert_ne!(grey, alarm);
         let Color::Cmyk { c, m, y, k } = cms.to_press(Color::Rgb { r: 0.5, g: 0.5, b: 0.5 }) else { panic!() };
         assert!(c + m + y + k > 0.4 && c + m + y + k < 2.5, "{c} {m} {y} {k}");
+    }
+    #[test]
+    fn inks_show_as_a_press_prints_them() {
+        let at = |v: [f64; 3]| v.map(|v| (v * 255.0).round() as i32);
+        // What files of other programs show for the same inks: (0, 152, 70) and (255, 237, 0).
+        let (green, yellow) = (at(shown([1.0, 0.0, 1.0, 0.0])), at(shown([0.0, 0.0, 1.0, 0.0])));
+        assert!(green[0] < 20 && (140..180).contains(&green[1]) && (50..100).contains(&green[2]), "{green:?}");
+        assert!(yellow[0] > 245 && (230..250).contains(&yellow[1]) && yellow[2] < 20, "{yellow:?}");
+        // Black alone is the plain grey, paper is white, and nothing jumps where a first trace of ink comes in.
+        assert_eq!((shown([0.0; 4]), at(shown([0.0, 0.0, 0.0, 0.4])), shown([0.0, 0.0, 0.0, 1.0])), ([1.0; 3], [153; 3], [0.0; 3]));
+        assert!((0..3).all(|i| (shown([0.001, 0.0, 0.0, 0.4])[i] - 0.6).abs() < 0.01));
+        // Colours a press can print come back from their inks.
+        for c in [[0.8, 0.3, 0.1], [0.2, 0.5, 0.7], [0.6, 0.6, 0.6], [0.95, 0.9, 0.8], [0.3, 0.2, 0.1], [0.0; 3], [1.0; 3]] {
+            let back = shown(inks(c));
+            assert!((0..3).all(|i| (back[i] - c[i]).abs() < 0.01), "{c:?} came back {back:?}");
+        }
     }
 }

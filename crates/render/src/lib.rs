@@ -682,8 +682,7 @@ pub fn render_overprint(doc: &Document, page: usize, view: Affine, w: u32, h: u3
             Some((p, pm))
         })
         .collect();
-    let naive = |c: [f64; 4]| [(1.0 - c[0]) * (1.0 - c[3]), (1.0 - c[1]) * (1.0 - c[3]), (1.0 - c[2]) * (1.0 - c[3])];
-    let to_rgb = |c: [f64; 4]| cms.map_or_else(|| naive(c), |m| m.cmyk_to_rgb(c));
+    let to_rgb = |c: [f64; 4]| cms.map_or_else(|| curvexa_core::cms::shown(c), |m| m.cmyk_to_rgb(c));
     let spot_rgb: Vec<[f64; 3]> = layers.iter().map(|(p, _)| to_rgb(p.ink_cmyk(doc))).collect();
     let mut out = Pixmap::new(w.max(1), h.max(1))?;
     let r = view.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, pg.width, pg.height));
@@ -839,10 +838,10 @@ mod tests {
         let plain = super::render_page(&doc, 0, 72.0).unwrap();
         let op = super::render_overprint(&doc, 0, Affine::IDENTITY, 100, 100, None, [0; 4]).unwrap();
         // The overlap: yellow knocks out cyan normally, and mixes with it to green overprinted.
-        assert_eq!(at(&plain, 50, 50), [255, 255, 0]);
-        assert_eq!(at(&op, 50, 50), [0, 255, 0]);
-        assert_eq!(at(&op, 10, 10), [0, 255, 255]);
-        assert_eq!(at(&op, 90, 90), [255, 255, 0]);
+        assert_eq!(at(&plain, 50, 50), [255, 242, 0]);
+        assert_eq!(at(&op, 50, 50), [0, 166, 80]);
+        assert_eq!(at(&op, 10, 10), [0, 174, 239]);
+        assert_eq!(at(&op, 90, 90), [255, 242, 0]);
     }
 
     #[test]
@@ -890,11 +889,11 @@ mod tests {
         assert_eq!((pm.width(), pm.height()), (400, 300));
         // Centre of the cyan ellipse.
         let px = pm.pixel(260, 180).unwrap();
-        // 80% cyan over white: red = 0.2 * 255.
-        assert!((40..=65).contains(&px.red()) && px.green() > 220 && px.blue() > 220, "{px:?}");
+        // 80% of a printed cyan (0, 174, 239) over white: red = 0.2 * 255.
+        assert!((40..=65).contains(&px.red()) && px.green() > 180 && px.blue() > 220, "{px:?}");
         // Gradient rect runs red (left) to magenta (right).
         let (l, r) = (pm.pixel(45, 90).unwrap(), pm.pixel(195, 90).unwrap());
-        assert!(l.blue() < 80 && r.blue() > 200, "{l:?} {r:?}");
+        assert!(l.blue() < 80 && r.blue() > 120, "{l:?} {r:?}");
         // Corner of the page stays white.
         assert_eq!(pm.pixel(1, 1).unwrap().green(), 255);
     }

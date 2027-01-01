@@ -113,11 +113,10 @@ impl Color {
     }
 
     /// Display RGB.
-    // Limitation: naive CMYK->RGB without ICC; replace with an lcms2 transform in a color crate.
     pub fn to_rgb(self) -> [f64; 3] {
         match self {
             Color::Rgb { r, g, b } => [r, g, b],
-            Color::Cmyk { c, m, y, k } => [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)],
+            Color::Cmyk { c, m, y, k } => cms::shown([c, m, y, k]),
             spot @ Color::Spot { .. } => spot.process().to_rgb(),
         }
     }

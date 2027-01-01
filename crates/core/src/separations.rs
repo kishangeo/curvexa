@@ -53,15 +53,11 @@ pub fn plates(doc: &Document) -> Vec<Plate> {
     [Plate::Cyan, Plate::Magenta, Plate::Yellow, Plate::Black].into_iter().chain(used.into_iter().map(Plate::Spot)).collect()
 }
 
-/// The CMYK of an RGB colour: through the press profile when given, else the plain formula.
+/// The CMYK of an RGB colour: through the press profile when given, else as colours show on the screen.
 fn rgb_cmyk(r: f64, g: f64, b: f64, cms: Option<&Cms>) -> [f64; 4] {
     match cms {
         Some(c) => c.rgb_to_cmyk([r, g, b]),
-        None => {
-            let k = 1.0 - r.max(g).max(b);
-            let d = (1.0 - k).max(1e-9);
-            [(1.0 - r - k) / d, (1.0 - g - k) / d, (1.0 - b - k) / d, k]
-        }
+        None => crate::cms::inks([r, g, b]),
     }
 }
 

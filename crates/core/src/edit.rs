@@ -994,9 +994,8 @@ pub fn turn_hue(c: Color, deg: f64) -> Color {
     match c {
         Color::Rgb { .. } => Color::Rgb { r, g, b },
         _ => {
-            let k = 1.0 - r.max(g).max(b);
-            let f = |x: f64| if k < 1.0 { (1.0 - x - k) / (1.0 - k) } else { 0.0 };
-            Color::cmyk(f(r), f(g), f(b), k)
+            let [c, m, y, k] = crate::cms::inks([r, g, b]);
+            Color::cmyk(c, m, y, k)
         }
     }
 }

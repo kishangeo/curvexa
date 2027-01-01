@@ -273,12 +273,7 @@ fn file_inks(file: &[u8]) -> Option<Vec<(String, [f64; 4], [[f32; 3]; 2])>> {
             Some(v.map(|v| v.clamp(0.0, 1.0) as f64))
         })
         .collect();
-    let naive = |[r, g, b]: [f32; 3]| {
-        let k = 1.0 - r.max(g).max(b) as f64;
-        let ink = |v: f32| (1.0 - v as f64 - k) / (1.0 - k).max(1e-9);
-        [ink(r), ink(g), ink(b), k]
-    };
-    Some(inks.into_iter().zip(cmyk).zip(looks).filter_map(|(((n, _), k), l)| Some((n, k.unwrap_or_else(|| naive(l[0].unwrap_or_default())), [l[0]?, l[1]?]))).collect())
+    Some(inks.into_iter().zip(cmyk).zip(looks).filter_map(|(((n, _), k), l)| Some((n, k.unwrap_or_else(|| curvexa_core::cms::inks(l[0].unwrap_or_default().map(f64::from))), [l[0]?, l[1]?]))).collect())
 }
 
 /// What the pieces drawn since are inside of.

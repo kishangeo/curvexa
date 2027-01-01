@@ -1511,7 +1511,7 @@ mod tests {
         let doc = curvexa_core::sample();
         let svg = to_svg(&doc, 0).unwrap();
         assert_eq!(svg.matches("<path ").count(), 4);
-        assert!(svg.contains("linearGradient") && svg.contains("fill=\"#00ffff\""));
+        assert!(svg.contains("linearGradient") && svg.contains("fill=\"#00aeef\""));
 
         let pdf = to_pdf(&doc);
         let text = String::from_utf8_lossy(&pdf);
