@@ -10,7 +10,7 @@ edition = "2024"
 authors = ["Kishan Tiwari <kishantiwari@iitkgp.ac.in>"]
 license = "MIT"
 
-# TraceDraw's reader with Curvexa's patch for named spot colours (third_party/tracedraw).
+# TraceDraw's reader with Curvexa's patches: named spot colours, pattern and texture fills, writing (third_party/tracedraw).
 [patch."https://github.com/tracedraw/tracedraw"]
 tracedraw-cdr = { path = "third_party/tracedraw/crates/cdr" }
 tracedraw-core = { path = "third_party/tracedraw/crates/core" }

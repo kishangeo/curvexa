@@ -2056,16 +2056,19 @@ impl<'a> Ctx<'a> {
     /// layout is the body of a record tagged 1300 (0x514) with its length,
     /// after other tagged records such as 1600 (0x640): a version 22 file
     /// has a 16-byte 1600 record and a 36-byte 1300 record whose last u32
-    /// names the image.
+    /// names the image. A texture has those two records inside one more
+    /// 1300 record, followed there by the texture's name and settings
+    /// (Curvexa's patch; seen in a version 20 file).
     fn read_image_fill(&mut self, body: &'a [u8], id: u32, ftype: u16) -> Option<Fill> {
         let v = self.v;
-        // The layout at `pos`: (image id, tile width, flags). In a record
-        // of `len` bytes the image id is its last u32.
-        let layout_at = |pos: usize, len: Option<usize>| -> Option<(u32, u32, u8)> {
+        // The layout at `pos`: (image id, tile width, tile height, flags). In a
+        // record of `len` bytes the image id is its last u32, and the width comes
+        // first (Curvexa's patch: the height was taken for it).
+        let layout_at = |pos: usize, len: Option<usize>| -> Option<(u32, u32, u32, u8)> {
             let mut r = self.reader_at(body, pos);
             let first = r.uint()?;
             let w = r.uint()?;
-            let _h = r.uint()?;
+            let h = r.uint()?;
             r.skip(4); // tile offsets (before 9) or unknown
             let _rcp = r.u16()?;
             let flags = r.u8()?;
@@ -2080,7 +2083,8 @@ impl<'a> Ctx<'a> {
                     }
                 }
             };
-            Some((image, w, flags))
+            let (w, h) = if len.is_some() { (first, w) } else { (w, h) };
+            Some((image, w, h, flags))
         };
         let reading = if v >= 13 {
             // Tagged records with their lengths, up to the 1300 one.
@@ -2096,6 +2100,14 @@ impl<'a> Ctx<'a> {
                     break;
                 }
                 if tag == 0x514 {
+                    let mut inner = self.reader_at(body, pos + 8);
+                    if ftype == 11
+                        && matches!(inner.u32(), Some(0x640 | 0x514))
+                        && inner.u32().is_some_and(|n| n as usize + 8 <= len)
+                    {
+                        pos += 8;
+                        continue;
+                    }
                     tagged = layout_at(pos + 8, Some(len));
                     break;
                 }
@@ -2119,13 +2131,14 @@ impl<'a> Ctx<'a> {
         } else {
             layout_at(2, None)
         };
-        let (pattern_id, w, flags) = reading?;
+        let (pattern_id, w, h, flags) = reading?;
         let relative = flags & 0x04 != 0 && v < 9;
         let unit = if v < 6 { UNIT16_MM } else { UNIT_MM };
         let mut size_mm = if relative { 10.0 } else { w as f64 * unit };
         if !(0.01..10_000.0).contains(&size_mm) {
             size_mm = 10.0;
         }
+        let size = Some(h as f64 * unit).filter(|h| !relative && (0.01..10_000.0).contains(h)).map(|h| tracedraw_core::Size::new(size_mm, h));
         let Some(bm) = self.bitmaps.get(&pattern_id) else {
             if ftype == 11 {
                 self.report.warn(format!(
@@ -2154,7 +2167,7 @@ impl<'a> Ctx<'a> {
             width_px: bm.width_px,
             height_px: bm.height_px,
             size_mm,
-            placement: Default::default(),
+            placement: tracedraw_core::style::PatternPlacement { size, ..Default::default() },
         }))
     }
 
@@ -2162,18 +2175,21 @@ impl<'a> Ctx<'a> {
     /// chunk with the same pattern id; without it a placeholder tile is used.
     fn read_pattern_fill(&mut self, body: &'a [u8], id: u32) -> Option<Fill> {
         let v = self.v;
+        // Versions 13 to 15 also hold the longer record of version 16 (Curvexa's patch:
+        // told by its length, as a newer program saves them).
+        let long = v >= 16 || v >= 13 && self.reader_at(body, 4).u32()? >= 0x7a;
         let mut r = self.reader(body);
         r.skip(if v >= 13 { 8 } else { 2 });
         let pattern_id = r.u32()?;
         let w = r.sint()?;
-        let _h = r.sint()?;
+        let h = r.sint()?;
         // Tile offsets (before 9) or 4 unknown bytes.
         r.skip(4);
         let _rcp = r.u16()?;
         let flags = r.u8()?;
         r.skip(if v >= 13 { 6 } else { 1 });
         let front = self.read_color(&mut r)?;
-        r.skip(if v >= 16 {
+        r.skip(if long {
             31
         } else if v >= 13 {
             10
@@ -2189,6 +2205,8 @@ impl<'a> Ctx<'a> {
             (w as f64 * unit).abs()
         };
         let size_mm = if size_mm > 0.01 { size_mm } else { 10.0 };
+        // The tile's own height (Curvexa's patch: it is not always the picture's shape).
+        let size = (!relative && w != 0 && h != 0).then(|| tracedraw_core::Size::new(size_mm, size_mm * (h as f64 / w as f64).abs()));
         // With the tile bitmap at hand, paint it in the two colours.
         if let Some(tile) = self.pattern_tiles.get(&pattern_id) {
             let f = front.to_rgb8();
@@ -2203,7 +2221,7 @@ impl<'a> Ctx<'a> {
                 width_px: tile.width,
                 height_px: tile.height,
                 size_mm,
-                placement: Default::default(),
+                placement: tracedraw_core::style::PatternPlacement { size, ..Default::default() },
             }));
         }
         self.report.warn(format!(
@@ -2254,7 +2272,6 @@ impl<'a> Ctx<'a> {
             ));
             return;
         };
-        let top_down = height_raw < 0;
         let height = height_raw.unsigned_abs();
         // Palette: two BGRx entries right after the header. Black (or the
         // darker entry) is the front colour.
@@ -2286,12 +2303,9 @@ impl<'a> Ctx<'a> {
         }
         let mut front = Vec::with_capacity((width * height) as usize);
         for row in 0..height as usize {
-            let src_row = if top_down {
-                row
-            } else {
-                height as usize - 1 - row
-            };
-            let src = &pixels[src_row * stride..][..stride];
+            // The first stored row is the tile's top one, unlike in other bitmaps
+            // (Curvexa's patch: a version 20 file as CorelDRAW draws it).
+            let src = &pixels[row * stride..][..stride];
             for x in 0..width as usize {
                 let bit = (src[x / 8] >> (7 - (x % 8))) & 1;
                 front.push((bit == 0) == zero_is_front);
@@ -6759,12 +6773,15 @@ impl<'a> Ctx<'a> {
                         if let Some((pts, types)) = self.read_points(&mut r, n) {
                             let (path, _closed) = build_path(&pts, &types);
                             let b = bounds_of(&pts);
+                            // Curvexa's patch: a picture may be stored one unit to the pixel and
+                            // enlarged by its transform, so small ones have a finer limit.
+                            let near = 0.05f64.min(0.002 * rect.width().max(rect.height()));
                             let full = b
                                 .map(|b| {
-                                    (b.x0 - rect.x0).abs() < 0.05
-                                        && (b.y0 - rect.y0).abs() < 0.05
-                                        && (b.x1 - rect.x1).abs() < 0.05
-                                        && (b.y1 - rect.y1).abs() < 0.05
+                                    (b.x0 - rect.x0).abs() < near
+                                        && (b.y0 - rect.y0).abs() < near
+                                        && (b.x1 - rect.x1).abs() < near
+                                        && (b.y1 - rect.y1).abs() < near
                                         && n <= 5
                                 })
                                 .unwrap_or(true);
@@ -6820,6 +6837,10 @@ impl<'a> Ctx<'a> {
         }
         let lut = self.cmyk_lut.as_ref();
         let scale = plan_bitmap_scale(&datas, v, FREE_RAM.load(Ordering::Relaxed));
+        if scale < 1.0 {
+            // Curvexa's patch: said, not only logged.
+            self.report.warn(format!("pictures read at {:.0} % of their size to save memory", scale * 100.0));
+        }
         for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, scale)) {
             match decoded {
                 Some(Ok((id, def))) => {
@@ -11816,6 +11837,14 @@ pub(crate) mod tests {
 
     #[test]
     fn cropped_bitmap_object_becomes_a_clip_frame_and_layer_order_is_reversed() {
+        // In tenths of a micrometre, and (Curvexa's patch) one unit to the pixel.
+        for side in [254_000, 640] {
+            cropped_bitmap(side);
+        }
+    }
+
+    fn cropped_bitmap(side: i32) {
+        let half = side / 2;
         // Same bitmap as the test below, placed in a 25.4 mm square.
         let mut bmp = u32s(&[42]);
         bmp.extend_from_slice(&[0; 50]);
@@ -11823,13 +11852,13 @@ pub(crate) mod tests {
         bmp.extend_from_slice(&[0; 32]);
         bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
         bmp.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
-        let mut c = i32s(&[0, 0, 254_000, 254_000]);
+        let mut c = i32s(&[0, 0, side, side]);
         c.extend_from_slice(&[0; 32]);
         c.extend_from_slice(&u32s(&[42]));
         c.extend_from_slice(&[0; 20]);
         // Crop outline: the lower-left quarter (4 points, move + 3 lines, closed).
         c.extend_from_slice(&u32s(&[4]));
-        c.extend_from_slice(&i32s(&[0, 0, 127_000, 0, 127_000, 127_000, 0, 127_000]));
+        c.extend_from_slice(&i32s(&[0, 0, half, 0, half, half, 0, half]));
         c.extend_from_slice(&[0x00, 0x40, 0x40, 0x48]);
         let cropped = list(
             b"obj ",
@@ -11859,11 +11888,12 @@ pub(crate) mod tests {
         match &shapes[1].kind {
             ShapeKind::ClipFrame { frame, contents } => {
                 let fb = frame.bounds();
-                assert!((fb.width() - 12.7).abs() < 1e-6 && (fb.height() - 12.7).abs() < 1e-6);
+                let half = half as f64 / 1e4;
+                assert!((fb.width() - half).abs() < 1e-6 && (fb.height() - half).abs() < 1e-6);
                 assert_eq!(contents.len(), 1);
                 assert!(matches!(contents[0].kind, ShapeKind::Bitmap { .. }));
                 let cb = contents[0].bounds();
-                assert!((cb.width() - 25.4).abs() < 1e-6);
+                assert!((cb.width() - 2.0 * half).abs() < 1e-6);
             }
             other => panic!("expected a ClipFrame, got {other:?}"),
         }
@@ -15387,7 +15417,7 @@ pub(crate) mod tests {
             ctx.read_fill(c);
         }
         assert!(ctx.report.warnings.is_empty(), "{:?}", ctx.report.warnings);
-        for (fill, size) in [(1, 50.0), (2, 25.4)] {
+        for (fill, size) in [(1, 68.2203), (2, 25.4)] {
             match &ctx.fills[&fill].fill {
                 Fill::Pattern(Pattern::Bitmap { size_mm, .. }) => {
                     assert!((size_mm - size).abs() < 1e-9, "{fill}: {size_mm}");
@@ -15417,6 +15447,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn texture_fill_uses_its_stored_picture() {
+        // The picture's records inside one more 1300 record, the texture's settings after them.
+        let mut p = u32s(&[0x640, 16, 0, 0, 0, 0, 0x514, 36, 1_000_000, 750_000, 0, 0]);
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&u32s(&[500_000, 500_000, 0, 42]));
+        p.extend_from_slice(&[0; 40]);
+        let mut fild = u32s(&[7, 1300, (p.len() + 10) as u32]);
+        fild.extend_from_slice(&u16s(&[11]));
+        fild.extend_from_slice(&u32s(&[0x514, p.len() as u32]));
+        fild.extend_from_slice(&p);
+        let main = riff(b"CDRK", &[chunk(b"bmp ", &bmp_2x2(42)), chunk(b"fild", &fild)].concat());
+        let tree = crate::riff::parse(&main).unwrap();
+        let mut ctx = Ctx::new(&main, &tree, 20);
+        ctx.read_bitmap(tree.root.find(b"bmp ").unwrap());
+        ctx.read_fill(tree.root.find(b"fild").unwrap());
+        let Fill::Pattern(Pattern::Bitmap { width_px, placement, .. }) = &ctx.fills[&7].fill else { panic!("{:?}", ctx.fills[&7].fill) };
+        let size = placement.size.unwrap();
+        assert!(*width_px == 2 && (size.width - 100.0).abs() < 1e-9 && (size.height - 75.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn pattern_tile_bitmap_colours_the_two_colour_pattern() {
         // 8 x 2 one-bit tile: top row 11110000, bottom row 10101010.
         let mut bmpf = u32s(&[77]);
@@ -15426,8 +15477,8 @@ pub(crate) mod tests {
         bmpf.extend_from_slice(&u32s(&[0, 8]));
         bmpf.extend_from_slice(&[0; 16]);
         bmpf.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]); // palette: black, white
-        bmpf.extend_from_slice(&[0b1010_1010, 0, 0, 0]); // bottom row
         bmpf.extend_from_slice(&[0b1111_0000, 0, 0, 0]); // top row
+        bmpf.extend_from_slice(&[0b1010_1010, 0, 0, 0]); // bottom row
         let mut p = vec![0u8; 8];
         p.extend_from_slice(&u32s(&[77]));
         p.extend_from_slice(&i32s(&[254000, 254000]));
@@ -15436,19 +15487,28 @@ pub(crate) mod tests {
         p.push(0);
         p.extend_from_slice(&[0; 6]);
         p.extend_from_slice(&color_bgr(1, 2, 3));
+        // The longer record of version 16, told by its length.
+        let mut long = [&p[..], &[0; 31], &color_bgr(4, 5, 6)].concat();
+        long[4] = 0x7a;
         p.extend_from_slice(&[0; 10]);
         p.extend_from_slice(&color_bgr(4, 5, 6));
         let mut fild = u32s(&[5, 1300, (p.len() + 2) as u32]);
         fild.extend_from_slice(&u16s(&[7]));
         fild.extend_from_slice(&p);
+        let mut fild2 = u32s(&[6, 1300, (long.len() + 2) as u32]);
+        fild2.extend_from_slice(&u16s(&[7]));
+        fild2.extend_from_slice(&long);
         let main = riff(
             b"CDRD",
-            &[chunk(b"bmpf", &bmpf), chunk(b"fild", &fild)].concat(),
+            &[chunk(b"bmpf", &bmpf), chunk(b"fild", &fild), chunk(b"fild", &fild2)].concat(),
         );
         let tree = crate::riff::parse(&main).unwrap();
         let mut ctx = Ctx::new(&main, &tree, 13);
         ctx.read_pattern_tile(tree.root.find(b"bmpf").unwrap());
-        ctx.read_fill(tree.root.find(b"fild").unwrap());
+        for c in tree.root.find_all(b"fild") {
+            ctx.read_fill(c);
+        }
+        assert_eq!(ctx.fills[&5].fill, ctx.fills[&6].fill);
         match &ctx.fills[&5].fill {
             Fill::Pattern(Pattern::Bitmap {
                 width_px,

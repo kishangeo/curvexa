@@ -917,6 +917,8 @@ impl Shape {
                     })
                     .collect()
             }
+            // A picture has no fill, even if a file gives it one.
+            Geometry::Image { .. } => vec![Shape { fill: Fill::None, ..self.clone() }],
             _ => match &self.fill {
                 Fill::Pattern(p) => pattern::expand(self, p),
                 Fill::Texture(t) => pattern::expand(self, &t.as_pattern()),

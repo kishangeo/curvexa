@@ -350,7 +350,10 @@ fn inflate_cmpr(
         log::warn!("cmpr block at {first} skipped: the file has inflated past {cap} bytes");
         return Vec::new();
     }
-    let Some(chunks) = inflate_cpng(buf, first, second.min(end)) else {
+    // Curvexa's patch: as long as the block says it is, within the limit for data streams
+    // (a version 15 file with 667 MB of pictures lost the last one).
+    let declared = u32le(buf, pos + 4).unwrap_or(0) as u64 + 1;
+    let Some(chunks) = inflate_cpng_max(buf, first, second.min(end), crate::container::member_limit(declared)) else {
         log::warn!("cmpr block at {first} could not be inflated");
         return Vec::new();
     };

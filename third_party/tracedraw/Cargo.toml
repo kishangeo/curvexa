@@ -1,5 +1,6 @@
 # Curvexa: a copy of TraceDraw (rev baf2175b, MIT OR Apache-2.0) trimmed to the crates its
-# CorelDRAW reader needs, with a patch: named spot colours (PANTONE etc.) in version 13+ fills.
+# CorelDRAW reader needs, with patches, each marked "Curvexa's patch": named spot colours
+# (PANTONE etc.) in version 13+ fills, pattern and texture fills, paragraph text, CMX and writing.
 [workspace]
 resolver = "2"
 # Patched copies of dependencies, not workspace members (vendor/README.md).

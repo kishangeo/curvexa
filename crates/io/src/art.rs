@@ -291,7 +291,7 @@ pub fn mask(contents: Vec<Shape>, mask: &Mask) -> Vec<Shape> {
     let at = b.origin().to_vec2();
     s.transform = Affine::translate(-at) * s.transform;
     s = Shape { stroke: None, together: true, ..Shape::new(Geometry::Group(vec![s]), Affine::translate(at)) };
-    s.mask = Some(Box::new(Fill::Pattern(Box::new(Pattern { tile: Tile::Bitmap { png: png.into() }, w: b.width(), h: b.height(), angle: 0.0, offset: 0.0, shift_columns: false, mirror_x: false, mirror_y: false }))));
+    s.mask = Some(Box::new(Fill::Pattern(Box::new(Pattern::new(Tile::Bitmap { png: png.into() }, b.width(), b.height())))));
     vec![s]
 }
 

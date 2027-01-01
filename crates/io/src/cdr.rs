@@ -186,9 +186,9 @@ fn fill(f: &td::Fill, report: &mut Report) -> Fill {
             Fill::Texture(Texture { kind, a: color(t.color_a), b: color(t.color_b), scale: t.scale, seed: t.seed, angle: 0.0, softness: 0.0, detail: 5 })
         }
         td::Fill::Pattern(td::style::Pattern::Bitmap { png, width_px, height_px, size_mm, placement }) => {
-            let h = size_mm * *height_px as f64 / (*width_px).max(1) as f64;
+            let (w, h) = placement.size.map_or((*size_mm, size_mm * *height_px as f64 / (*width_px).max(1) as f64), |s| (s.width, s.height));
             let tile = curvexa_core::pattern::Tile::Bitmap { png: png.arc().clone() };
-            Fill::Pattern(Box::new(curvexa_core::pattern::Pattern { angle: placement.rotation, ..curvexa_core::pattern::Pattern::new(tile, *size_mm, h) }))
+            Fill::Pattern(Box::new(curvexa_core::pattern::Pattern { angle: placement.rotation, ..curvexa_core::pattern::Pattern::new(tile, w, h) }))
         }
         td::Fill::Pattern(td::style::Pattern::Vector { shapes, tile, placement }) => {
             // Tile shapes are in millimetres with Y up from the tile's bottom-left corner.
@@ -434,6 +434,10 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
         td::ShapeKind::Ellipse { rect, arc: None } => {
             (Geometry::Ellipse { rx: rect.width() / 2.0, ry: rect.height() / 2.0 }, Affine::translate(rect.center().to_vec2()))
         }
+        td::ShapeKind::Ellipse { arc: Some(a), .. } if !a.pie => {
+            fill = Fill::None; // An arc is an open curve too; only a pie is a closed shape.
+            (Geometry::Path(s.local_path()), Affine::IDENTITY)
+        }
         td::ShapeKind::Path { path, closed } => {
             if !closed {
                 fill = Fill::None; // CorelDRAW never fills open curves.
@@ -603,6 +607,27 @@ fn convert_kind(s: &td::Shape, outer: Affine, acc: Affine, next_id: &mut u64, re
                 }
             }
             _ => report.note("live effects left out"),
+        }
+    }
+    // Pattern tiles start at the object's lower left corner and stand upright on the page. The
+    // space of drawn shapes is Y up, that of the tiles Y down: such a shape is turned over.
+    let (mut geometry, mut local) = (geometry, local);
+    let mut tiled: Vec<&mut Fill> = [Some(&mut fill), tmask.as_deref_mut()].into_iter().flatten().filter(|f| matches!(f, Fill::Pattern(_))).collect();
+    if !tiled.is_empty() {
+        match &mut geometry {
+            Geometry::Path(p) => {
+                *p = Affine::FLIP_Y * std::mem::take(p);
+                local *= Affine::FLIP_Y;
+            }
+            Geometry::Rect { h, .. } => local *= Affine::translate((0.0, *h)) * Affine::FLIP_Y,
+            Geometry::Ellipse { .. } => local *= Affine::FLIP_Y,
+            _ => {}
+        }
+        let b = kurbo::Shape::bounding_box(&geometry.to_local_path());
+        for f in &mut tiled {
+            if let Fill::Pattern(p) = f {
+                p.origin = [b.x0, b.y1];
+            }
         }
     }
     let stroke = s.stroke.as_ref().map(|st| {
@@ -783,6 +808,40 @@ mod tests {
             assert!(h.center().y > 44.0 * MM && h.center().y < 46.0 * MM, "v{version} head on the line {h:?}");
             // Open: no fill area.
             assert!(curvexa_core::outline::closed_only(&shapes[3].to_path()).elements().is_empty());
+        }
+    }
+
+    /// A pattern's first tile stands upright in the object's lower left corner, as CorelDRAW draws it.
+    #[test]
+    fn pattern_tiles_start_at_the_lower_left() {
+        let mut tri = kurbo::BezPath::new();
+        tri.move_to((13.0, 21.0));
+        tri.line_to((60.0, 21.0));
+        tri.line_to((30.0, 70.0));
+        tri.close_path();
+        let r = td::Rect::new(13.0, 21.0, 60.0, 70.0);
+        for kind in [td::ShapeKind::Rect { rect: r, radius: 0.0, corners: None }, td::ShapeKind::Ellipse { rect: r, arc: None }, td::ShapeKind::Path { path: tri, closed: true }] {
+            let mut s = td::Shape::new(td::ShapeId(1), kind);
+            let png = crate::psd::png(1, 1, &[9, 9, 9, 255]).unwrap();
+            s.fill = td::Fill::Pattern(td::style::Pattern::Bitmap { png: png.into(), width_px: 1, height_px: 1, size_mm: 20.0, placement: Default::default() });
+            let out = convert(&s, Affine::FLIP_Y, Affine::IDENTITY, &mut 1, &mut Report::default()).unwrap();
+            assert_eq!(out.bbox(), kurbo::Rect::new(13.0, -70.0, 60.0, -21.0));
+            let tiles: Vec<Affine> = out.leaves().iter().filter(|l| matches!(l.geometry, Geometry::Image { .. })).map(|l| l.transform).collect();
+            assert!(tiles.iter().all(|t| t.as_coeffs()[3] > 0.0), "upright");
+            assert!(tiles.iter().any(|t| (t.translation() - kurbo::Vec2::new(13.0, -41.0)).hypot() < 1e-9), "{tiles:?}");
+        }
+    }
+
+    /// An ellipse's arc stays open and empty, its pie is closed and filled.
+    #[test]
+    fn arcs_are_open_and_pies_are_closed() {
+        for pie in [false, true] {
+            let arc = Some(td::document::EllipseArc { start_deg: 40.0, end_deg: 320.0, pie, inner: 0.0 });
+            let mut s = td::Shape::new(td::ShapeId(1), td::ShapeKind::Ellipse { rect: td::Rect::new(0.0, 0.0, 40.0, 30.0), arc });
+            s.fill = td::Fill::Solid(td::Color::rgb8(200, 0, 0));
+            let out = convert(&s, Affine::IDENTITY, Affine::IDENTITY, &mut 1, &mut Report::default()).unwrap();
+            assert_eq!(out.fill == Fill::None, !pie);
+            assert_eq!(curvexa_core::outline::closed_only(&out.to_path()).elements().is_empty(), !pie);
         }
     }
 

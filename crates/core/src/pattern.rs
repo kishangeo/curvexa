@@ -27,6 +27,9 @@ pub struct Pattern {
     pub mirror_x: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror_y: bool,
+    /// A corner where tiles meet, in the object's own space; the rows and columns run both ways from it.
+    #[serde(default)]
+    pub origin: [f64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ const MAX_BITMAP_TILES: usize = 2_000;
 impl Pattern {
     /// `tile` repeated every `w` x `h`, upright and unshifted.
     pub fn new(tile: Tile, w: f64, h: f64) -> Pattern {
-        Pattern { tile, w, h, angle: 0.0, offset: 0.0, shift_columns: false, mirror_x: false, mirror_y: false }
+        Pattern { tile, w, h, angle: 0.0, offset: 0.0, shift_columns: false, mirror_x: false, mirror_y: false, origin: [0.0, 0.0] }
     }
 
     /// A colour standing in for the whole pattern (when it cannot be drawn tile by tile).
@@ -91,7 +94,7 @@ impl Pattern {
     /// Where each tile goes (object-local), for tiles covering `area`.
     fn places(&self, area: Rect) -> Option<Vec<Affine>> {
         let (w, h) = (self.w.max(1e-6), self.h.max(1e-6));
-        let turn = Affine::rotate(-self.angle.to_radians());
+        let turn = Affine::translate((self.origin[0], self.origin[1])) * Affine::rotate(-self.angle.to_radians());
         let r = (turn.inverse() * area.to_path(0.1)).bounding_box();
         // One spare tile each way covers the room a row or column offset opens up.
         let spare = if self.offset != 0.0 { 1 } else { 0 };
@@ -118,7 +121,7 @@ impl Pattern {
 }
 
 /// The drawable pieces of `s`, whose fill is `p`: the tiles clipped to it, then its outline.
-// Limitation: tiles are anchored to the object's local origin and turn with it (CorelDRAW's
+// Limitation: tiles are anchored in the object's own space and turn with it (CorelDRAW's
 // "transform with object"); outlines inside vector tiles keep their width whatever the tile size.
 pub fn expand(s: &Shape, p: &Pattern) -> Vec<Shape> {
     let local = outline::closed_only(&s.geometry.to_local_path());
@@ -217,6 +220,15 @@ pub fn expand(s: &Shape, p: &Pattern) -> Vec<Shape> {
 mod tests {
     use super::*;
     use kurbo::Point;
+
+    /// A picture keeps its own look whatever fill it carries (files give some a pattern).
+    #[test]
+    fn a_picture_has_no_fill() {
+        let mut s = Shape::new(Geometry::Image { w: 40.0, h: 20.0, png: vec![].into() }, Affine::IDENTITY);
+        s.fill = Fill::Pattern(Box::new(Pattern::new(Tile::TwoColor { rows: preset("Checker"), fore: Color::BLACK, back: None }, 10.0, 10.0)));
+        let pieces = s.leaves();
+        assert!(pieces.len() == 1 && matches!(pieces[0].geometry, Geometry::Image { .. }) && pieces[0].fill == Fill::None);
+    }
 
     #[test]
     fn two_colour_and_vector_tiles() {
