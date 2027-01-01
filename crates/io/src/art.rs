@@ -194,13 +194,13 @@ fn extent(shapes: &[Shape]) -> Option<Rect> {
         .reduce(|a, b| a.union(b))
 }
 
-fn covers(a: Rect, b: Rect) -> bool {
+pub(crate) fn covers(a: Rect, b: Rect) -> bool {
     let a = a.inflate(0.01, 0.01);
     a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1
 }
 
 /// `path` when it is an upright rectangle.
-fn as_rect(path: &BezPath) -> Option<Rect> {
+pub(crate) fn as_rect(path: &BezPath) -> Option<Rect> {
     let b = path.bounding_box();
     let corner = |p: Point| ((p.x - b.x0).abs() < 1e-3 || (p.x - b.x1).abs() < 1e-3) && ((p.y - b.y0).abs() < 1e-3 || (p.y - b.y1).abs() < 1e-3);
     let straight = path.elements().iter().all(|e| match e {

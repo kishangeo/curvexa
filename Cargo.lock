@@ -1047,6 +1047,7 @@ dependencies = [
  "curvexa-render",
  "curvexa-trace",
  "dxf",
+ "encoding_rs",
  "flate2",
  "getrandom",
  "hayro-interpret",

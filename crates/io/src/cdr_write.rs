@@ -75,14 +75,13 @@ impl Ctx<'_> {
 /// Windows metafiles (OLE objects' cached pictures, barcodes): Curvexa's own
 /// EMF/WMF reader, its objects handed back in TraceDraw's millimetres, Y up.
 fn play_metafile(bytes: &[u8], ids: &mut td::id::IdSource) -> Option<(Vec<td::Shape>, td::Size)> {
-    let (doc, _) = crate::emf::import(bytes).ok()?;
+    let (doc, _, (w, h)) = crate::emf::sized(bytes).ok()?;
     let page = doc.pages.first()?;
     let to_td = Affine::new([1.0 / MM, 0.0, 0.0, -1.0 / MM, 0.0, page.height / MM]);
     let mut report = Report::default();
     let mut cx = Ctx { ids, report: &mut report, version: u16::MAX, world: Affine::IDENTITY };
     let shapes: Vec<td::Shape> = page.layers.iter().flat_map(|l| &l.shapes).flat_map(|s| convert(s, to_td, &mut cx)).collect();
-    // emf::import pads the page by 4 pt past the drawing; the picture's frame is without it.
-    (!shapes.is_empty()).then(|| (shapes, td::Size::new((page.width - 4.0).max(1.0) / MM, (page.height - 4.0).max(1.0) / MM)))
+    (!shapes.is_empty()).then(|| (shapes, td::Size::new(w / MM, h / MM)))
 }
 
 /// Lets the CorelDRAW reader draw embedded metafiles (once per process).

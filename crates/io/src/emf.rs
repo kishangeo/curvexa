@@ -1,11 +1,13 @@
 //! Windows metafile import: EMF (enhanced) and WMF (16-bit, with or without
 //! the placeable header). Lines, polygons, Béziers, rectangles, ellipses,
-//! paths, pens, brushes, mapping modes, world transforms and text.
+//! arcs, paths, clips, pens, brushes, pictures, mapping modes, world transforms and text.
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
-use curvexa_core::{Color, Document, Fill, Geometry, Shape, Stroke, text};
-use kurbo::{Affine, BezPath, Point, Shape as _};
-use std::collections::BTreeMap;
+use crate::art;
+use curvexa_core::text::TextSpan;
+use curvexa_core::{Blend, BoolOp, Cap, Color, Document, Fill, Geometry, Join, Shape, Stroke, boolean, text};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _};
+use std::{collections::BTreeMap, rc::Rc};
 
 const MM: f64 = 72.0 / 25.4;
 
@@ -26,19 +28,139 @@ impl Report {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Obj {
-    Pen { width: f64, color: Color, none: bool },
-    Brush { color: Color, none: bool },
-    Font { height: f64 },
+/// A font as the metafile asks for it, its family one this system has.
+#[derive(Clone, Debug)]
+struct Font {
+    /// Logical units: above 0 the height of the line, below 0 that of the letters.
+    height: f64,
+    /// Degrees, anticlockwise.
+    turn: f64,
+    family: String,
+    /// Not the family asked for, but one like it.
+    stand_in: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    charset: u8,
 }
+
+impl Font {
+    fn new(face: &str, pitch: u8) -> Font {
+        let (family, bold, italic, stand_in) = family(face, pitch);
+        Font { height: 12.0, turn: 0.0, family, stand_in, bold, italic, underline: false, strike: false, charset: 0 }
+    }
+}
+
+/// The installed family for a font's name, and the style the name itself asks for ("Verdana Bold").
+/// A font this system lacks gets one of the kind (`pitch`) that Windows would take.
+fn family(face: &str, pitch: u8) -> (String, bool, bool, bool) {
+    static KNOWN: std::sync::LazyLock<std::collections::HashMap<String, String>> =
+        std::sync::LazyLock::new(|| text::fonts().faces().flat_map(|f| f.families.iter().map(|(n, _)| (n.to_lowercase(), n.clone()))).collect());
+    let (mut name, mut bold, mut italic) = (face.trim(), false, false);
+    loop {
+        if let Some(n) = KNOWN.get(&name.to_lowercase()) {
+            return (n.clone(), bold, italic, false);
+        }
+        let low = name.to_lowercase();
+        let Some((style, n)) = ["bold", "italic", "oblique", "regular"].iter().find_map(|w| low.ends_with(w).then(|| (*w, name.len() - w.len()))) else { break };
+        (bold, italic) = (bold || style == "bold", italic || matches!(style, "italic" | "oblique"));
+        name = name.get(..n).unwrap_or("").trim_end_matches([' ', '-', ',']);
+    }
+    let low = name.to_lowercase();
+    let like = match pitch >> 4 {
+        _ if low.starts_with("helv") || low.starts_with("arial") => "Arial",
+        _ if low.starts_with("times") || low.starts_with("tms") => "Times New Roman",
+        _ if low.starts_with("courier") => "Courier New",
+        1 => "Times New Roman",
+        3 => "Courier New",
+        _ => "Arial",
+    };
+    (like.into(), bold, italic, true)
+}
+
+#[derive(Clone, Debug)]
+struct Pen {
+    width: f64,
+    color: Color,
+    none: bool,
+    /// As wide as it says; others are a hairline up to one unit.
+    exact: bool,
+    /// As in [`Stroke::dash`].
+    dash: Vec<f64>,
+    cap: Cap,
+    join: Join,
+}
+
+impl Pen {
+    fn thin(color: Color, none: bool) -> Pen {
+        Pen { width: 1.0, color, none, exact: false, dash: vec![], cap: Cap::Butt, join: Join::Miter }
+    }
+
+    /// From a pen's style word; `own` are the lengths a pen with its own dashes lists.
+    fn styled(style: u32, width: f64, color: Color, own: &[f64]) -> Pen {
+        let exact = style & 0x1_0000 != 0;
+        // A plain pen of more than one unit is always solid, with round ends.
+        let wide = !exact && width > 1.0;
+        let dash: &[f64] = match (style & 0xF, exact) {
+            _ if wide => &[],
+            (1, true) => &[3.0, 1.0],
+            (2, true) => &[1.0, 1.0],
+            (3, true) => &[3.0, 1.0, 1.0, 1.0],
+            (4, true) => &[3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            // Pixels of the screen, as points.
+            (1, _) => &[13.5, 4.5],
+            (2, _) => &[2.25, 2.25],
+            (3, _) => &[6.75, 4.5, 2.25, 4.5],
+            (4, _) => &[6.75, 2.25, 2.25, 2.25, 2.25, 2.25],
+            (7, _) => own,
+            _ => &[],
+        };
+        let per = if style & 0xF == 7 && exact { 1.0 / width.max(1e-9) } else { 1.0 };
+        Pen {
+            width,
+            color,
+            none: style & 0xF == 5,
+            exact,
+            dash: dash.iter().map(|d| d * per).collect(),
+            cap: match style & 0xF00 {
+                _ if !exact && !wide => Cap::Butt,
+                0x100 => Cap::Square,
+                0x200 => Cap::Butt,
+                _ => Cap::Round,
+            },
+            join: match style & 0xF000 {
+                _ if !exact && !wide => Join::Miter,
+                0x1000 => Join::Bevel,
+                0x2000 => Join::Miter,
+                _ => Join::Round,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Obj {
+    Pen(Pen),
+    Brush { color: Color, none: bool },
+    Font(Rc<Font>),
+}
+
+/// The area drawing is kept to, in page points, and whether it is filled even-odd.
+type Clip = Rc<(BezPath, bool)>;
 
 #[derive(Clone)]
 struct State {
-    pen: (f64, Color, bool),
+    pen: Pen,
     brush: (Color, bool),
-    font: f64,
+    font: Rc<Font>,
     text_color: Color,
+    /// What lies behind text, and whether it shows.
+    back: (Color, bool),
+    /// Windows' TA_ flags.
+    align: u32,
+    /// Extra room after each letter (logical units).
+    spread: f64,
     even_odd: bool,
     map_mode: u32,
     win_org: Point,
@@ -47,15 +169,19 @@ struct State {
     vp_ext: (f64, f64),
     world: Affine,
     cur: Point,
+    clip: Option<Clip>,
 }
 
 impl State {
     fn new() -> State {
         State {
-            pen: (1.0, Color::BLACK, false),
+            pen: Pen::thin(Color::BLACK, false),
             brush: (Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }, false),
-            font: 12.0,
+            font: Rc::new(Font::new("Arial", 0)),
             text_color: Color::BLACK,
+            back: (Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }, true),
+            align: 0,
+            spread: 0.0,
             even_odd: true,
             map_mode: 1,
             win_org: Point::ZERO,
@@ -64,7 +190,37 @@ impl State {
             vp_ext: (1.0, 1.0),
             world: Affine::IDENTITY,
             cur: Point::ZERO,
+            clip: None,
         }
+    }
+
+    /// Keeps drawing to `by` (page points) as well (mode 1), or takes the other modes of
+    /// Windows' regions: 2 or, 3 xor, 4 without, 5 only `by`.
+    fn cut(&mut self, by: BezPath, mode: u32) {
+        let (by, even_odd) = (art::force_closed(&by), self.even_odd);
+        let all = || Rc::new((Rect::new(-1e5, -1e5, 1e5, 1e5).to_path(0.1), false));
+        let new = match (mode, self.clip.clone()) {
+            (5, _) | (1, None) => (by, even_odd),
+            (1, Some(c)) => match (art::as_rect(&c.0), art::as_rect(&by)) {
+                _ if c.0.elements().is_empty() || by.elements().is_empty() => (BezPath::new(), false),
+                (Some(a), Some(b)) => {
+                    let r = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+                    (if r.x1 > r.x0 && r.y1 > r.y0 { r.to_path(0.1) } else { BezPath::new() }, false)
+                }
+                (Some(a), None) if art::covers(a, by.bounding_box()) => (by, even_odd),
+                (None, Some(b)) if art::covers(b, c.0.bounding_box()) => return,
+                // Where the outlines are too tangled to combine, the smaller one counts.
+                _ => (boolean(&c.0, &by, BoolOp::Intersect).unwrap_or_else(|_| if c.0.bounding_box().area() < by.bounding_box().area() { c.0.clone() } else { by }), false),
+            },
+            (_, c) => {
+                let op = if mode == 2 { BoolOp::Union } else if mode == 3 { BoolOp::Xor } else { BoolOp::Difference };
+                match boolean(&c.unwrap_or_else(all).0, &by, op) {
+                    Ok(p) => (p, false),
+                    Err(_) => return,
+                }
+            }
+        };
+        self.clip = Some(Rc::new(new));
     }
 }
 
@@ -93,82 +249,207 @@ impl Reader<'_> {
     fn f32(&self, at: usize) -> f64 {
         f32::from_bits(self.u32(at)) as f64
     }
+    fn u8(&self, at: usize) -> u8 {
+        self.b.get(at).copied().unwrap_or(0)
+    }
+    fn rect32(&self, at: usize) -> Rect {
+        Rect::new(self.i32(at) as f64, self.i32(at + 4) as f64, self.i32(at + 8) as f64, self.i32(at + 12) as f64)
+    }
+    /// The rectangles of a region (RGNDATA) at `at`, in device units.
+    fn region(&self, at: usize) -> BezPath {
+        let n = (self.u32(at + 8) as usize).min(self.b.len() / 16);
+        (0..n).flat_map(|i| self.rect32(at + 32 + i * 16).to_path(0.1)).collect()
+    }
 }
 
 /// Collects the drawing: logical coordinates go to page points through the
 /// current mapping.
 struct Out {
     shapes: Vec<Shape>,
-    /// Logical (world) units to page points, outside the window/viewport mapping.
+    /// The objects since the clip last changed, and that clip.
+    run: Vec<Shape>,
+    under: Option<Clip>,
+    /// Device units to page points.
     device_to_pt: Affine,
+    /// Points that one device unit stands for by the file's own word: what lengths in millimetres go by.
+    unit: (f64, f64),
     report: Report,
 }
 
 impl Out {
+    fn new(device_to_pt: Affine, unit: (f64, f64)) -> Out {
+        Out { shapes: vec![], run: vec![], under: None, device_to_pt, unit, report: Report::default() }
+    }
+
     fn to_page(&self, st: &State) -> Affine {
         let (sx, sy) = match st.map_mode {
             // Anisotropic / isotropic: window to viewport.
             7 | 8 => (st.vp_ext.0 / st.win_ext.0, st.vp_ext.1 / st.win_ext.1),
+            // Fixed physical modes: logical units are a set size, y up.
+            m @ 2..=6 => {
+                let u = [0.1 * MM, 0.01 * MM, 0.254 * MM, 0.0254 * MM, 0.05][m as usize - 2];
+                (u / self.unit.0, -u / self.unit.1)
+            }
             _ => (1.0, 1.0),
         };
         let logical = Affine::translate(st.vp_org.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-st.win_org.to_vec2());
-        // Fixed physical modes: logical units are a set size, y up.
-        let physical = match st.map_mode {
-            2 => Some(0.1 * MM),
-            3 => Some(0.01 * MM),
-            4 => Some(0.254 * MM),
-            5 => Some(0.0254 * MM),
-            6 => Some(72.0 / 1440.0),
-            _ => None,
+        self.device_to_pt * logical * st.world
+    }
+
+    /// Adds an object, which shows inside the clip only.
+    fn push(&mut self, st: &State, s: Shape) {
+        let same = match (&self.under, &st.clip) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a == b,
+            (a, b) => a.is_none() && b.is_none(),
         };
-        match physical {
-            Some(u) => Affine::scale_non_uniform(u, -u) * Affine::translate(-st.win_org.to_vec2()) * st.world,
-            None => self.device_to_pt * logical * st.world,
+        if !same {
+            self.settle();
+            self.under = st.clip.clone();
         }
+        if let Some(c) = &st.clip {
+            let w = s.stroke.as_ref().map_or(0.0, |k| k.width);
+            let (a, b) = (s.bbox().inflate(w, w), c.0.bounding_box());
+            if c.0.elements().is_empty() || a.x1 < b.x0 || a.x0 > b.x1 || a.y1 < b.y0 || a.y0 > b.y1 {
+                return;
+            }
+        }
+        self.run.push(s);
+        self.report.objects += 1;
+    }
+
+    fn settle(&mut self) {
+        let run = std::mem::take(&mut self.run);
+        self.shapes.extend(match &self.under {
+            Some(c) => art::clip(&c.0, c.1, run),
+            None => run,
+        });
     }
 
     fn emit(&mut self, st: &State, path: BezPath, fill: bool, stroke: bool) {
-        if path.elements().len() < 2 {
+        self.emit_page(st, self.to_page(st) * path, fill, stroke);
+    }
+
+    /// As [`Out::emit`], for a path in page points already.
+    fn emit_page(&mut self, st: &State, page: BezPath, fill: bool, stroke: bool) {
+        if page.elements().len() < 2 {
             return;
         }
-        let m = self.to_page(st);
-        let page = m * path;
         let mut s = Shape::new(Geometry::Path(page), Affine::IDENTITY);
         s.even_odd = st.even_odd;
         s.fill = if fill && !st.brush.1 { Fill::Solid(st.brush.0) } else { Fill::None };
-        let scale = m.determinant().abs().sqrt();
-        s.stroke = (stroke && !st.pen.2).then(|| Stroke::solid(st.pen.1, if st.pen.0 <= 1.0 { 0.0 } else { st.pen.0 * scale }));
+        let scale = self.to_page(st).determinant().abs().sqrt();
+        s.stroke = (stroke && !st.pen.none).then(|| {
+            let mut k = Stroke::solid(st.pen.color, if st.pen.exact || st.pen.width > 1.0 { st.pen.width * scale } else { 0.0 });
+            (k.dash, k.cap, k.join) = (st.pen.dash.clone(), st.pen.cap, st.pen.join);
+            k
+        });
         if s.fill == Fill::None && s.stroke.is_none() {
             return;
         }
-        self.shapes.push(s);
-        self.report.objects += 1;
+        self.push(st, s);
     }
 
-    fn text(&mut self, st: &State, at: Point, s: String) {
+    /// An area filled with `color` (a blit without a picture, a cell's background).
+    fn area(&mut self, st: &State, area: Rect, color: Color) {
+        let mut s = Shape::new(Geometry::Path(self.to_page(st) * area.to_path(0.1)), Affine::IDENTITY);
+        (s.fill, s.stroke) = (Fill::Solid(color), None);
+        if area.width() != 0.0 && area.height() != 0.0 {
+            self.push(st, s);
+        }
+    }
+
+    /// The area a blit without a picture fills: with the brush, black or white.
+    fn blit(&mut self, st: &State, area: Rect, rop: u32) {
+        let grey = |v| Color::Rgb { r: v, g: v, b: v };
+        match rop {
+            0x00F0_0021 if !st.brush.1 => self.area(st, area, st.brush.0),
+            0x0000_0042 => self.area(st, area, grey(0.0)),
+            0x00FF_0062 => self.area(st, area, grey(1.0)),
+            _ => {}
+        }
+    }
+
+    /// Text at `at`; `steps` are the ways from each letter to the next (logical units), if given.
+    fn text(&mut self, st: &mut State, at: Point, s: String, steps: &[f64]) {
+        let f = st.font.clone();
+        let m = self.to_page(st);
+        let c = m.as_coeffs();
+        let (sx, sy) = (c[0].hypot(c[1]), c[2].hypot(c[3]));
+        let (up, down) = text::reach(&f.family, f.bold, f.italic);
+        let em = match f.height {
+            0.0 => 12.0,
+            h if h > 0.0 => h / (up + down),
+            h => -h,
+        };
+        let size = (em * sy).max(0.1);
+        let n = s.chars().count();
+        let run = TextSpan { text: s.clone(), bold: f.bold, italic: f.italic, underline: f.underline, strike: f.strike, ..Default::default() };
+        let carets = text::carets(std::slice::from_ref(&run), &f.family, size, size, text::Align::Left);
+        let natural = carets.last().map_or(0.0, |c| c.0);
+        let given = steps.iter().sum::<f64>() * sx;
+        let width = if given > 0.0 { given } else { natural + st.spread * sx * n as f64 };
+        // Up to where the last letter begins: some programs give that one no step.
+        let (natural, width_set) = match steps.split_last() {
+            Some((_, rest)) if n > 1 && given > 0.0 => (if carets.len() > n { carets[n - 1].0 } else { natural }, if carets.len() > n { rest.iter().sum::<f64>() * sx } else { given }),
+            _ => (natural, width),
+        };
+        // Set as wide as the metafile says: a justified line by its spaces, others by a stretch.
+        let (mut stretch, mut para) = (1.0, text::Para::default());
+        let spaces = s.chars().filter(|c| *c == ' ').count();
+        if natural > 0.0 && n > 1 && width_set > 0.0 {
+            stretch = (width_set / natural).clamp(0.3, 3.0);
+            if stretch > 1.03 && spaces > 0 && !f.stand_in {
+                (stretch, para.word_spacing) = (1.0, (width_set - natural) / spaces as f64);
+            }
+        }
+        let from = if st.align & 1 != 0 { st.cur } else { at };
+        if st.align & 1 != 0 {
+            st.cur.x += width / sx.max(1e-9);
+        }
         if s.trim().is_empty() {
             return;
         }
-        let m = self.to_page(st);
-        let size = (st.font.abs() * m.determinant().abs().sqrt()).max(1.0);
-        // Metafile text is placed by its top-left corner (TA_TOP, the default).
-        let p = m * at + kurbo::Vec2::new(0.0, size * 0.85);
-        let geometry = Geometry::Text { text: s, font: "Arial".into(), size, spans: vec![], align: text::Align::Left, wrap: None, para: Default::default() };
-        let mut t = Shape::new(geometry, Affine::translate(p.to_vec2()));
+        let x = match st.align & 6 {
+            6 => -width / 2.0,
+            2 => -width,
+            _ => 0.0,
+        };
+        let y = match st.align & 24 {
+            24 => 0.0,
+            8 => -down * size,
+            _ => up * size,
+        };
+        let w = st.world.as_coeffs();
+        let turned = if w[1] != 0.0 || w[2] != 0.0 || w[0] < 0.0 { c[1].atan2(c[0]) } else { 0.0 };
+        let place = Affine::translate((m * from).to_vec2()) * Affine::rotate(turned - f.turn.to_radians()) * Affine::translate((x, y));
+        if st.back.1 && st.back.0 != (Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }) {
+            let mut b = Shape::new(Geometry::Path(place * Rect::new(0.0, -up * size, width, down * size).to_path(0.1)), Affine::IDENTITY);
+            (b.fill, b.stroke) = (Fill::Solid(st.back.0), None);
+            self.push(st, b);
+        }
+        let plain = !(f.bold || f.italic || f.underline || f.strike);
+        let geometry = Geometry::Text { text: s, font: f.family.clone(), size, spans: if plain { vec![] } else { vec![run] }, align: text::Align::Left, wrap: None, para };
+        let mut t = Shape::new(geometry, if (stretch - 1.0).abs() > 0.002 { place * Affine::scale_non_uniform(stretch, 1.0) } else { place });
         (t.fill, t.stroke) = (Fill::Solid(st.text_color), None);
-        self.shapes.push(t);
-        self.report.objects += 1;
+        self.push(st, t);
     }
 
     /// A device-independent bitmap (`header` = BITMAPINFO, `bits` = pixel rows) drawn
     /// into the logical rectangle at `dest` (origin, size), from source pixels `src` (x, y, w, h).
-    fn bitmap(&mut self, st: &State, header: &[u8], bits: &[u8], dest: (Point, (f64, f64)), src: (i32, i32, i32, i32)) {
-        let Some((w, h, rgba)) = decode_dib(header, bits) else { return self.skip("unreadable bitmaps".into()) };
+    fn bitmap(&mut self, st: &State, header: &[u8], bits: &[u8], dest: (Point, (f64, f64)), src: (i32, i32, i32, i32), how: Blit) {
+        let Some((w, h, mut rgba)) = decode_dib(header, bits) else { return self.skip("unreadable bitmaps".into()) };
         // The part of the bitmap the record copies.
         let (sx, sy) = (src.0.clamp(0, w as i32) as u32, src.1.clamp(0, h as i32) as u32);
         let (sw, sh) = (if src.2 > 0 { src.2 as u32 } else { w }.min(w - sx), if src.3 > 0 { src.3 as u32 } else { h }.min(h - sy));
         if sw == 0 || sh == 0 {
             return;
+        }
+        match how {
+            Blit::Alpha(_, true) => rgba.chunks_mut(4).filter(|p| p[3] > 0).for_each(|p| (0..3).for_each(|i| p[i] = (p[i] as u32 * 255 / p[3] as u32).min(255) as u8)),
+            Blit::Alpha(_, false) => rgba.chunks_mut(4).for_each(|p| p[3] = 255),
+            Blit::Without(c) => rgba.chunks_mut(4).filter(|p| p[..3] == c.to_le_bytes()[..3]).for_each(|p| p[3] = 0),
+            Blit::Rop(0x0033_0008) => rgba.chunks_mut(4).for_each(|p| (0..3).for_each(|i| p[i] = 255 - p[i])),
+            Blit::Rop(_) => {}
         }
         let mut part = Vec::with_capacity(sw as usize * sh as usize * 4);
         for y in sy..sy + sh {
@@ -181,13 +462,32 @@ impl Out {
         let local = Affine::translate(o.to_vec2()) * Affine::scale_non_uniform(cw.signum(), ch.signum());
         let mut s = Shape::new(Geometry::Image { w: cw.abs(), h: ch.abs(), png: png.into() }, self.to_page(st) * local);
         s.stroke = None;
-        self.shapes.push(s);
-        self.report.objects += 1;
+        // A see-through picture comes as its mask ("and") and then its colours ("or").
+        s.blend = match how {
+            Blit::Rop(0x0088_00C6) => Blend::Multiply,
+            Blit::Rop(0x00EE_0086) => Blend::Screen,
+            _ => s.blend,
+        };
+        if let Blit::Alpha(a, _) = how {
+            s.opacity = a as f64 / 255.0;
+        }
+        self.push(st, s);
     }
 
     fn skip(&mut self, what: String) {
         *self.report.skipped.entry(what).or_default() += 1;
     }
+}
+
+/// How a picture goes onto what lies beneath it.
+#[derive(Clone, Copy)]
+enum Blit {
+    /// Windows' raster operation.
+    Rop(u32),
+    /// As opaque as said (255 = all), by its own alpha too if so.
+    Alpha(u8, bool),
+    /// Without the pixels of this colour.
+    Without(u32),
 }
 
 fn poly(points: &[Point], close: bool) -> BezPath {
@@ -219,56 +519,148 @@ fn bezier(points: &[Point], from: Option<Point>, p: &mut BezPath) {
     }
 }
 
+/// The part of the ellipse in `r` from the ray through `a` to that through `b`, anticlockwise
+/// as seen unless `clockwise`; `kind` 1 closes it with a line, 2 through the centre.
+fn arc(r: Rect, a: Point, b: Point, clockwise: bool, kind: u8) -> BezPath {
+    let (r, c) = (r.abs(), r.center());
+    let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+    if rx <= 0.0 || ry <= 0.0 {
+        return BezPath::new();
+    }
+    let angle = |p: Point| ((p.y - c.y) / ry).atan2((p.x - c.x) / rx);
+    let (start, whole) = (angle(a), std::f64::consts::TAU);
+    let mut sweep = (angle(b) - start).rem_euclid(whole);
+    if !clockwise {
+        sweep -= whole;
+    }
+    if sweep.abs() < 1e-9 {
+        sweep = whole;
+    }
+    let mut p: BezPath = kurbo::Arc::new(c, (rx, ry), start, sweep, 0.0).path_elements(0.1).collect();
+    if kind == 2 {
+        p.line_to(c);
+    }
+    if kind > 0 {
+        p.close_path();
+    }
+    p
+}
+
 fn stock(i: u32, st: &mut State) {
     let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };
-    match i & 0x7FFF_FFFF {
+    match i & 0xFF {
         0 => st.brush = (grey(1.0), false),
         1 => st.brush = (grey(0.75), false),
         2 => st.brush = (grey(0.5), false),
         3 => st.brush = (grey(0.25), false),
         4 => st.brush = (grey(0.0), false),
         5 => st.brush.1 = true,
-        6 => st.pen = (1.0, grey(1.0), false),
-        7 => st.pen = (1.0, grey(0.0), false),
-        8 => st.pen.2 = true,
+        6 => st.pen = Pen::thin(grey(1.0), false),
+        7 => st.pen = Pen::thin(grey(0.0), false),
+        8 => st.pen.none = true,
+        10 | 11 | 16 => st.font = Rc::new(Font::new("Courier New", 0)),
+        12..=14 | 17 => st.font = Rc::new(Font::new("Arial", 0)),
         _ => {}
     }
 }
 
-fn select(o: Obj, st: &mut State) {
+fn select(o: &Obj, st: &mut State) {
     match o {
-        Obj::Pen { width, color, none } => st.pen = (width, color, none),
-        Obj::Brush { color, none } => st.brush = (color, none),
-        Obj::Font { height } => st.font = height,
+        Obj::Pen(p) => st.pen = p.clone(),
+        Obj::Brush { color, none } => st.brush = (*color, *none),
+        Obj::Font(f) => st.font = f.clone(),
     }
+}
+
+/// The mean colour of a pattern brush's tile.
+// Limitation: pattern and hatched brushes fill with one colour.
+fn tile_colour(dib: Option<(&[u8], &[u8])>) -> Color {
+    let Some((w, h, px)) = dib.and_then(|(a, b)| decode_dib(a, b)) else { return Color::Rgb { r: 0.5, g: 0.5, b: 0.5 } };
+    let mean = |i: usize| px.iter().skip(i).step_by(4).map(|v| *v as f64).sum::<f64>() / (w as f64 * h as f64 * 255.0);
+    Color::Rgb { r: mean(0), g: mean(1), b: mean(2) }
 }
 
 fn utf16(r: &Reader, at: usize, n: usize) -> String {
     String::from_utf16_lossy(&(0..n.min(r.b.len())).map(|i| r.u16(at + 2 * i)).collect::<Vec<_>>())
 }
 
-fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
+/// Text in the letters of a font's character set (Windows' code pages).
+fn letters(b: &[u8], charset: u8) -> String {
+    let page = match charset {
+        2 => return b.iter().map(|&c| c as char).collect(),
+        77 => encoding_rs::MACINTOSH,
+        128 => encoding_rs::SHIFT_JIS,
+        129 => encoding_rs::EUC_KR,
+        134 => encoding_rs::GBK,
+        136 => encoding_rs::BIG5,
+        161 => encoding_rs::WINDOWS_1253,
+        162 => encoding_rs::WINDOWS_1254,
+        163 => encoding_rs::WINDOWS_1258,
+        177 => encoding_rs::WINDOWS_1255,
+        178 => encoding_rs::WINDOWS_1256,
+        186 => encoding_rs::WINDOWS_1257,
+        204 => encoding_rs::WINDOWS_1251,
+        222 => encoding_rs::WINDOWS_874,
+        238 => encoding_rs::WINDOWS_1250,
+        _ => encoding_rs::WINDOWS_1252,
+    };
+    page.decode_without_bom_handling(b).0.into_owned()
+}
+
+/// The letters for glyph numbers of a font; None if one has no letter (a ligature, a formula's big bracket).
+fn unglyph(f: &Font, ids: &[u16]) -> Option<String> {
+    use text::fontdb::{Family, Query, Style, Weight};
+    let db = text::fonts();
+    let id = db.query(&Query { families: &[Family::Name(&f.family)], weight: if f.bold { Weight::BOLD } else { Weight::NORMAL }, style: if f.italic { Style::Italic } else { Style::Normal }, ..Default::default() })?;
+    db.with_face_data(id, |data, i| {
+        let face = text::ttf_parser::Face::parse(data, i).ok()?;
+        let mut of = std::collections::HashMap::new();
+        for t in face.tables().cmap?.subtables.into_iter().filter(|t| t.is_unicode()) {
+            t.codepoints(|c| {
+                if let (Some(c), Some(g)) = (char::from_u32(c), t.glyph_index(c)) {
+                    of.entry(g.0).or_insert(c);
+                }
+            });
+        }
+        ids.iter().map(|g| of.get(g).copied()).collect::<Option<String>>()
+    })?
+}
+
+/// What a metafile holds: its objects, what was left out, and the size it says it has (points).
+type Played = (Vec<Shape>, Report, Option<(f64, f64)>);
+
+/// `fit` is the size to bring the picture to, if not its own.
+fn import_emf(b: &[u8], fit: Option<(f64, f64)>) -> Result<Played, String> {
     let r = Reader { b };
     if r.u32(0) != 1 || r.u32(40) != 0x464D_4520 {
         return Err("not an EMF file".into());
     }
     // Frame (0.01 mm) and the reference device's size in pixels and millimetres.
-    let (fx0, fy0) = (r.i32(24) as f64, r.i32(28) as f64);
+    let frame = r.rect32(24);
     let (dev_px, dev_py, dev_mx, dev_my) = (r.i32(72) as f64, r.i32(76) as f64, r.i32(80) as f64, r.i32(84) as f64);
     // The size in micrometres (newer headers) is exact; whole millimetres are not.
     let (um_x, um_y) = (r.i32(100) as f64, r.i32(104) as f64);
-    let px_mm = if r.u32(4) >= 108 && um_x > 0.0 && um_y > 0.0 { (um_x / 1000.0 / dev_px.max(1.0), um_y / 1000.0 / dev_py.max(1.0)) } else { (dev_mx / dev_px.max(1.0), dev_my / dev_py.max(1.0)) };
+    let said = if r.u32(4) >= 108 && um_x > 0.0 && um_y > 0.0 { (um_x / 1000.0 / dev_px.max(1.0), um_y / 1000.0 / dev_py.max(1.0)) } else { (dev_mx / dev_px.max(1.0), dev_my / dev_py.max(1.0)) };
     // A screen as reference device: Windows draws in 96-dpi logical pixels while the header
     // gives the monitor's physical size, so the header's resolution is not the drawing's.
     // Limitation: screen-referenced files are taken as 96 dpi; a high-dpi recording comes in at the wrong size.
-    let dpi = 25.4 / px_mm.0.max(1e-9);
-    let px_mm = if (50.0..170.0).contains(&dpi) { (25.4 / 96.0, 25.4 / 96.0) } else { px_mm };
-    let device_to_pt = Affine::translate((-fx0 / 100.0 * MM, -fy0 / 100.0 * MM)) * Affine::scale_non_uniform(px_mm.0 * MM, px_mm.1 * MM);
-    let mut out = Out { shapes: vec![], device_to_pt, report: Report::default() };
+    let dpi = 25.4 / said.0.max(1e-9);
+    let px_mm = if (50.0..170.0).contains(&dpi) { (25.4 / 96.0, 25.4 / 96.0) } else { said };
+    // The frame is measured with the header's resolution, as the drawing is.
+    let unit = (MM / 100.0 * px_mm.0 / said.0.max(1e-9), MM / 100.0 * px_mm.1 / said.1.max(1e-9));
+    let device_to_pt = Affine::translate((-frame.x0 * unit.0, -frame.y0 * unit.1)) * Affine::scale_non_uniform(px_mm.0 * MM, px_mm.1 * MM);
+    let whole = (frame.width() * unit.0, frame.height() * unit.1);
+    let (device_to_pt, whole) = match fit {
+        Some(f) if whole.0 > 0.0 && whole.1 > 0.0 => (Affine::scale_non_uniform(f.0 / whole.0, f.1 / whole.1) * device_to_pt, f),
+        _ => (device_to_pt, whole),
+    };
+    let mut out = Out::new(device_to_pt, (said.0.max(1e-9) * MM, said.1.max(1e-9) * MM));
     let mut st = State::new();
     let mut saved: Vec<State> = vec![];
     let mut objects: BTreeMap<u32, Obj> = BTreeMap::new();
+    // The open path, in page points: the mapping can change while it is drawn.
     let mut path: Option<BezPath> = None;
+    let mut clockwise = false;
     let mut at = 0usize;
     while at + 8 <= b.len() {
         let (kind, size) = (r.u32(at), r.u32(at + 4) as usize);
@@ -280,8 +672,22 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
         let pt16 = |i: usize| Point::new(r.i16(i) as f64, r.i16(i + 2) as f64);
         // A drawing goes into the open path (between BEGINPATH and ENDPATH), or straight out.
         let draw = |p: BezPath, fill: bool, st: &State, path: &mut Option<BezPath>, out: &mut Out| match path {
-            Some(acc) => p.iter().for_each(|e| acc.push(e)),
+            Some(acc) => acc.extend(out.to_page(st) * p),
             None => out.emit(st, p, fill, true),
+        };
+        // One that goes on from the current point: in a path, its figure goes on.
+        let go_on = |p: BezPath, st: &State, path: &mut Option<BezPath>, out: &mut Out| match path {
+            Some(acc) => {
+                let p = out.to_page(st) * p;
+                let open = matches!(acc.elements().last(), Some(e) if !matches!(e, PathEl::ClosePath));
+                acc.extend(p.iter().skip(usize::from(open)));
+            }
+            None => out.emit(st, p, false, true),
+        };
+        // A bitmap's two parts, by where the record says they are.
+        let dib = |i: usize| {
+            let (o, n) = (r.u32(i) as usize, r.u32(i + 4) as usize);
+            b.get(at + o..at + o + n).filter(|s| !s.is_empty())
         };
         match kind {
             14 => break,
@@ -290,13 +696,40 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
             11 => st.vp_ext = (r.i32(d) as f64, r.i32(d + 4) as f64),
             12 => st.vp_org = pt32(d),
             17 => st.map_mode = r.u32(d),
+            18 => st.back.1 = r.u32(d) == 2,
             19 => st.even_odd = r.u32(d) == 1,
+            22 => st.align = r.u32(d),
             24 => st.text_color = rgb(r.u32(d)),
-            27 => st.cur = pt32(d),
+            25 => st.back.0 = rgb(r.u32(d)),
+            27 => {
+                st.cur = pt32(d);
+                if let Some(acc) = &mut path {
+                    acc.move_to(out.to_page(&st) * st.cur);
+                }
+            }
+            // OFFSETCLIPRGN, EXCLUDECLIPRECT, INTERSECTCLIPRECT.
+            26 => {
+                let m = out.to_page(&st).as_coeffs();
+                let v = kurbo::Vec2::new(m[0] * r.i32(d) as f64, m[3] * r.i32(d + 4) as f64);
+                st.clip = st.clip.map(|c| Rc::new((Affine::translate(v) * c.0.clone(), c.1)));
+            }
+            29 | 30 => st.cut(out.to_page(&st) * r.rect32(d).to_path(0.1), if kind == 29 { 4 } else { 1 }),
+            // SELECTCLIPPATH, EXTSELECTCLIPRGN.
+            67 => {
+                if let Some(p) = path.take() {
+                    st.cut(p, r.u32(d));
+                }
+            }
+            75 if r.u32(d) < 32 => st.clip = None,
+            75 => st.cut(out.device_to_pt * r.region(d + 8), r.u32(d + 4)),
             33 => saved.push(st.clone()),
             34 => {
-                if let Some(s) = saved.pop() {
-                    st = s;
+                // How many states back (below 0), or which one.
+                let n = r.i32(d);
+                let keep = if n < 0 { saved.len().saturating_sub(n.unsigned_abs() as usize) } else { (n.max(1) - 1) as usize };
+                if keep < saved.len() {
+                    st = saved[keep].clone();
+                    saved.truncate(keep);
                 }
             }
             35 | 36 => {
@@ -314,31 +747,28 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 if i & 0x8000_0000 != 0 {
                     stock(i, &mut st);
                 } else if let Some(o) = objects.get(&i) {
-                    select(*o, &mut st);
+                    select(o, &mut st);
                 }
             }
-            38 => {
-                let style = r.u32(d + 4);
-                objects.insert(r.u32(d), Obj::Pen { width: r.i32(d + 8) as f64, color: rgb(r.u32(d + 16)), none: style & 0xF == 5 });
-            }
+            38 => drop(objects.insert(r.u32(d), Obj::Pen(Pen::styled(r.u32(d + 4) & 0xFF, r.i32(d + 8) as f64, rgb(r.u32(d + 16)), &[])))),
             95 => {
-                let style = r.u32(d + 20);
-                objects.insert(r.u32(d), Obj::Pen { width: r.u32(d + 24) as f64, color: rgb(r.u32(d + 32)), none: style & 0xF == 5 });
+                let own: Vec<f64> = (0..(r.u32(d + 40) as usize).min(16)).map(|i| r.u32(d + 44 + 4 * i) as f64).collect();
+                objects.insert(r.u32(d), Obj::Pen(Pen::styled(r.u32(d + 20), r.u32(d + 24) as f64, rgb(r.u32(d + 32)), &own)));
             }
-            39 => objects.insert(r.u32(d), Obj::Brush { color: rgb(r.u32(d + 8)), none: r.u32(d + 4) == 1 }).map_or((), |_| ()),
-            82 => objects.insert(r.u32(d), Obj::Font { height: r.i32(d + 4) as f64 }).map_or((), |_| ()),
+            39 => drop(objects.insert(r.u32(d), Obj::Brush { color: rgb(r.u32(d + 8)), none: r.u32(d + 4) == 1 })),
+            93 | 94 => drop(objects.insert(r.u32(d), Obj::Brush { color: tile_colour(dib(d + 8).zip(dib(d + 16))), none: false })),
+            82 => {
+                let face = utf16(&r, d + 32, 32);
+                let mut f = Font::new(face.split('\0').next().unwrap_or(""), r.u8(d + 31));
+                (f.height, f.turn, f.charset) = (r.i32(d + 4) as f64, r.i32(d + 12) as f64 / 10.0, r.u8(d + 27));
+                (f.bold, f.italic) = (f.bold || r.i32(d + 20) >= 600, f.italic || r.u8(d + 24) != 0);
+                (f.underline, f.strike) = (r.u8(d + 25) != 0, r.u8(d + 26) != 0);
+                objects.insert(r.u32(d), Obj::Font(Rc::new(f)));
+            }
             40 => drop(objects.remove(&r.u32(d))),
             54 => {
                 let p = pt32(d);
-                match &mut path {
-                    Some(acc) => {
-                        if acc.elements().is_empty() {
-                            acc.move_to(st.cur);
-                        }
-                        acc.line_to(p);
-                    }
-                    None => out.emit(&st, poly(&[st.cur, p], false), false, true),
-                }
+                go_on(poly(&[st.cur, p], false), &st, &mut path, &mut out);
                 st.cur = p;
             }
             2..=6 | 85..=89 => {
@@ -363,38 +793,28 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                     _ => poly(&[&[st.cur][..], &pts].concat(), false),
                 };
                 if matches!(k, 5 | 6) {
+                    go_on(p, &st, &mut path, &mut out);
                     st.cur = *pts.last().unwrap_or(&st.cur);
-                    match &mut path {
-                        // Inside a path the figure continues from the current point.
-                        Some(acc) => {
-                            if acc.elements().is_empty() {
-                                acc.move_to(p.elements().first().and_then(|e| e.end_point()).unwrap_or(st.cur));
-                            }
-                            p.iter().skip(1).for_each(|e| acc.push(e));
-                        }
-                        None => out.emit(&st, p, false, true),
-                    }
                 } else {
                     draw(p, k == 3, &st, &mut path, &mut out);
                 }
             }
             7 | 8 | 90 | 91 => {
                 let wide = kind < 90;
-                let (polys, count) = (r.u32(d + 16) as usize, r.u32(d + 20) as usize);
+                let polys = r.u32(d + 16) as usize;
                 let counts: Vec<usize> = (0..polys.min(r.b.len())).map(|i| r.u32(d + 24 + i * 4) as usize).collect();
-                let mut at_pt = d + 24 + polys * 4;
+                let mut at_pt = d + 24 + polys.min(r.b.len()) * 4;
                 let mut all = BezPath::new();
                 let closed = matches!(kind, 8 | 91);
                 for c in counts {
                     let pts: Vec<Point> = (0..c.min(r.b.len())).map(|i| if wide { pt32(at_pt + i * 8) } else { pt16(at_pt + i * 4) }).collect();
-                    at_pt += c * if wide { 8 } else { 4 };
-                    poly(&pts, closed).iter().for_each(|e| all.push(e));
+                    at_pt = at_pt.saturating_add(c * if wide { 8 } else { 4 });
+                    all.extend(poly(&pts, closed));
                 }
-                let _ = count;
                 draw(all, closed, &st, &mut path, &mut out);
             }
             42 | 43 | 44 => {
-                let rect = kurbo::Rect::new(r.i32(d) as f64, r.i32(d + 4) as f64, r.i32(d + 8) as f64, r.i32(d + 12) as f64);
+                let rect = r.rect32(d);
                 let p = match kind {
                     42 => kurbo::Ellipse::from_rect(rect).to_path(0.1),
                     43 => rect.to_path(0.1),
@@ -402,53 +822,136 @@ fn import_emf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 };
                 draw(p, true, &st, &mut path, &mut out);
             }
+            57 => clockwise = r.u32(d) == 2,
+            // ARC, CHORD, PIE, ARCTO.
+            45..=47 | 55 => {
+                let p = arc(r.rect32(d), pt32(d + 16), pt32(d + 24), clockwise, if kind == 55 { 0 } else { kind as u8 - 45 });
+                if kind == 55 {
+                    let end = p.elements().last().and_then(|e| e.end_point()).unwrap_or(st.cur);
+                    let first = poly(&[st.cur], false).into_iter().chain(p.into_iter().map(|e| if let PathEl::MoveTo(q) = e { PathEl::LineTo(q) } else { e })).collect();
+                    go_on(first, &st, &mut path, &mut out);
+                    st.cur = end;
+                } else {
+                    draw(p, kind > 45, &st, &mut path, &mut out);
+                }
+            }
             59 => path = Some(BezPath::new()),
             61 => {
-                if let Some(acc) = &mut path {
+                if let Some(acc) = path.as_mut().filter(|p| !p.elements().is_empty()) {
                     acc.close_path();
                 }
             }
             60 => {}
+            68 => path = None,
             62..=64 => {
                 if let Some(p) = path.take() {
-                    out.emit(&st, p, kind != 64, kind != 62);
+                    out.emit_page(&st, p, kind != 64, kind != 62);
                 }
             }
-            84 => {
-                // EXTTEXTOUTW: reference point, then the string's length and offset (from the record start).
-                let reference = pt32(d + 28);
-                let (n, off) = (r.u32(d + 36) as usize, r.u32(d + 40) as usize);
-                let s = utf16(&r, at + off, n);
-                out.text(&st, reference, s);
+            // FILLRGN, PAINTRGN.
+            71 | 74 => {
+                let now = st.brush;
+                if let (71, Some(Obj::Brush { color, none })) = (kind, objects.get(&r.u32(d + 20))) {
+                    st.brush = (*color, *none);
+                }
+                out.emit_page(&st, out.device_to_pt * r.region(d + if kind == 71 { 24 } else { 20 }), true, false);
+                st.brush = now;
             }
-            1 | 70 | 21 | 22 | 25 | 18 | 20 => {}
-            // Bitmaps: STRETCHDIBITS, BITBLT, STRETCHBLT, SETDIBITSTODEVICE. Offsets count from the record start.
-            81 | 76 | 77 | 80 => {
-                let (dest, src, (bmi, bits)) = match kind {
-                    81 => ((pt32(d + 16), (r.i32(d + 64) as f64, r.i32(d + 68) as f64)), (r.i32(d + 24), r.i32(d + 28), r.i32(d + 32), r.i32(d + 36)), (d + 40, d + 48)),
-                    80 => ((pt32(d + 16), (r.i32(d + 32) as f64, r.i32(d + 36) as f64)), (r.i32(d + 24), r.i32(d + 28), r.i32(d + 32), r.i32(d + 36)), (d + 40, d + 48)),
-                    76 => ((pt32(d + 16), (r.i32(d + 24) as f64, r.i32(d + 28) as f64)), (r.i32(d + 36), r.i32(d + 40), r.i32(d + 24), r.i32(d + 28)), (d + 76, d + 84)),
-                    _ => ((pt32(d + 16), (r.i32(d + 24) as f64, r.i32(d + 28) as f64)), (r.i32(d + 36), r.i32(d + 40), r.i32(d + 92), r.i32(d + 96)), (d + 76, d + 84)),
+            83 | 84 => {
+                // EXTTEXTOUT: reference point, then the string's length, its offset (from the
+                // record's start), options, the area behind it and the offset of the letters' steps.
+                let (n, off, options, steps) = (r.u32(d + 36) as usize, r.u32(d + 40) as usize, r.u32(d + 44), r.u32(d + 64) as usize);
+                if options & 2 != 0 {
+                    out.area(&st, r.rect32(d + 48), st.back.0);
+                }
+                let n = n.min(b.len());
+                let s = if kind == 84 { utf16(&r, at + off, n) } else { letters(b.get(at + off..at + off + n).unwrap_or_default(), st.font.charset) };
+                // With ETO_PDY the steps come as pairs (right, down).
+                let each = if options & 0x2000 != 0 { 8 } else { 4 };
+                let steps: Vec<f64> = if steps > 0 && steps + n * each <= size { (0..n).map(|i| r.i32(at + steps + i * each) as f64).collect() } else { vec![] };
+                if options & 0x10 == 0 {
+                    out.text(&mut st, pt32(d + 28), s, &steps);
+                } else if let Some(s) = unglyph(&st.font, &(0..n).map(|i| r.u16(at + off + 2 * i)).collect::<Vec<_>>()) {
+                    out.text(&mut st, pt32(d + 28), s, &steps);
+                } else {
+                    out.skip("texts given by glyph numbers".into());
+                }
+            }
+            // SMALLTEXTOUT: with an area only if the options do not say there is none.
+            108 => {
+                let (n, options) = ((r.u32(d + 8) as usize).min(b.len()), r.u32(d + 12));
+                let o = d + if options & 0x100 != 0 { 28 } else { 44 };
+                let s = if options & 0x200 != 0 { b.get(o..o + n).unwrap_or_default().iter().map(|&c| c as char).collect() } else { utf16(&r, o, n) };
+                out.text(&mut st, pt32(d), s, &[]);
+            }
+            // Bitmaps: STRETCHDIBITS, BITBLT, STRETCHBLT, SETDIBITSTODEVICE, ALPHABLEND, TRANSPARENTBLT.
+            // Offsets count from the record start.
+            76 | 77 | 80 | 81 | 114 | 116 => {
+                let size32 = |i: usize| (r.i32(i) as f64, r.i32(i + 4) as f64);
+                let (dest, mut src, parts) = match kind {
+                    81 => ((pt32(d + 16), size32(d + 64)), (r.i32(d + 24), r.i32(d + 28), r.i32(d + 32), r.i32(d + 36)), (d + 40, d + 48)),
+                    80 => ((pt32(d + 16), size32(d + 32)), (r.i32(d + 24), r.i32(d + 28), r.i32(d + 32), r.i32(d + 36)), (d + 40, d + 48)),
+                    76 => ((pt32(d + 16), size32(d + 24)), (r.i32(d + 36), r.i32(d + 40), r.i32(d + 24), r.i32(d + 28)), (d + 76, d + 84)),
+                    _ => ((pt32(d + 16), size32(d + 24)), (r.i32(d + 36), r.i32(d + 40), r.i32(d + 92), r.i32(d + 96)), (d + 76, d + 84)),
                 };
-                let (ob, cb, obits, cbits) = (r.u32(bmi) as usize, r.u32(bmi + 4) as usize, r.u32(bits) as usize, r.u32(bits + 4) as usize);
-                let dib = (cb > 0).then(|| (b.get(at + ob..at + ob + cb), b.get(at + obits..at + obits + cbits)));
-                match dib {
-                    Some((Some(h), Some(px))) => out.bitmap(&st, h, px, dest, src),
-                    // No bitmap: a pattern or colour fill of the area (BITBLT with only a raster operation).
-                    _ => {}
+                let word = r.u32(d + if kind == 81 { 60 } else { 32 });
+                let how = match kind {
+                    114 => Blit::Alpha((word >> 16) as u8, word >> 24 & 1 != 0),
+                    116 => Blit::Without(word & 0xFF_FFFF),
+                    80 => Blit::Rop(0x00CC_0020),
+                    _ => Blit::Rop(word),
+                };
+                match (dib(parts.0), dib(parts.1)) {
+                    (Some(h), Some(px)) => {
+                        // These two count rows from the bottom of a bitmap stored bottom first.
+                        let high = Reader { b: h }.i32(8);
+                        if matches!(kind, 80 | 81) && high > 0 && src.3 > 0 {
+                            src.1 = (high - src.1 - src.3).max(0);
+                        }
+                        out.bitmap(&st, h, px, dest, src, how);
+                    }
+                    _ => out.blit(&st, Rect::from_origin_size(dest.0, dest.1), word),
+                }
+            }
+            15 => out.skip("single pixels".into()),
+            53 => out.skip("flood fills".into()),
+            56 | 92 => out.skip("mixed curves".into()),
+            // GRADIENTFILL: corners with their colours, then rectangles (two corners) or triangles.
+            118 => {
+                let (corners, parts, mode) = (r.u32(d + 16) as usize, r.u32(d + 20) as usize, r.u32(d + 24));
+                let corner = |i: u32| {
+                    let o = (d + 28).saturating_add(16 * i as usize);
+                    let c = |k: usize| r.u16(o + 8 + 2 * k) as f64 / 65535.0;
+                    (pt32(o), [c(0), c(1), c(2)])
+                };
+                let (k, list) = (if mode == 2 { 3 } else { 2 }, d + 28 + 16 * corners.min(b.len()));
+                for i in 0..parts.min(size / (4 * k)) {
+                    let v: Vec<_> = (0..k).map(|j| corner(r.u32(list + 4 * (k * i + j)))).collect();
+                    let colour = |c: [f64; 3]| Color::Rgb { r: c[0], g: c[1], b: c[2] };
+                    let (path, fill) = if mode == 2 {
+                        // Limitation: a triangle has one colour, the mean of its corners'.
+                        (poly(&[v[0].0, v[1].0, v[2].0], true), Fill::Solid(colour([0, 1, 2].map(|j| v.iter().map(|c| c.1[j]).sum::<f64>() / 3.0))))
+                    } else {
+                        (Rect::from_points(v[0].0, v[1].0).to_path(0.1), Fill::Linear { start: colour(v[0].1), end: colour(v[1].1), angle: if mode == 1 { -90.0 } else { 0.0 } })
+                    };
+                    let mut s = Shape::new(Geometry::Path(out.to_page(&st) * path), Affine::IDENTITY);
+                    (s.fill, s.stroke) = (fill, None);
+                    out.push(&st, s);
                 }
             }
             _ => {}
         }
         at += size;
     }
-    Ok((out.shapes, out.report))
+    out.settle();
+    Ok((out.shapes, out.report, (whole.0 > 0.5 && whole.1 > 0.5).then_some(whole)))
 }
 
-fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
+fn import_wmf(b: &[u8]) -> Result<Played, String> {
     let r = Reader { b };
     let mut at = 0usize;
     let mut st = State::new();
+    let mut whole = None;
     let device_to_pt = if r.u32(0) == 0x9AC6_CDD7 {
         // Placeable header: the picture's box and how many units make an inch. The
         // window is mapped onto that box.
@@ -457,6 +960,7 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
         (st.map_mode, st.win_org, st.vp_org) = (8, Point::new(l, t), Point::new(l, t));
         (st.win_ext, st.vp_ext) = (((rr - l).max(1.0), (bb - t).max(1.0)), ((rr - l).max(1.0), (bb - t).max(1.0)));
         at = 22;
+        whole = (rr > l && bb > t).then(|| ((rr - l) * 72.0 / inch, (bb - t) * 72.0 / inch));
         Affine::scale(72.0 / inch) * Affine::translate((-l, -t))
     } else {
         // No header: screen pixels at 96 dpi.
@@ -466,31 +970,45 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
         return Err("not a WMF file".into());
     }
     at += 18;
-    let mut out = Out { shapes: vec![], device_to_pt, report: Report::default() };
+    let unit = device_to_pt.as_coeffs()[0];
+    let mut out = Out::new(device_to_pt, (unit, unit));
     let mut table: Vec<Option<Obj>> = vec![];
     let add = |table: &mut Vec<Option<Obj>>, o: Obj| match table.iter().position(Option::is_none) {
         Some(i) => table[i] = Some(o),
         None => table.push(Some(o)),
     };
+    // The same picture as an EMF, which Windows and Office hide in comments.
+    let mut better: Vec<u8> = vec![];
     // A placeable header sets the viewport; otherwise SetViewportExt does, if anything.
     let mut vp_set = r.u32(0) == 0x9AC6_CDD7;
     let mut saved: Vec<State> = vec![];
     while at + 6 <= b.len() {
-        let size = r.u32(at) as usize * 2;
+        let size = (r.u32(at) as usize).saturating_mul(2);
         let f = r.u16(at + 4);
-        if size < 6 || at + size > b.len() || f == 0 {
+        if size < 6 || size > b.len() - at || f == 0 {
             break;
         }
         let d = at + 6;
         // WMF stores parameters last-first: (y, x).
         let pt = |i: usize| Point::new(r.i16(i + 2) as f64, r.i16(i) as f64);
+        // bottom, right, top, left
+        let rect = |i: usize| Rect::new(r.i16(i + 6) as f64, r.i16(i + 4) as f64, r.i16(i + 2) as f64, r.i16(i) as f64);
         match f {
+            0x0626 if r.u16(d) == 15 && r.u32(d + 4) == 0x4346_4D57 && r.u32(d + 8) == 1 => {
+                better.extend(b.get(d + 38..(d + 38).saturating_add(r.u32(d + 26) as usize)).unwrap_or_default());
+                if r.u32(d + 30) == 0 && better.len() >= r.u32(d + 34) as usize {
+                    if let Some(p) = import_emf(&better, whole).ok().filter(|p| !p.0.is_empty()) {
+                        return Ok(p);
+                    }
+                }
+            }
             0x020B => st.win_org = pt(d),
             0x020C => {
                 st.win_ext = (r.i16(d + 2) as f64, r.i16(d) as f64);
                 // Without a viewport of its own (a picture cached by an OLE object), the window maps 1:1.
                 if !vp_set {
                     st.vp_ext = st.win_ext;
+                    whole = whole.or(Some((st.win_ext.0.abs() * 0.75, st.win_ext.1.abs() * 0.75)).filter(|w| w.0 > 0.0 && w.1 > 0.0));
                 }
             }
             0x020E => {
@@ -498,28 +1016,45 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 vp_set = true;
             }
             0x020D => st.vp_org = pt(d),
+            0x0102 => st.back.1 = r.u16(d) == 2,
             0x0103 => st.map_mode = r.u16(d) as u32,
             0x0106 => st.even_odd = r.u16(d) == 1,
+            0x0108 => st.spread = r.i16(d) as f64,
+            0x012E => st.align = r.u16(d) as u32,
+            0x0201 => st.back.0 = rgb(r.u32(d)),
             0x0209 => st.text_color = rgb(r.u32(d)),
             0x001E => saved.push(st.clone()),
             0x0127 => {
-                if let Some(s) = saved.pop() {
-                    st = s;
+                let n = r.i16(d);
+                let keep = if n < 0 { saved.len().saturating_sub(n.unsigned_abs() as usize) } else { (n.max(1) - 1) as usize };
+                if keep < saved.len() {
+                    st = saved[keep].clone();
+                    saved.truncate(keep);
                 }
             }
+            0x0415 | 0x0416 => st.cut(out.to_page(&st) * rect(d).to_path(0.1), if f == 0x0415 { 4 } else { 1 }),
+            // Limitation: a region as the clip is taken as none.
+            0x012C => st.clip = None,
             0x0214 => st.cur = pt(d),
             0x0213 => {
                 let p = pt(d);
                 out.emit(&st, poly(&[st.cur, p], false), false, true);
                 st.cur = p;
             }
-            0x02FA => add(&mut table, Obj::Pen { width: r.i16(d + 2) as f64, color: rgb(r.u32(d + 6)), none: r.u16(d) & 0xF == 5 }),
+            0x02FA => add(&mut table, Obj::Pen(Pen::styled((r.u16(d) & 0xFF) as u32, r.i16(d + 2) as f64, rgb(r.u32(d + 6)), &[]))),
             0x02FC => add(&mut table, Obj::Brush { color: rgb(r.u32(d + 2)), none: r.u16(d) == 1 }),
-            0x02FB => add(&mut table, Obj::Font { height: r.i16(d) as f64 }),
+            0x02FB => {
+                let face = b.get(d + 18..(d + 50).min(at + size)).unwrap_or_default();
+                let mut font = Font::new(&letters(face.split(|c| *c == 0).next().unwrap_or_default(), 0), r.u8(d + 17));
+                (font.height, font.turn, font.charset) = (r.i16(d) as f64, r.i16(d + 4) as f64 / 10.0, r.u8(d + 13));
+                (font.bold, font.italic) = (font.bold || r.i16(d + 8) >= 600, font.italic || r.u8(d + 10) != 0);
+                (font.underline, font.strike) = (r.u8(d + 11) != 0, r.u8(d + 12) != 0);
+                add(&mut table, Obj::Font(Rc::new(font)));
+            }
             0x01F9 | 0x00F7 | 0x0142 | 0x06FF => add(&mut table, Obj::Brush { color: st.brush.0, none: st.brush.1 }),
             0x012D => {
                 if let Some(Some(o)) = table.get(r.u16(d) as usize) {
-                    select(*o, &mut st);
+                    select(o, &mut st);
                 }
             }
             0x01F0 => {
@@ -540,14 +1075,12 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 for c in counts {
                     let pts: Vec<Point> = (0..c.min(r.b.len())).map(|i| Point::new(r.i16(p_at + i * 4) as f64, r.i16(p_at + 2 + i * 4) as f64)).collect();
                     p_at += c * 4;
-                    poly(&pts, true).iter().for_each(|e| all.push(e));
+                    all.extend(poly(&pts, true));
                 }
                 out.emit(&st, all, true, true);
             }
             0x041B | 0x0418 | 0x061C => {
-                let o = if f == 0x061C { 4 } else { 0 };
-                // bottom, right, top, left
-                let rect = kurbo::Rect::new(r.i16(d + o + 6) as f64, r.i16(d + o + 4) as f64, r.i16(d + o + 2) as f64, r.i16(d + o) as f64);
+                let rect = rect(d + if f == 0x061C { 4 } else { 0 });
                 let p = match f {
                     0x0418 => kurbo::Ellipse::from_rect(rect).to_path(0.1),
                     0x041B => rect.to_path(0.1),
@@ -555,19 +1088,33 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 };
                 out.emit(&st, p, true, true);
             }
+            // ARC, CHORD, PIE: the end, the start, then the box.
+            0x0817 | 0x0830 | 0x081A => {
+                let kind = [0x0817, 0x0830, 0x081A].iter().position(|k| *k == f).unwrap_or(0) as u8;
+                out.emit(&st, arc(rect(d + 8), pt(d + 4), pt(d), false, kind), kind > 0, true);
+            }
             0x0521 => {
                 let n = r.u16(d) as usize;
-                let s: String = b[d + 2..(d + 2 + n).min(b.len())].iter().map(|&c| c as char).collect();
+                let s = letters(b.get(d + 2..(d + 2 + n).min(b.len())).unwrap_or_default(), st.font.charset);
                 let q = d + 2 + n + (n & 1);
-                out.text(&st, Point::new(r.i16(q + 2) as f64, r.i16(q) as f64), s);
+                out.text(&mut st, pt(q), s, &[]);
             }
             0x0A32 => {
-                let at_pt = Point::new(r.i16(d + 2) as f64, r.i16(d) as f64);
                 let (n, opts) = (r.u16(d + 4) as usize, r.u16(d + 6));
-                let s0 = d + 8 + if opts & 0x0006 != 0 { 8 } else { 0 };
-                let s: String = b[s0..(s0 + n).min(b.len())].iter().map(|&c| c as char).collect();
-                out.text(&st, at_pt, s);
+                let boxed = opts & 0x0006 != 0;
+                if opts & 2 != 0 {
+                    let side = |i: usize| r.i16(d + 8 + i) as f64;
+                    out.area(&st, Rect::new(side(0), side(2), side(4), side(6)), st.back.0);
+                }
+                let s0 = d + 8 + if boxed { 8 } else { 0 };
+                let s = letters(b.get(s0..(s0 + n).min(b.len())).unwrap_or_default(), st.font.charset);
+                let s1 = s0 + n + (n & 1);
+                let steps: Vec<f64> = if s1 + 2 * n <= at + size { (0..n).map(|i| r.i16(s1 + 2 * i) as f64).collect() } else { vec![] };
+                out.text(&mut st, pt(d), s, &steps);
             }
+            // PATBLT, and a blit without a picture.
+            0x061D => out.blit(&st, Rect::from_origin_size(pt(d + 8), (r.i16(d + 6) as f64, r.i16(d + 4) as f64)), r.u32(d)),
+            0x0940 if size == 24 => out.blit(&st, Rect::from_origin_size(pt(d + 14), (r.i16(d + 12) as f64, r.i16(d + 10) as f64)), r.u32(d)),
             // Bitmaps: STRETCHDIB, DIBSTRETCHBLT, DIBBITBLT. Parameters run last-first; the DIB follows them.
             0x0F43 | 0x0B41 | 0x0940 => {
                 let i16 = |o: usize| r.i16(d + o) as i32;
@@ -580,36 +1127,44 @@ fn import_wmf(b: &[u8]) -> Result<(Vec<Shape>, Report), String> {
                 if dib_at + 40 <= end {
                     let hsize = r.u32(dib_at) as usize;
                     let colours = dib_palette_len(&b[dib_at..end]);
-                    let split = (dib_at + hsize + colours * 4).min(end);
-                    out.bitmap(&st, &b[dib_at..split], &b[split..end], dest, src);
+                    let split = dib_at.saturating_add(hsize).saturating_add(colours * 4).min(end);
+                    out.bitmap(&st, &b[dib_at..split], &b[split..end], dest, src, Blit::Rop(r.u32(d)));
                 }
             }
             _ => {}
         }
         at += size;
     }
-    Ok((out.shapes, out.report))
+    out.settle();
+    Ok((out.shapes, out.report, whole))
 }
 
-/// Reads an EMF or WMF file into a one-page document sized to the drawing.
+/// Reads an EMF or WMF file into a one-page document the size of the picture.
 pub fn import(bytes: &[u8]) -> Result<(Document, Report), String> {
+    sized(bytes).map(|(d, r, _)| (d, r))
+}
+
+/// As [`import`], with the picture's own size (points).
+pub fn sized(bytes: &[u8]) -> Result<(Document, Report, (f64, f64)), String> {
     crate::guarded(|| read(bytes))
 }
 
-fn read(bytes: &[u8]) -> Result<(Document, Report), String> {
-    let (shapes, report) = if bytes.len() > 44 && u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) == 0x464D_4520 { import_emf(bytes)? } else { import_wmf(bytes)? };
+fn read(bytes: &[u8]) -> Result<(Document, Report, (f64, f64)), String> {
+    let (shapes, report, whole) = if bytes.len() > 44 && u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) == 0x464D_4520 { import_emf(bytes, None)? } else { import_wmf(bytes)? };
     if shapes.is_empty() {
         return Err("the metafile has nothing this program can read".into());
     }
     let bb = shapes.iter().map(Shape::bbox).reduce(|a, b| a.union(b)).unwrap();
-    // A little room for outlines past the edge.
-    let mut doc = Document::new(bb.x1.max(10.0) + 4.0, bb.y1.max(10.0) + 4.0);
+    let size = whole.unwrap_or((bb.x1.max(10.0), bb.y1.max(10.0)));
+    // A picture that does not say how large it is gets a little room for outlines past the edge.
+    let room = if whole.is_some() { 0.0 } else { 4.0 };
+    let mut doc = Document::new(size.0 + room, size.1 + room);
     for (i, mut s) in shapes.into_iter().enumerate() {
         s.id = i as u64 + 1;
         doc.pages[0].layers[0].shapes.push(s);
     }
     doc.next_id = doc.pages[0].layers[0].shapes.len() as u64 + 1;
-    Ok((doc, report))
+    Ok((doc, report, size))
 }
 
 /// How many palette entries follow a BITMAPINFOHEADER.
@@ -622,7 +1177,7 @@ fn dib_palette_len(h: &[u8]) -> usize {
 
 /// Decodes an uncompressed DIB (1, 4, 8, 16, 24 or 32 bits a pixel) to
 /// straight RGBA, top row first.
-// Limitation: RLE-compressed and JPEG/PNG-in-DIB bitmaps are skipped.
+// Limitation: RLE-compressed bitmaps are skipped.
 fn decode_dib(header: &[u8], bits: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let r = Reader { b: header };
     let hsize = r.u32(0) as usize;
@@ -630,6 +1185,11 @@ fn decode_dib(header: &[u8], bits: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let (w, hh, bpp, comp) = (r.i32(4), r.i32(8), r.u16(14) as u32, r.u32(16));
+    // A whole JPEG or PNG file in place of the rows.
+    if matches!(comp, 4 | 5) {
+        let i = image::load_from_memory(bits).ok()?.into_rgba8();
+        return Some((i.width(), i.height(), i.into_raw()));
+    }
     if w <= 0 || hh == 0 || !(comp == 0 || comp == 3) {
         return None;
     }
@@ -796,5 +1356,132 @@ pub mod tests {
         let pm = tiny_skia::Pixmap::decode_png(png).unwrap();
         let (l, r) = (pm.pixel(0, 5).unwrap(), pm.pixel(pm.width() - 1, 5).unwrap());
         assert!(l.blue() > 200 && r.red() > 200, "{l:?} {r:?}");
+    }
+    /// An EMF built record by record: a screen of 96 dpi, and a frame of 400 × 200 pixels (300 × 150 pt).
+    fn emf(records: &[(u32, Vec<i32>)]) -> Vec<u8> {
+        let mut b: Vec<u8> = vec![];
+        let frame = [0, 0, (400.0 * 2540.0 / 96.0) as i32, (200.0 * 2540.0 / 96.0) as i32];
+        // 9600 pixels are 2540 mm.
+        for v in [1, 88, 0, 0, 400, 200].into_iter().chain(frame).chain([0x464D_4520, 0x10000, 0, 0, 1, 0, 0, 0, 9600, 9600, 2540, 2540]) {
+            b.extend(v.to_le_bytes());
+        }
+        for (kind, d) in records.iter().chain([&(14, vec![0, 16, 20])]) {
+            b.extend(kind.to_le_bytes());
+            b.extend((8 + 4 * d.len() as u32).to_le_bytes());
+            d.iter().for_each(|v| b.extend(v.to_le_bytes()));
+        }
+        b
+    }
+
+    /// EXTCREATEFONTINDIRECTW: object 1 in `face`, and its selection.
+    fn font(face: &str, height: i32, turn: i32, weight: i32, italic: bool) -> [(u32, Vec<i32>); 2] {
+        let mut name: Vec<u16> = face.encode_utf16().collect();
+        name.resize(32, 0);
+        let mut d = vec![1, height, 0, turn, turn, weight, italic as i32, 0];
+        d.extend(name.chunks(2).map(|c| c[0] as i32 | (c[1] as i32) << 16));
+        [(82, d), (37, vec![1])]
+    }
+
+    /// EXTTEXTOUTW of `s` at (x, y) with these steps.
+    fn words(s: &str, x: i32, y: i32, steps: &[i32]) -> (u32, Vec<i32>) {
+        let mut t: Vec<u16> = s.encode_utf16().collect();
+        let n = t.len() as i32;
+        t.resize(t.len().next_multiple_of(2), 0);
+        let mut d = vec![0, 0, -1, -1, 2, 0, 0, x, y, n, 76, 0, 0, 0, -1, -1, if steps.is_empty() { 0 } else { 76 + 2 * t.len() as i32 }];
+        d.extend(t.chunks(2).map(|c| c[0] as i32 | (c[1] as i32) << 16));
+        d.extend(steps);
+        (84, d)
+    }
+
+    fn near(a: Rect, b: Rect) -> bool {
+        (a.x0 - b.x0).abs() + (a.y0 - b.y0).abs() + (a.x1 - b.x1).abs() + (a.y1 - b.y1).abs() < 1e-6
+    }
+
+    fn shapes_of(b: &[u8]) -> Vec<Shape> {
+        import(b).unwrap().0.pages[0].layers[0].shapes.clone()
+    }
+
+    #[test]
+    fn text_keeps_its_font_place_turn_and_width() {
+        let mut r = font("Times New Roman", -40, 900, 700, true).to_vec();
+        r.extend([(22, vec![24 | 6]), (24, vec![0xFF]), words("AB", 200, 100, &[60, 0])]);
+        let s = shapes_of(&emf(&r));
+        let Geometry::Text { text, size, spans, .. } = &s[0].geometry else { panic!() };
+        assert_eq!((text.as_str(), s[0].fill.clone()), ("AB", Fill::Solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
+        assert!((size - 30.0).abs() < 1e-9 && spans[0].bold && spans[0].italic, "{size} {spans:?}");
+        // Centred on (150, 75) pt and running up the page: 60 units are 45 pt, half of them below.
+        let c = s[0].transform.as_coeffs();
+        assert!(c[0].abs() < 1e-9 && c[1] < 0.0 && (c[4] - 150.0).abs() < 1e-6 && (c[5] - 97.5).abs() < 1e-6, "{c:?}");
+        // B begins 45 pt after A, whatever the last step says.
+        let Geometry::Text { font, .. } = &s[0].geometry else { panic!() };
+        let natural = text::carets(spans, font, *size, *size, text::Align::Left)[1].0;
+        assert!((-c[1] * natural - 45.0).abs() < 1e-6, "{c:?} {natural}");
+    }
+
+    #[test]
+    fn clips_keep_what_is_drawn_inside_and_go_with_the_state() {
+        let boxed = |a: [i32; 4]| (43, a.to_vec());
+        let r = [(33, vec![]), (30, vec![0, 0, 100, 100]), boxed([50, 50, 300, 90]), boxed([200, 10, 300, 90]), (34, vec![-1]), boxed([50, 50, 300, 90])];
+        let s = shapes_of(&emf(&r));
+        // The second box lies outside the clip; the last is drawn after it is gone.
+        assert_eq!(s.len(), 2);
+        let Geometry::Clip { frame, contents } = &s[0].geometry else { panic!() };
+        assert!(contents.len() == 1 && near(frame.bbox(), Rect::new(0.0, 0.0, 75.0, 75.0)), "{:?}", frame.bbox());
+        assert!(matches!(s[1].geometry, Geometry::Path(_)));
+        // A slanted clip path left open, and a second one with it: both count.
+        let path = |points: &[i32]| [(59, vec![]), (27, points[..2].to_vec()), (4, [&[0, 0, -1, -1, points.len() as i32 / 2], points].concat()), (60, vec![]), (67, vec![1])];
+        let mut r = path(&[0, 0, 200, 0, 0, 200]).to_vec();
+        r.extend(path(&[0, 0, 200, 0, 200, 200]));
+        r.push(boxed([0, 0, 300, 300]));
+        let s = shapes_of(&emf(&r));
+        let Geometry::Clip { frame, .. } = &s[0].geometry else { panic!() };
+        assert!(near(frame.bbox(), Rect::new(0.0, 0.0, 150.0, 75.0)), "{:?}", frame.bbox());
+    }
+
+    /// A page is as large as the picture's frame, blits without a picture fill their area, and dashed pens stay dashed.
+    #[test]
+    fn frame_fills_and_dashes() {
+        let pen = (95, vec![1, 0, 0, 0, 0, 0x1_0000 | 0x200 | 1, 4, 0, 0, 0, 0]);
+        let blit = (76, [vec![0, 0, 0, 0, 40, 20, 80, 40, 0x00F0_0021], vec![0; 14]].concat());
+        let b = emf(&[(39, vec![2, 0, 0xFF00, 0]), (37, vec![2]), blit, pen, (37, vec![1]), (27, vec![0, 0]), (54, vec![80, 0])]);
+        let (doc, _) = import(&b).unwrap();
+        assert!((doc.pages[0].width - 300.0).abs() < 0.1 && (doc.pages[0].height - 150.0).abs() < 0.1);
+        let s = &doc.pages[0].layers[0].shapes;
+        assert!(s[0].fill == Fill::Solid(Color::Rgb { r: 0.0, g: 1.0, b: 0.0 }) && near(s[0].bbox(), Rect::new(30.0, 15.0, 90.0, 45.0)));
+        let k = s[1].stroke.as_ref().unwrap();
+        assert!((k.width - 3.0).abs() < 1e-9 && k.dash == [3.0, 1.0], "{k:?}");
+    }
+
+    /// Office's WMF files carry the same picture as an EMF, in parts inside comments: that one counts.
+    #[test]
+    fn an_emf_inside_a_wmf_is_taken() {
+        let mut r = font("Arial", -40, 0, 400, false).to_vec();
+        r.push(words("Δ", 40, 40, &[]));
+        let (inner, outer) = (emf(&r), wmf());
+        // Right after the WMF's two headers (22 + 18 bytes).
+        let mut b = outer[..40].to_vec();
+        let half = inner.len() / 2 & !1;
+        for (i, part) in [&inner[..half], &inner[half..]].into_iter().enumerate() {
+            let mut d: Vec<u8> = vec![];
+            d.extend(15u16.to_le_bytes());
+            d.extend((part.len() as u16 + 34).to_le_bytes());
+            for v in [0x4346_4D57u32, 1, 0x10000] {
+                d.extend(v.to_le_bytes());
+            }
+            d.extend([0; 6]);
+            for v in [2, part.len() as u32, if i == 0 { (inner.len() - half) as u32 } else { 0 }, inner.len() as u32] {
+                d.extend(v.to_le_bytes());
+            }
+            d.extend(part);
+            b.extend((3 + d.len() as u32 / 2).to_le_bytes());
+            b.extend(0x0626u16.to_le_bytes());
+            b.extend(d);
+        }
+        b.extend(&outer[40..]);
+        let (doc, _) = import(&b).unwrap();
+        let s = &doc.pages[0].layers[0].shapes;
+        assert!(matches!(&s[0].geometry, Geometry::Text { text, .. } if text == "Δ") && s.len() == 1);
+        // As large as the WMF says: 3 × 3 inches.
+        assert!((doc.pages[0].width - 216.0).abs() < 0.1);
     }
 }

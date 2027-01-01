@@ -22,6 +22,8 @@ psd = "0.3.5"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 getrandom = "0.4"
+# The letters of older metafiles (in the tree already).
+encoding_rs = "0.8"
 lopdf = "0.47.0"
 # Outlines of PostScript fonts, and LZW (both in the tree already).
 read-fonts = { version = "0.47", features = ["type1"] }
