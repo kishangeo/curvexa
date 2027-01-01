@@ -4,6 +4,7 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::art;
+use curvexa_core::pattern::{Pattern, Tile};
 use curvexa_core::text::TextSpan;
 use curvexa_core::{Blend, BoolOp, Cap, Color, Document, Fill, Geometry, Join, Shape, Stroke, boolean, text};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _};
@@ -142,7 +143,7 @@ impl Pen {
 #[derive(Clone, Debug)]
 enum Obj {
     Pen(Pen),
-    Brush { color: Color, none: bool },
+    Brush(Fill, bool),
     Font(Rc<Font>),
 }
 
@@ -152,7 +153,8 @@ type Clip = Rc<(BezPath, bool)>;
 #[derive(Clone)]
 struct State {
     pen: Pen,
-    brush: (Color, bool),
+    /// What fills, and whether it is a pattern in the colours of text and its background.
+    brush: (Fill, bool),
     font: Rc<Font>,
     text_color: Color,
     /// What lies behind text, and whether it shows.
@@ -176,7 +178,7 @@ impl State {
     fn new() -> State {
         State {
             pen: Pen::thin(Color::BLACK, false),
-            brush: (Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }, false),
+            brush: (Fill::Solid(Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }), false),
             font: Rc::new(Font::new("Arial", 0)),
             text_color: Color::BLACK,
             back: (Color::Rgb { r: 1.0, g: 1.0, b: 1.0 }, true),
@@ -334,9 +336,11 @@ impl Out {
         if page.elements().len() < 2 {
             return;
         }
-        let mut s = Shape::new(Geometry::Path(page), Affine::IDENTITY);
+        // A fill closes what it fills, and tiles need it closed.
+        let tiled = fill && matches!(st.brush.0, Fill::Pattern(_));
+        let mut s = Shape::new(Geometry::Path(if tiled { art::force_closed(&page) } else { page }), Affine::IDENTITY);
         s.even_odd = st.even_odd;
-        s.fill = if fill && !st.brush.1 { Fill::Solid(st.brush.0) } else { Fill::None };
+        s.fill = if fill { self.brush(st, s.bbox()) } else { Fill::None };
         let scale = self.to_page(st).determinant().abs().sqrt();
         s.stroke = (stroke && !st.pen.none).then(|| {
             let mut k = Stroke::solid(st.pen.color, if st.pen.exact || st.pen.width > 1.0 { st.pen.width * scale } else { 0.0 });
@@ -349,20 +353,41 @@ impl Out {
         self.push(st, s);
     }
 
-    /// An area filled with `color` (a blit without a picture, a cell's background).
-    fn area(&mut self, st: &State, area: Rect, color: Color) {
+    /// The fill of the brush in use, for an object filling `area` (page points).
+    fn brush(&self, st: &State, area: Rect) -> Fill {
+        let mut fill = st.brush.0.clone();
+        if let Fill::Pattern(p) = &mut fill {
+            if let Tile::TwoColor { fore, back, .. } = &mut p.tile {
+                if st.brush.1 {
+                    (*fore, *back) = (st.text_color, Some(st.back.0));
+                } else {
+                    // Between the lines of a hatch the background shows, if it is on.
+                    *back = st.back.1.then_some(st.back.0);
+                }
+            }
+            // Tiles are as many device pixels wide everywhere; for a fine device they grow until
+            // they can be seen and drawn.
+            (p.w, p.h) = (p.w * self.unit.0, p.h * self.unit.1);
+            let k = (4.0 / p.w.min(p.h).max(1e-6)).max((area.area() / (p.w * p.h).max(1e-9) / 15_000.0).sqrt()).ceil().max(1.0);
+            (p.w, p.h) = (p.w * k, p.h * k);
+        }
+        fill
+    }
+
+    /// An area filled with `fill` (a blit without a picture, a cell's background).
+    fn area(&mut self, st: &State, area: Rect, fill: Fill) {
         let mut s = Shape::new(Geometry::Path(self.to_page(st) * area.to_path(0.1)), Affine::IDENTITY);
-        (s.fill, s.stroke) = (Fill::Solid(color), None);
-        if area.width() != 0.0 && area.height() != 0.0 {
+        (s.fill, s.stroke) = (fill, None);
+        if area.width() != 0.0 && area.height() != 0.0 && s.fill != Fill::None {
             self.push(st, s);
         }
     }
 
     /// The area a blit without a picture fills: with the brush, black or white.
     fn blit(&mut self, st: &State, area: Rect, rop: u32) {
-        let grey = |v| Color::Rgb { r: v, g: v, b: v };
+        let grey = |v| Fill::Solid(Color::Rgb { r: v, g: v, b: v });
         match rop {
-            0x00F0_0021 if !st.brush.1 => self.area(st, area, st.brush.0),
+            0x00F0_0021 => self.area(st, area, self.brush(st, self.to_page(st).transform_rect_bbox(area))),
             0x0000_0042 => self.area(st, area, grey(0.0)),
             0x00FF_0062 => self.area(st, area, grey(1.0)),
             _ => {}
@@ -549,12 +574,12 @@ fn arc(r: Rect, a: Point, b: Point, clockwise: bool, kind: u8) -> BezPath {
 fn stock(i: u32, st: &mut State) {
     let grey = |v: f64| Color::Rgb { r: v, g: v, b: v };
     match i & 0xFF {
-        0 => st.brush = (grey(1.0), false),
-        1 => st.brush = (grey(0.75), false),
-        2 => st.brush = (grey(0.5), false),
-        3 => st.brush = (grey(0.25), false),
-        4 => st.brush = (grey(0.0), false),
-        5 => st.brush.1 = true,
+        0 => st.brush = (Fill::Solid(grey(1.0)), false),
+        1 => st.brush = (Fill::Solid(grey(0.75)), false),
+        2 => st.brush = (Fill::Solid(grey(0.5)), false),
+        3 => st.brush = (Fill::Solid(grey(0.25)), false),
+        4 => st.brush = (Fill::Solid(grey(0.0)), false),
+        5 => st.brush = (Fill::None, false),
         6 => st.pen = Pen::thin(grey(1.0), false),
         7 => st.pen = Pen::thin(grey(0.0), false),
         8 => st.pen.none = true,
@@ -567,17 +592,46 @@ fn stock(i: u32, st: &mut State) {
 fn select(o: &Obj, st: &mut State) {
     match o {
         Obj::Pen(p) => st.pen = p.clone(),
-        Obj::Brush { color, none } => st.brush = (*color, *none),
+        Obj::Brush(fill, own) => st.brush = (fill.clone(), *own),
         Obj::Font(f) => st.font = f.clone(),
     }
 }
 
-/// The mean colour of a pattern brush's tile.
-// Limitation: pattern and hatched brushes fill with one colour.
-fn tile_colour(dib: Option<(&[u8], &[u8])>) -> Color {
-    let Some((w, h, px)) = dib.and_then(|(a, b)| decode_dib(a, b)) else { return Color::Rgb { r: 0.5, g: 0.5, b: 0.5 } };
-    let mean = |i: usize| px.iter().skip(i).step_by(4).map(|v| *v as f64).sum::<f64>() / (w as f64 * h as f64 * 255.0);
-    Color::Rgb { r: mean(0), g: mean(1), b: mean(2) }
+/// A brush by its style: 1 none, 2 hatched, others solid.
+fn brush(style: u32, color: Color, hatch: u32) -> Obj {
+    let on = |x: usize, y: usize| match hatch {
+        0 => y == 3,
+        1 => x == 4,
+        2 => x == y,
+        3 => (x + y) % 8 == 0,
+        4 => y == 3 || x == 4,
+        _ => x == y || (x + y) % 8 == 0,
+    };
+    let rows = || (0..8).map(|y| (0..8).map(|x| if on(x, y) { '#' } else { '.' }).collect()).collect();
+    Obj::Brush(
+        match style {
+            1 => Fill::None,
+            2 => Fill::Pattern(Box::new(Pattern::new(Tile::TwoColor { rows: rows(), fore: color, back: None }, 8.0, 8.0))),
+            _ => Fill::Solid(color),
+        },
+        false,
+    )
+}
+
+/// A brush that repeats a picture; a black and white one (`mono`) takes the colours of text and its background.
+fn tiles(dib: Option<(&[u8], &[u8])>, mono: bool) -> Obj {
+    let Some((w, h, px)) = dib.and_then(|(a, b)| decode_dib(a, b)).filter(|d| d.0 > 0 && d.1 > 0) else {
+        return Obj::Brush(Fill::Solid(Color::Rgb { r: 0.5, g: 0.5, b: 0.5 }), false);
+    };
+    let tile = if mono {
+        Tile::TwoColor { rows: px.chunks(4 * w as usize).map(|r| r.chunks(4).map(|p| if p[1] < 128 { '#' } else { '.' }).collect()).collect(), fore: Color::BLACK, back: None }
+    } else {
+        match crate::psd::png(w, h, &px) {
+            Some(png) => Tile::Bitmap { png: png.into() },
+            None => return Obj::Brush(Fill::None, false),
+        }
+    };
+    Obj::Brush(Fill::Pattern(Box::new(Pattern::new(tile, w as f64, h as f64))), mono)
 }
 
 fn utf16(r: &Reader, at: usize, n: usize) -> String {
@@ -755,8 +809,8 @@ fn import_emf(b: &[u8], fit: Option<(f64, f64)>) -> Result<Played, String> {
                 let own: Vec<f64> = (0..(r.u32(d + 40) as usize).min(16)).map(|i| r.u32(d + 44 + 4 * i) as f64).collect();
                 objects.insert(r.u32(d), Obj::Pen(Pen::styled(r.u32(d + 20), r.u32(d + 24) as f64, rgb(r.u32(d + 32)), &own)));
             }
-            39 => drop(objects.insert(r.u32(d), Obj::Brush { color: rgb(r.u32(d + 8)), none: r.u32(d + 4) == 1 })),
-            93 | 94 => drop(objects.insert(r.u32(d), Obj::Brush { color: tile_colour(dib(d + 8).zip(dib(d + 16))), none: false })),
+            39 => drop(objects.insert(r.u32(d), brush(r.u32(d + 4), rgb(r.u32(d + 8)), r.u32(d + 12)))),
+            93 | 94 => drop(objects.insert(r.u32(d), tiles(dib(d + 8).zip(dib(d + 16)), kind == 93))),
             82 => {
                 let face = utf16(&r, d + 32, 32);
                 let mut f = Font::new(face.split('\0').next().unwrap_or(""), r.u8(d + 31));
@@ -850,9 +904,9 @@ fn import_emf(b: &[u8], fit: Option<(f64, f64)>) -> Result<Played, String> {
             }
             // FILLRGN, PAINTRGN.
             71 | 74 => {
-                let now = st.brush;
-                if let (71, Some(Obj::Brush { color, none })) = (kind, objects.get(&r.u32(d + 20))) {
-                    st.brush = (*color, *none);
+                let now = st.brush.clone();
+                if let (71, Some(o @ Obj::Brush(..))) = (kind, objects.get(&r.u32(d + 20))) {
+                    select(o, &mut st);
                 }
                 out.emit_page(&st, out.device_to_pt * r.region(d + if kind == 71 { 24 } else { 20 }), true, false);
                 st.brush = now;
@@ -862,7 +916,7 @@ fn import_emf(b: &[u8], fit: Option<(f64, f64)>) -> Result<Played, String> {
                 // record's start), options, the area behind it and the offset of the letters' steps.
                 let (n, off, options, steps) = (r.u32(d + 36) as usize, r.u32(d + 40) as usize, r.u32(d + 44), r.u32(d + 64) as usize);
                 if options & 2 != 0 {
-                    out.area(&st, r.rect32(d + 48), st.back.0);
+                    out.area(&st, r.rect32(d + 48), Fill::Solid(st.back.0));
                 }
                 let n = n.min(b.len());
                 let s = if kind == 84 { utf16(&r, at + off, n) } else { letters(b.get(at + off..at + off + n).unwrap_or_default(), st.font.charset) };
@@ -1042,7 +1096,7 @@ fn import_wmf(b: &[u8]) -> Result<Played, String> {
                 st.cur = p;
             }
             0x02FA => add(&mut table, Obj::Pen(Pen::styled((r.u16(d) & 0xFF) as u32, r.i16(d + 2) as f64, rgb(r.u32(d + 6)), &[]))),
-            0x02FC => add(&mut table, Obj::Brush { color: rgb(r.u32(d + 2)), none: r.u16(d) == 1 }),
+            0x02FC => add(&mut table, brush(r.u16(d) as u32, rgb(r.u32(d + 2)), r.u16(d + 6) as u32)),
             0x02FB => {
                 let face = b.get(d + 18..(d + 50).min(at + size)).unwrap_or_default();
                 let mut font = Font::new(&letters(face.split(|c| *c == 0).next().unwrap_or_default(), 0), r.u8(d + 17));
@@ -1051,7 +1105,13 @@ fn import_wmf(b: &[u8]) -> Result<Played, String> {
                 (font.underline, font.strike) = (r.u8(d + 11) != 0, r.u8(d + 12) != 0);
                 add(&mut table, Obj::Font(Rc::new(font)));
             }
-            0x01F9 | 0x00F7 | 0x0142 | 0x06FF => add(&mut table, Obj::Brush { color: st.brush.0, none: st.brush.1 }),
+            // A pattern brush: its style, what its colours mean, then the DIB.
+            0x0142 if d + 44 <= (at + size).min(b.len()) => {
+                let dib = &b[d + 4..(at + size).min(b.len())];
+                let bits = (r.u32(d + 4) as usize).saturating_add(4 * dib_palette_len(dib)).min(dib.len());
+                add(&mut table, tiles(Some(dib.split_at(bits)), r.u16(d) == 3));
+            }
+            0x01F9 | 0x00F7 | 0x0142 | 0x06FF => add(&mut table, Obj::Brush(st.brush.0.clone(), st.brush.1)),
             0x012D => {
                 if let Some(Some(o)) = table.get(r.u16(d) as usize) {
                     select(o, &mut st);
@@ -1104,7 +1164,7 @@ fn import_wmf(b: &[u8]) -> Result<Played, String> {
                 let boxed = opts & 0x0006 != 0;
                 if opts & 2 != 0 {
                     let side = |i: usize| r.i16(d + 8 + i) as f64;
-                    out.area(&st, Rect::new(side(0), side(2), side(4), side(6)), st.back.0);
+                    out.area(&st, Rect::new(side(0), side(2), side(4), side(6)), Fill::Solid(st.back.0));
                 }
                 let s0 = d + 8 + if boxed { 8 } else { 0 };
                 let s = letters(b.get(s0..(s0 + n).min(b.len())).unwrap_or_default(), st.font.charset);
@@ -1201,7 +1261,8 @@ fn decode_dib(header: &[u8], bits: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let pal_at = hsize + if comp == 3 && hsize == 40 { 12 } else { 0 };
     let pal = |i: usize| -> [u8; 4] {
         let o = pal_at + i * 4;
-        header.get(o..o + 3).map_or([0, 0, 0, 255], |c| [c[2], c[1], c[0], 255])
+        // Two colours without a table: black and white.
+        header.get(o..o + 3).map_or(if bpp == 1 && i == 1 { [255; 4] } else { [0, 0, 0, 255] }, |c| [c[2], c[1], c[0], 255])
     };
     let stride = ((w * bpp).div_ceil(32) * 4) as usize;
     if bits.len() < stride * (h as usize - 1) + ((w * bpp).div_ceil(8) as usize) {
@@ -1453,6 +1514,38 @@ pub mod tests {
     }
 
     /// Office's WMF files carry the same picture as an EMF, in parts inside comments: that one counts.
+    /// Hatches keep their lines and take the background, one-bit patterns take the colours of text,
+    /// and a pattern fills an ellipse too.
+    #[test]
+    fn hatches_and_patterns_fill() {
+        let mut mono = vec![13, 2, 36, 40, 76, 32, 0x2000_0000, 40, 8, 8, 1 | 1 << 16, 0, 32, 0, 0, 0, 0];
+        mono.extend([0xF0, 0xF0, 0xF0, 0xF0, 0x0F, 0x0F, 0x0F, 0x0F]);
+        let v = shapes_of(&emf(&[
+            (39, vec![1, 2, 0xFF, 2]),
+            (37, vec![1]),
+            (18, vec![1]),
+            (43, vec![100, 100, 300, 200]),
+            (18, vec![2]),
+            (43, vec![100, 300, 300, 400]),
+            (24, vec![0xFF0000]),
+            (93, mono),
+            (37, vec![13]),
+            (42, vec![400, 100, 600, 200]),
+        ]));
+        let of = |s: &Shape| match &s.fill {
+            Fill::Pattern(p) => match &p.tile {
+                Tile::TwoColor { rows, fore, back } => (rows[0].clone(), fore.to_rgb(), back.map(|b| b.to_rgb())),
+                _ => panic!("{p:?}"),
+            },
+            f => panic!("{f:?}"),
+        };
+        assert_eq!(v.len(), 3);
+        assert_eq!(of(&v[0]), ("#.......".into(), [1.0, 0.0, 0.0], None));
+        assert_eq!(of(&v[1]), ("#.......".into(), [1.0, 0.0, 0.0], Some([1.0; 3])));
+        assert_eq!(of(&v[2]), ("####....".into(), [0.0, 0.0, 1.0], Some([1.0; 3])));
+        assert!(v.iter().all(|s| s.leaves().len() > 1), "nothing drawn in the tiles");
+    }
+
     #[test]
     fn an_emf_inside_a_wmf_is_taken() {
         let mut r = font("Arial", -40, 0, 400, false).to_vec();
