@@ -1219,6 +1219,7 @@ fn one_page<'a>(pdf: &'a Pdf, page: &'a hayro_interpret::hayro_syntax::page::Pag
     art.close();
     let mut layer = Layer::new("Layer 1");
     layer.shapes = std::mem::take(&mut art.out);
+    art::join_pictures(&mut layer.shapes);
     let page = Page { width: w, height: h, layers: vec![layer], guides: vec![], name: String::new() };
     Read { page, skipped: std::mem::take(&mut art.report.skipped), found: std::mem::take(&mut art.faces.found), asked: std::mem::take(&mut art.faces.asked) }
 }

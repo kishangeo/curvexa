@@ -182,6 +182,144 @@ pub fn picture(w: u32, h: u32, rgba: &[u8], place: Affine) -> Option<Shape> {
     Some(s)
 }
 
+/// A picture that may be a piece of a larger one: how its pixels lie on the page, how many there are,
+/// what of the page it is seen in.
+struct Piece<'a> {
+    place: Affine,
+    size: (f64, f64),
+    frame: Option<Rect>,
+    png: &'a [u8],
+}
+
+fn piece(s: &Shape) -> Option<Piece<'_>> {
+    // Nothing but the picture: no outline, transparency, shadow and the like.
+    let bare = |s: &Shape| Shape { id: 0, geometry: Geometry::Group(vec![]), transform: Affine::IDENTITY, fill: Fill::None, stroke: None, together: false, ..s.clone() };
+    let plain = |s: &Shape| s.stroke.is_none() && bare(s) == bare(&Shape::new(Geometry::Group(vec![]), Affine::IDENTITY));
+    let (s, frame) = match &s.geometry {
+        Geometry::Clip { frame, contents } if contents.len() == 1 && s.transform == Affine::IDENTITY && plain(s) => match &frame.geometry {
+            Geometry::Path(p) if frame.transform == Affine::IDENTITY => (&contents[0], Some(as_rect(p)?)),
+            _ => return None,
+        },
+        _ => (s, None),
+    };
+    let Geometry::Image { w, h, png } = &s.geometry else { return None };
+    let px = |at: usize| Some(u32::from_be_bytes(png.get(at..at + 4)?.try_into().ok()?) as f64).filter(|n| *n > 0.0);
+    let size = (px(16)?, px(20)?);
+    let place = s.transform * Affine::scale_non_uniform(w / size.0, h / size.1);
+    let [a, b, c, d, ..] = place.as_coeffs();
+    // A frame only cuts whole rows and columns off a picture that lies straight.
+    let straight = b.abs() + c.abs() < 1e-6 * (a.abs() + d.abs()) || a.abs() + d.abs() < 1e-6 * (b.abs() + c.abs());
+    (place.determinant().abs() > 1e-12 && (straight || frame.is_none()) && plain(s)).then_some(Piece { place, size, frame, png })
+}
+
+/// `a` without what it shares with `b`.
+fn without(a: Rect, b: Rect) -> impl Iterator<Item = Rect> {
+    let m = a.intersect(b);
+    let parts = if m.width() <= 0.0 || m.height() <= 0.0 {
+        [a, Rect::ZERO, Rect::ZERO, Rect::ZERO]
+    } else {
+        [Rect::new(a.x0, a.y0, a.x1, m.y0), Rect::new(a.x0, m.y1, a.x1, a.y1), Rect::new(a.x0, m.y0, m.x0, m.y1), Rect::new(m.x1, m.y0, a.x1, m.y1)]
+    };
+    parts.into_iter().filter(|r| r.width() > 0.0 && r.height() > 0.0)
+}
+
+/// The picture the first of `shapes` are pieces of, and how many they are. `left` is how much looking is still allowed.
+fn joined(shapes: &[Shape], left: &mut usize) -> Option<(usize, Shape)> {
+    let first = piece(shapes.first()?)?;
+    let back = first.place.inverse();
+    // What is seen of each piece and where it lies, in pixels of the first; whether it lies over another.
+    let mut cells: Vec<(Piece, Rect, (f64, f64), bool)> = vec![];
+    let (mut all, mut area, mut best) = (Rect::ZERO, 0.0, (1, Rect::ZERO));
+    for p in shapes.iter().map_while(piece) {
+        let ([a, b, c, d, x, y], (w, h)) = ((back * p.place).as_coeffs(), p.size);
+        let off = |v: f64| (v - v.round()).abs();
+        if (a - 1.0).abs() * w + c.abs() * h + off(x) > 0.4 || (d - 1.0).abs() * h + b.abs() * w + off(y) > 0.4 {
+            break;
+        }
+        let whole = Rect::from_origin_size((x.round(), y.round()), p.size);
+        let seen = p.frame.map_or(whole, |f| {
+            let f = back.transform_rect_bbox(f);
+            Rect::new(f.x0.round(), f.y0.round(), f.x1.round(), f.y1.round()).intersect(whole)
+        });
+        // A frame that takes more than an edge off was put there on purpose.
+        let touch = all.inflate(1.0, 1.0).intersect(seen);
+        if whole.width() - seen.width() > 8.0 || whole.height() - seen.height() > 8.0 || !cells.is_empty() && (touch.width() <= 0.0 || touch.height() <= 0.0) || *left < cells.len() {
+            break;
+        }
+        *left -= cells.len();
+        let fresh: f64 = cells.iter().fold(vec![seen], |rest, c| rest.into_iter().flat_map(|r| without(r, c.1)).collect()).iter().map(|r| r.area()).sum();
+        // Pieces share an edge at most.
+        if fresh + 8.0 * (seen.width() + seen.height()) < seen.area() {
+            break;
+        }
+        (area, all) = (area + fresh, if cells.is_empty() { seen } else { all.union(seen) });
+        cells.push((p, seen, (whole.x0, whole.y0), fresh < seen.area()));
+        if area == all.area() {
+            best = (cells.len(), all);
+        }
+    }
+    let (n, all) = best;
+    let (w, h) = (all.width() as usize, all.height() as usize);
+    if n < 2 || w.max(h) > 65_500 {
+        return None;
+    }
+    let mut px = vec![[0u8; 4]; w * h];
+    for (p, seen, at, over) in &cells[..n] {
+        let b = curvexa_trace::Bitmap::decode(p.png).ok().filter(|b| (b.w as f64, b.h as f64) == p.size)?;
+        let from = b.rgba.as_chunks::<4>().0;
+        if *over && from.iter().any(|p| p[3] < 255) {
+            return None;
+        }
+        let (left, wide) = ((seen.x0 - at.0) as usize, seen.width() as usize);
+        for y in 0..seen.height() as usize {
+            let (i, o) = ((y + (seen.y0 - at.1) as usize) * b.w as usize + left, (y + (seen.y0 - all.y0) as usize) * w + (seen.x0 - all.x0) as usize);
+            px[o..o + wide].copy_from_slice(&from[i..i + wide]);
+        }
+    }
+    // Pictures of their own that only stand side by side differ more there than within themselves.
+    let (mut across, mut beside, mut count) = (0, 0, 0);
+    let differ = |a: usize, b: usize| (0..4).map(|k| px[a][k].abs_diff(px[b][k]) as u64).sum::<u64>();
+    for c in &cells[..n] {
+        let r = c.1 - all.origin().to_vec2();
+        let (x0, y0, x1, y1) = (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize);
+        let edges = [(x0, w, 1, y0..y1, w), (y0, h, w, x0..x1, 1)];
+        for (at, end, step, along, next) in edges {
+            if at >= 2 && at + 1 < end {
+                for i in along.map(|i| i * next + at * step) {
+                    across += 2 * differ(i - step, i);
+                    beside += differ(i - 2 * step, i - step) + differ(i, i + step);
+                    count += 1;
+                }
+            }
+        }
+    }
+    if across > 3 * beside + 48 * count {
+        return None;
+    }
+    let place = first.place * Affine::translate(all.origin().to_vec2()) * Affine::scale_non_uniform(all.width(), all.height());
+    let mut whole = picture(w as u32, h as u32, px.as_flattened(), place)?;
+    whole.together = shapes[0].together;
+    Some((n, whole))
+}
+
+/// Pictures cut into strips or tiles by the program that wrote the file become one again: the page
+/// shines through where pieces meet, and nobody wants to move them one by one.
+pub fn join_pictures(shapes: &mut Vec<Shape>) {
+    let mut left = 20_000_000;
+    let mut old = std::mem::take(shapes).into_iter();
+    while !old.as_slice().is_empty() {
+        if let Some((n, s)) = joined(old.as_slice(), &mut left) {
+            shapes.push(s);
+            old.nth(n - 1);
+        } else if let Some(mut s) = old.next() {
+            if let Geometry::Clip { contents, .. } | Geometry::Group(contents) = &mut s.geometry {
+                join_pictures(contents);
+            }
+            shapes.push(s);
+        }
+    }
+}
+
 /// Where `shapes` can leave marks on the page.
 fn extent(shapes: &[Shape]) -> Option<Rect> {
     shapes
@@ -396,6 +534,48 @@ pub fn solid(path: &BezPath, even_odd: bool, c: Color, opacity: f64) -> Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_in_pieces_become_one() {
+        // A soft gradient, 90 x 60 pixels, 0.5 pt each, turned a quarter; cut into three tiles that share two columns.
+        let colour = |x: u32, y: u32| [(x * 2) as u8, (y * 3) as u8, 90, 255];
+        let place = Affine::new([0.0, 0.5, -0.5, 0.0, 200.0, 100.0]);
+        let tile = |x: u32, y: u32, w: u32, h: u32, shade: &dyn Fn(u32, u32) -> [u8; 4]| {
+            let px: Vec<u8> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j))).flat_map(|(i, j)| shade(x + i, y + j)).collect();
+            picture(w, h, &px, place * Affine::translate((x as f64, y as f64)) * Affine::scale_non_uniform(w as f64, h as f64)).unwrap()
+        };
+        let tiles = || {
+            let edge = |x, y| if x == 89 { [255; 4] } else { colour(x, y) };
+            // The second one's frame takes off a white edge.
+            let frame = place.transform_rect_bbox(Rect::new(48.0, 0.0, 89.0, 60.0)).to_path(0.1);
+            let mut v = vec![tile(0, 0, 50, 30, &colour)];
+            v.extend(clip(&frame, false, vec![tile(48, 0, 42, 60, &edge)]));
+            v.push(tile(0, 30, 49, 30, &colour));
+            v.iter_mut().for_each(|s| s.together = true);
+            v
+        };
+        let mut shapes = tiles();
+        shapes.push(solid(&Rect::new(0.0, 0.0, 5.0, 5.0).to_path(0.1), false, Color::BLACK, 1.0));
+        join_pictures(&mut shapes);
+        assert_eq!(shapes.len(), 2);
+        let (b, px) = (shapes[0].bbox(), curvexa_trace::Bitmap::of(&shapes[0]).unwrap());
+        assert_eq!((px.w, px.h), (89, 60));
+        assert!((0..60).all(|y| (0..89).all(|x| px.px(x, y) == colour(x, y))));
+        let all = place.transform_rect_bbox(Rect::new(0.0, 0.0, 89.0, 60.0));
+        assert!((b.x0 - all.x0).abs() + (b.y0 - all.y0).abs() + (b.x1 - all.x1).abs() + (b.y1 - all.y1).abs() < 1e-6, "{b:?}");
+        // One is missing; one is see-through; two photographs side by side; something lies between.
+        let mut two = tiles();
+        two.pop();
+        let mut faint = tiles();
+        faint[2].opacity = 0.5;
+        let mut photos = vec![tile(0, 0, 45, 60, &|x, y| colour(x, y)), tile(45, 0, 45, 60, &|x, y| [250 - (x - 45) as u8, 255 - y as u8, 200, 255])];
+        let mut parted = tiles();
+        parted.insert(1, shapes[1].clone());
+        for (v, n) in [(&mut two, 2), (&mut faint, 3), (&mut photos, 2), (&mut parted, 4)] {
+            join_pictures(v);
+            assert_eq!(v.len(), n);
+        }
+    }
 
     /// Whatever way a gradient lies, the object made of it has its colours point for point.
     #[test]
