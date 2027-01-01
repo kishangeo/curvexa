@@ -44,7 +44,7 @@ impl App {
                 let cmd = self.each(|id| Command::BreakSymbol { id });
                 self.apply(cmd);
             }
-            if ui.button("Symbol Manager...").clicked() {
+            if ui.button(&*crate::ui_style::keys("Symbol Manager...  Ctrl+F3")).clicked() {
                 self.library.symbols = true;
             }
         });
@@ -71,10 +71,10 @@ impl App {
         let table = self.table_of_selection();
         if ui.add_enabled(table.is_some(), egui::Button::new("Convert Table to Text")).on_hover_text("One line per row, cells parted by tabs").clicked() {
             let t = table.unwrap();
-            if let (Some(b), Some((page, layer))) = (self.engine.doc.find(t.id).map(|s| s.bbox()), self.locate(t.id)) {
+            if let Some(b) = self.engine.doc.find(t.id).map(|s| s.bbox()) {
                 let mut s = Shape::new(Geometry::Text { text: t.to_text('\t'), font: t.font.clone(), size: t.size, spans: vec![], align: curvexa_core::text::Align::Left, wrap: None, para: Default::default() }, kurbo::Affine::translate((b.x0, b.y0 + t.size)));
                 s.stroke = None;
-                let made = self.apply(Command::Batch(vec![Command::DeleteShape { id: t.id }, Command::AddShape { page, layer, shape: s }]));
+                let made = self.apply(Command::Replace { ids: vec![t.id], with: vec![s] });
                 self.sel = made;
             }
         }

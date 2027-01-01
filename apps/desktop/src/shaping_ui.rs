@@ -362,18 +362,17 @@ impl App {
             let by = Vec2::new(angle.to_radians().cos(), -angle.to_radians().sin()) * depth * MM;
             let mut cmds = vec![];
             for &id in &self.sel {
-                let (Some(s), Some((page, layer))) = (self.engine.doc.find(id), self.locate(id)) else { continue };
+                let Some(s) = self.engine.doc.find(id) else { continue };
                 let Some(area) = shaping::block_shadow(s, by) else { continue };
                 let mut sh = Shape::new(Geometry::Path(area), Affine::IDENTITY);
                 (sh.fill, sh.stroke) = (Fill::Solid(colour), None);
-                cmds.push(Command::AddShape { page, layer, shape: sh });
+                // Right behind its object, in front of what lies under that.
+                cmds.push(Command::Replace { ids: vec![id], with: vec![sh, s.clone()] });
             }
             if cmds.is_empty() {
                 self.status = "Block Shadow needs closed shapes".into();
             } else {
-                // Each shadow goes to the back, behind its object.
-                let ids = self.apply(Command::Batch(cmds));
-                self.apply(Command::Batch(ids.iter().map(|&id| Command::Arrange { id, to_front: false }).collect()));
+                self.apply(Command::Batch(cmds));
             }
         } else if open {
             self.shaping.block = Some((angle, depth, colour));

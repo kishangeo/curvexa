@@ -130,13 +130,13 @@ impl App {
                 return Some((Bitmap::of(s)?, s.bbox()));
             }
         }
-        let bb = doc.bbox_of(&self.sel)?;
+        let shapes: Vec<Shape> = doc.pages[self.page].layers.iter().flat_map(|l| &l.shapes).filter(|s| self.sel.contains(&s.id)).cloned().collect();
+        let bb = curvexa_render::seen(&crate::bitmaps_ui::page_of(shapes.clone()))?;
         let k = 150.0 / 72.0;
-        let (w, h) = ((bb.width() * k).ceil() as u32, (bb.height() * k).ceil() as u32);
+        let (w, h) = (crate::bitmaps_ui::whole(bb.width() * k), crate::bitmaps_ui::whole(bb.height() * k));
         if w == 0 || h == 0 || w as u64 * h as u64 > 60_000_000 {
             return None;
         }
-        let shapes: Vec<Shape> = self.sel.iter().filter_map(|&id| doc.find(id)).cloned().collect();
         let pm = crate::bitmaps_ui::rasterise(shapes, Affine::scale(k) * Affine::translate(-bb.origin().to_vec2()), w, h, false)?;
         let png = pm.encode_png().ok()?;
         Some((Bitmap::decode(&png).ok()?, bb))
@@ -688,11 +688,15 @@ mod tests {
     fn selection_pixels_of_vector_objects() {
         let mut app = App::default();
         let mut s = Shape::new(Geometry::Rect { w: 72.0, h: 36.0, radius: 0.0 }, Affine::translate((10.0, 10.0)));
-        s.fill = curvexa_core::Fill::Solid(Color::BLACK);
+        (s.fill, s.stroke) = (curvexa_core::Fill::Solid(Color::BLACK), None);
         let id = app.apply(Command::AddShape { page: 0, layer: 0, shape: s })[0];
         app.sel = vec![id];
         let (b, area) = app.selection_pixels().unwrap();
         assert_eq!((b.w, b.h), (150, 75), "150 dpi of 1 × 0.5 inch");
         assert!((area.width() - 72.0).abs() < 0.6);
+        // An outline belongs to it.
+        app.apply(Command::SetStroke { id, stroke: Some(curvexa_core::Stroke::solid(Color::BLACK, 24.0)) });
+        let (b, _) = app.selection_pixels().unwrap();
+        assert_eq!((b.w, b.h), (200, 125));
     }
 }

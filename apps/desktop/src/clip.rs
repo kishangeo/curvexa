@@ -35,6 +35,8 @@ pub struct Clip {
     ours: Option<u32>,
     #[cfg(not(windows))]
     ours: Option<egui::ColorImage>,
+    /// Words copied last while typing, with their styles; sizes as on the page.
+    words: Vec<TextSpan>,
     /// macOS and Linux: what the paste key brought.
     brought: Option<Event>,
 }
@@ -96,6 +98,39 @@ fn make(doc: &Document, page: usize, ids: &[ShapeId], own: &Document) -> Result<
 }
 
 impl Clip {
+    /// Puts words being typed on the clipboard, set in `font` at `size` where they have no other.
+    pub fn copy_words(&mut self, ctx: &egui::Context, runs: Vec<TextSpan>, font: &str, size: f64) {
+        #[cfg(windows)]
+        if self.on {
+            let wide: Vec<u8> = text::plain(&runs).replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            let rich = curvexa_io::text_import::to_rtf(&runs, font, size) + "\0";
+            if sys::put(&[(sys::Format::Named("Rich Text Format"), rich.into_bytes()), (sys::Format::Text, wide)]).is_ok() {
+                self.words = runs;
+                return;
+            }
+        }
+        let _ = (font, size);
+        ctx.copy_text(text::plain(&runs));
+        self.words = runs;
+    }
+
+    /// The styles of `s`, which was pasted: our own, or bold, italics, super- and subscripts of another program.
+    pub fn styled(&self, s: &str) -> Vec<TextSpan> {
+        if text::plain(&self.words) == s {
+            return self.words.clone();
+        }
+        #[cfg(windows)]
+        if let Some(mut runs) = self.on.then(sys::rich).flatten() {
+            // (Without the line end that word processors add.)
+            let t = text::plain(&runs);
+            if let (Some(rest), Some(last)) = (s.strip_prefix(t.as_str()).filter(|r| r.trim().is_empty()), runs.last_mut()) {
+                last.text += rest;
+                return runs;
+            }
+        }
+        text::runs(s, &[])
+    }
+
     /// Something another program put on the clipboard after our last copy; None: paste our own.
     fn outside(&mut self) -> Option<Result<Got, String>> {
         let brought = self.brought.take();
@@ -277,7 +312,7 @@ impl App {
 
 #[cfg(windows)]
 mod sys {
-    use super::Got;
+    use super::{Got, TextSpan};
     use curvexa_io::text_import;
     use std::path::PathBuf;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
@@ -369,6 +404,11 @@ mod sys {
             let w: Vec<u16> = self.get(Format::Text)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
             Some(String::from_utf16_lossy(&w))
         }
+
+        fn rich(&self) -> Option<Vec<TextSpan>> {
+            let b = self.get(Format::Named("Rich Text Format"))?;
+            text_import::rtf(&String::from_utf8_lossy(&b)).ok().filter(|r| !curvexa_core::text::plain(r).trim().is_empty())
+        }
     }
 
     impl Drop for Open {
@@ -431,8 +471,7 @@ mod sys {
             }
         }
         if let Some(t) = c.text() {
-            let runs = c.get(Format::Named("Rich Text Format")).and_then(|b| text_import::rtf(&String::from_utf8_lossy(&b)).ok()).filter(|r| !curvexa_core::text::plain(r).trim().is_empty());
-            if let Some(g) = super::words(&t, runs) {
+            if let Some(g) = super::words(&t, c.rich()) {
                 return Some(g);
             }
         }
@@ -445,6 +484,10 @@ mod sys {
 
     pub fn text() -> Option<String> {
         Open::new().ok()?.text()
+    }
+
+    pub fn rich() -> Option<Vec<TextSpan>> {
+        Open::new().ok()?.rich()
     }
 }
 

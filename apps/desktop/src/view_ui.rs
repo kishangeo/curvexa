@@ -4,9 +4,10 @@
 //! Author: Kishan Tiwari <kishantiwari@iitkgp.ac.in>
 
 use crate::canvas::Tool;
+use crate::shapes_ui::TfTab;
 use crate::{App, MM, TOOLS};
 use curvexa_core::{Command, Geometry, Shape};
-use eframe::egui::{self, Key, Modifiers};
+use eframe::egui::{self, Key};
 use crate::ui_style::DragValue;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +53,41 @@ pub enum Action {
     EllipseTool,
     PolygonTool,
     TextTool,
+    ZoomTool,
+    PanTool,
+    SpiralTool,
+    GraphPaperTool,
+    InteractiveFillTool,
+    MeshFillTool,
+    ArtMediaTool,
+    SmartDrawTool,
+    LiveSketchTool,
+    EraserTool,
+    EnvelopeTool,
+    ContourTool,
+    PreviousPage,
+    NextPage,
+    StepRepeat,
+    MoveExactly,
+    RotateExactly,
+    ScaleExactly,
+    SizeExactly,
+    JoinCurves,
+    TypeIntoText,
+    TextProperties,
+    ConvertText,
+    Bullets,
+    InsertCharacter,
+    SpellCheck,
+    Brightness,
+    HueSaturation,
+    ColourBalance,
+    SymbolManager,
+    Styles,
+    SnapToObjects,
+    SnapOff,
+    SmartGuides,
+    Wireframe,
 }
 
 /// A key with Ctrl / Shift / Alt, written like "Ctrl+Shift+Q".
@@ -85,22 +121,18 @@ impl Binding {
         s + self.key.name()
     }
 
-    fn modifiers(&self) -> Modifiers {
-        let mut m = Modifiers::NONE;
-        if self.ctrl {
-            m = m | Modifiers::COMMAND;
-        }
-        if self.shift {
-            m = m | Modifiers::SHIFT;
-        }
-        if self.alt {
-            m = m | Modifiers::ALT;
-        }
-        m
+    /// Whether the key was pressed, with these modifiers and no others; takes the press.
+    fn pressed(&self, i: &mut egui::InputState) -> bool {
+        // Signs and digits may need Shift to be typed at all (+ on many keyboards).
+        let plain = self.key.symbol_or_name().starts_with(|c: char| c.is_ascii_alphabetic());
+        let n = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers: m, .. }
+            if *key == self.key && m.command == self.ctrl && m.ctrl <= m.command && m.alt == self.alt && (m.shift == self.shift || m.shift && !plain)));
+        i.events.len() < n
     }
 }
 
-pub const ACTIONS: [(Action, &str, &[&str]); 39] = [
+pub const ACTIONS: [(Action, &str, &[&str]); 74] = [
     (Action::New, "New document", &["Ctrl+N"]),
     (Action::Open, "Open", &["Ctrl+O"]),
     (Action::Save, "Save", &["Ctrl+S"]),
@@ -108,7 +140,7 @@ pub const ACTIONS: [(Action, &str, &[&str]); 39] = [
     (Action::CommandPalette, "Command Palette", &["Ctrl+Shift+P"]),
     (Action::Import, "Import", &["Ctrl+I"]),
     (Action::Print, "Print", &["Ctrl+P"]),
-    (Action::Undo, "Undo", &["Ctrl+Z"]),
+    (Action::Undo, "Undo", &["Ctrl+Z", "Alt+Backspace"]),
     (Action::Redo, "Redo", &["Ctrl+Y", "Ctrl+Shift+Z"]),
     (Action::Repeat, "Repeat", &["Ctrl+R"]),
     (Action::Cut, "Cut", &["Ctrl+X"]),
@@ -126,20 +158,56 @@ pub const ACTIONS: [(Action, &str, &[&str]); 39] = [
     (Action::ViewManager, "View Manager", &["Ctrl+F2"]),
     (Action::ZoomToPage, "Zoom to Page", &["Shift+F4"]),
     (Action::ZoomIn, "Zoom In", &["Ctrl+Plus", "Ctrl+Equals"]),
-    (Action::ZoomOut, "Zoom Out", &["Ctrl+Minus"]),
+    (Action::ZoomOut, "Zoom Out", &["Ctrl+Minus", "F3"]),
     (Action::ActualSize, "Actual Size (100%)", &["Ctrl+0"]),
     (Action::ZoomToSelection, "Zoom to Selection", &["Shift+F2"]),
     (Action::ZoomToAll, "Zoom to All Objects", &["F4"]),
     (Action::Export, "Export", &["Ctrl+E"]),
     (Action::PixelView, "Pixel View", &[]),
     (Action::ShapeTool, "Shape tool", &["F10"]),
-    (Action::EditFill, "Edit Fill", &["F11"]),
-    (Action::OutlinePen, "Outline Pen", &["F12"]),
+    (Action::EditFill, "Edit Fill", &["F11", "Shift+F11"]),
+    (Action::OutlinePen, "Outline Pen", &["F12", "Shift+F12"]),
     (Action::FreehandTool, "Freehand tool", &["F5"]),
     (Action::RectTool, "Rectangle tool", &["F6"]),
     (Action::EllipseTool, "Ellipse tool", &["F7"]),
     (Action::PolygonTool, "Polygon tool", &["Y"]),
     (Action::TextTool, "Text tool", &["F8"]),
+    (Action::ZoomTool, "Zoom tool", &["Z", "F2"]),
+    (Action::PanTool, "Pan tool", &["H"]),
+    (Action::SpiralTool, "Spiral tool", &["A"]),
+    (Action::GraphPaperTool, "Graph Paper tool", &["D"]),
+    (Action::InteractiveFillTool, "Interactive Fill tool", &["G"]),
+    (Action::MeshFillTool, "Mesh Fill tool", &["M"]),
+    (Action::ArtMediaTool, "Artistic Media tool", &["I"]),
+    (Action::SmartDrawTool, "Smart Drawing tool", &["Shift+S"]),
+    (Action::LiveSketchTool, "LiveSketch tool", &["S"]),
+    (Action::EraserTool, "Eraser tool", &["X"]),
+    (Action::EnvelopeTool, "Envelope tool", &["Ctrl+F7"]),
+    (Action::ContourTool, "Contour tool", &["Ctrl+F9"]),
+    (Action::PreviousPage, "Previous Page", &["PageUp"]),
+    (Action::NextPage, "Next Page", &["PageDown"]),
+    (Action::StepRepeat, "Step and Repeat", &["Ctrl+Shift+D"]),
+    (Action::MoveExactly, "Transformations: Position", &["Alt+F7"]),
+    (Action::RotateExactly, "Transformations: Rotate", &["Alt+F8"]),
+    (Action::ScaleExactly, "Transformations: Scale and Mirror", &["Alt+F9"]),
+    (Action::SizeExactly, "Transformations: Size", &["Alt+F10"]),
+    (Action::JoinCurves, "Join Curves", &["Ctrl+Shift+J"]),
+    (Action::TypeIntoText, "Type into the Selected Text", &["Ctrl+Shift+T"]),
+    (Action::TextProperties, "Paragraph Formatting", &["Ctrl+T"]),
+    (Action::ConvertText, "Convert Text (artistic, paragraph)", &["Ctrl+F8"]),
+    (Action::Bullets, "Bullets", &["Ctrl+M"]),
+    (Action::InsertCharacter, "Insert Character", &["Ctrl+F11"]),
+    (Action::SpellCheck, "Spell Check", &["Ctrl+F12"]),
+    (Action::Brightness, "Picture: Brightness and Contrast", &["Ctrl+B"]),
+    (Action::HueSaturation, "Picture: Hue and Saturation", &["Ctrl+Shift+U"]),
+    (Action::ColourBalance, "Picture: Colour Balance", &["Ctrl+Shift+B"]),
+    (Action::SymbolManager, "Symbol Manager", &["Ctrl+F3"]),
+    (Action::Styles, "Object Styles and Colour Styles", &["Ctrl+F5"]),
+    (Action::SnapToObjects, "Snap to Objects", &["Alt+Z"]),
+    // (Alt+Q is Convert to Curves on a Mac.)
+    (Action::SnapOff, "Snapping Off", if cfg!(target_os = "macos") { &[] } else { &["Alt+Q"] }),
+    (Action::SmartGuides, "Smart Guides", &["Shift+Alt+D", "Shift+Alt+A"]),
+    (Action::Wireframe, "Wireframe and Back", &["Shift+F9"]),
 ];
 
 pub fn default_keys() -> Vec<(Action, Vec<Binding>)> {
@@ -336,16 +404,70 @@ impl App {
             Action::EllipseTool => self.set_tool(Tool::Ellipse),
             Action::PolygonTool => self.set_tool(Tool::Polygon),
             Action::TextTool => self.set_tool(Tool::Text),
+            Action::ZoomTool => self.set_tool(Tool::Zoom),
+            Action::PanTool => self.set_tool(Tool::Pan),
+            Action::SpiralTool => self.set_tool(Tool::Spiral),
+            Action::GraphPaperTool => self.set_tool(Tool::GraphPaper),
+            Action::InteractiveFillTool => self.set_tool(Tool::InteractiveFill),
+            Action::MeshFillTool => self.set_tool(Tool::MeshFill),
+            Action::ArtMediaTool => self.set_tool(Tool::ArtMedia),
+            Action::SmartDrawTool => self.set_tool(Tool::SmartDraw),
+            Action::LiveSketchTool => self.set_tool(Tool::LiveSketch),
+            Action::EraserTool => self.set_tool(Tool::Eraser),
+            Action::EnvelopeTool => self.set_tool(Tool::EnvelopeTool),
+            Action::ContourTool => self.set_tool(Tool::ContourTool),
+            Action::PreviousPage => self.go_to_page(self.page.saturating_sub(1)),
+            Action::NextPage => self.go_to_page((self.page + 1).min(self.engine.doc.pages.len() - 1)),
+            Action::StepRepeat => drop(self.edit.step.get_or_insert((3, 10.0, 0.0))),
+            Action::MoveExactly => self.shapes.tf = Some(TfTab::Position),
+            Action::RotateExactly => self.shapes.tf = Some(TfTab::Rotate),
+            Action::ScaleExactly => self.shapes.tf = Some(TfTab::Scale),
+            Action::SizeExactly => self.shapes.tf = Some(TfTab::Size),
+            Action::JoinCurves => self.join_curves(),
+            Action::TypeIntoText => {
+                if let [id] = self.sel[..] {
+                    self.begin_text_edit(id, None, false);
+                }
+            }
+            Action::TextProperties => self.text_tools.para_window = !self.text_tools.para_window,
+            Action::ConvertText => self.convert_text(),
+            Action::Bullets => self.toggle_bullets(),
+            Action::InsertCharacter => self.insert_character_window(),
+            Action::SpellCheck => self.start_spell_check(),
+            Action::Brightness => self.open_adjust(0),
+            Action::HueSaturation => self.open_adjust(2),
+            Action::ColourBalance => self.open_adjust(3),
+            Action::SymbolManager => self.library.symbols = true,
+            Action::Styles => self.edit.styles = true,
+            Action::SnapToObjects => {
+                self.snap_objects = !self.snap_objects;
+                self.status = format!("Snap to objects: {}", if self.snap_objects { "on" } else { "off" });
+            }
+            Action::SnapOff => {
+                (self.snap_objects, self.snap_guides, self.snap_grid) = (false, false, false);
+                self.status = "Snapping is off (View menu: each kind by itself)".into();
+            }
+            Action::SmartGuides => {
+                self.edit.smart_guides = !self.edit.smart_guides;
+                self.status = format!("Smart guides: {}", if self.edit.smart_guides { "on" } else { "off" });
+            }
+            Action::Wireframe => self.view.display = if self.view.display == Display::Wireframe { Display::Enhanced } else { Display::Wireframe },
         }
     }
 
-    /// The keyboard shortcuts in the keymap. Bindings with more modifiers are
-    /// checked first, since a key press matches loosely.
+    pub fn go_to_page(&mut self, page: usize) {
+        if page != self.page {
+            self.end_text_edit();
+            (self.page, self.layer) = (page, 0);
+            self.sel.clear();
+        }
+    }
+
+    /// The keyboard shortcuts in the keymap.
     pub fn run_keymap(&mut self, ctx: &egui::Context) {
-        let mut all: Vec<(Action, Binding)> = self.view.keys.iter().flat_map(|(a, bs)| bs.iter().map(move |b| (*a, *b))).collect();
-        all.sort_by_key(|(_, b)| std::cmp::Reverse(b.ctrl as u8 + b.shift as u8 + b.alt as u8));
+        let all: Vec<(Action, Binding)> = self.view.keys.iter().flat_map(|(a, bs)| bs.iter().map(move |b| (*a, *b))).collect();
         for (a, b) in all {
-            if ctx.input_mut(|i| i.consume_key(b.modifiers(), b.key)) {
+            if ctx.input_mut(|i| b.pressed(i)) {
                 self.run_action(a);
             }
         }
@@ -560,8 +682,25 @@ impl App {
         }
         let mut open = self.view.keys_window;
         crate::ui_style::window("Keyboard Shortcuts").open(&mut open).default_height(420.0).show(ctx, |ui| {
+            ui.collapsing("Keys that stay the same", |ui| {
+                for (key, does) in [
+                    ("Tab, Shift+Tab", "the next object, the one before"),
+                    ("Space", "the Pick tool and back; with Ctrl also while typing"),
+                    ("+ (number pad)", "a copy in place; while dragging, a copy left there (Space too)"),
+                    ("Right button while dragging", "the original stays, a copy is made"),
+                    ("L R T B E C P", "align the selected objects; with Shift, and Shift+A, distribute"),
+                    ("Arrows", "nudge; with Ctrl finer, with Shift further, with Alt move the view"),
+                    ("Ctrl+1 to 9, Alt+1 to 9", "keep a selection, bring it back"),
+                    ("Ctrl+Enter", "to the menus and fields; Tab goes on, Esc comes back"),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&*crate::ui_style::keys(key));
+                        ui.weak(does);
+                    });
+                }
+            });
             let used: Vec<String> = self.view.keys.iter().flat_map(|(_, bs)| bs.iter().map(Binding::text)).collect();
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height((ui.available_height() - 64.0).max(120.0)).show(ui, |ui| {
                 egui::Grid::new("keys").striped(true).show(ui, |ui| {
                     for (a, name, _) in ACTIONS {
                         ui.label(name);
@@ -808,6 +947,7 @@ pub fn label_sheet(doc: &curvexa_core::Document, page: usize, l: &LabelSheet) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Modifiers;
 
     #[test]
     fn shift_makes_another_shortcut() {

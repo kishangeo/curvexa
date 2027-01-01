@@ -179,6 +179,13 @@ pub enum Drag {
     Pivot,
 }
 
+impl Drag {
+    /// Whether it moves, sizes or turns the selected objects.
+    pub fn moves(&self) -> bool {
+        matches!(self, Drag::Move(_) | Drag::Scale { .. } | Drag::Rotate { .. } | Drag::Skew { .. })
+    }
+}
+
 /// Rotation about `pivot` taking `start` round to the direction of `now`;
 /// with `snap`, to whole steps of 15° as CorelDRAW's Ctrl does.
 pub fn rotation(pivot: Point, start: Point, now: Point, snap: bool) -> Affine {
@@ -1143,8 +1150,15 @@ impl App {
         Command::Batch(self.sel.iter().map(|&id| f(id)).collect())
     }
 
-    fn end_drag(&mut self, p: Point, ctrl: bool, shift: bool, over_ruler: bool) {
+    pub fn end_drag(&mut self, p: Point, ctrl: bool, shift: bool, over_ruler: bool) {
         self.edit.smart_lines.clear();
+        if std::mem::take(&mut self.leave_original) {
+            self.status.clear();
+            if self.drag.moves() && self.engine.previewing() {
+                self.drag = Drag::None;
+                return self.end_as_copy();
+            }
+        }
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Create(s) if matches!(self.tool, Tool::Rect3 | Tool::Ellipse3 | Tool::Curve3) || self.shown_tool() == Tool::Callout3 => {
                 let e = self.snap(p, &[]);
@@ -1709,14 +1723,16 @@ impl App {
     }
 
     /// Crop tool: each target becomes what of it lies in `r`; what lies wholly outside goes.
-    /// Bitmaps are cut to the box with a PowerClip frame.
-    fn crop_to(&mut self, r: Rect) {
+    /// Bitmaps and groups stay whole, each seen through a frame of the box.
+    pub(crate) fn crop_to(&mut self, r: Rect) {
         if r.width() < 1e-3 || r.height() < 1e-3 {
             return;
         }
         let doc = &self.engine.doc;
         let mut cmds = vec![];
-        let mut images = vec![];
+        let mut frame = Shape::new(Geometry::Rect { w: r.width(), h: r.height(), radius: 0.0 }, Affine::translate(r.origin().to_vec2()));
+        (frame.fill, frame.stroke) = (Fill::None, None);
+        let mut framed = 0;
         for id in self.cut_targets() {
             let Some(s) = doc.find(id) else { continue };
             if !s.bbox().overlaps(r) {
@@ -1727,7 +1743,10 @@ impl App {
                 continue;
             }
             if matches!(s.geometry, Geometry::Image { .. } | Geometry::Group(_) | Geometry::Clip { .. }) {
-                images.push(id);
+                // The object keeps its id in the frame, so its name and link stay with it.
+                cmds.push(Command::Replace { ids: vec![id], with: vec![frame.clone(), s.clone()] });
+                cmds.push(Command::PlaceInside { frame: doc.next_id + framed, contents: vec![id] });
+                framed += 1;
                 continue;
             }
             // Even-odd holes untangled first, so cropping keeps them as holes.
@@ -1735,25 +1754,13 @@ impl App {
                 Some(path) => {
                     let mut new = s.clone();
                     (new.geometry, new.transform, new.even_odd) = (Geometry::Path(path), Affine::IDENTITY, false);
-                    cmds.push(Command::DeleteShape { id });
-                    if let Some((page, layer)) = self.locate(id) {
-                        cmds.push(Command::AddShape { page, layer, shape: new });
-                    }
+                    cmds.push(Command::SetShape { id, shape: new });
                 }
                 None => cmds.push(Command::DeleteShape { id }),
             }
         }
-        let n = cmds.len() + images.len();
+        let n = cmds.len() - framed as usize;
         self.apply(Command::Batch(cmds));
-        if !images.is_empty() {
-            // Bitmaps and groups: kept whole, seen through a frame of the box.
-            let mut frame = Shape::new(Geometry::Rect { w: r.width(), h: r.height(), radius: 0.0 }, Affine::translate(r.origin().to_vec2()));
-            (frame.fill, frame.stroke) = (Fill::None, None);
-            let ids = self.apply(Command::AddShape { page: self.page, layer: self.layer, shape: frame });
-            if let Some(&f) = ids.first() {
-                self.apply(Command::PlaceInside { frame: f, contents: images });
-            }
-        }
         self.sel.clear();
         self.status = format!("Cropped {n} object(s) to the box");
     }
@@ -1778,13 +1785,8 @@ impl App {
                 let Some((l, r)) = curvexa_core::shaping::knife(&path, a, b) else { continue };
                 vec![l, r]
             };
-            let Some((page, layer)) = self.locate(id) else { continue };
-            cmds.push(Command::DeleteShape { id });
-            for half in halves {
-                let mut piece = s.clone();
-                (piece.geometry, piece.transform, piece.even_odd) = (Geometry::Path(half), Affine::IDENTITY, false);
-                cmds.push(Command::AddShape { page, layer, shape: piece });
-            }
+            let piece = |half| Shape { id: 0, geometry: Geometry::Path(half), transform: Affine::IDENTITY, even_odd: false, ..s.clone() };
+            cmds.push(Command::Replace { ids: vec![id], with: halves.into_iter().map(piece).collect() });
             cut += 1;
         }
         let ids = self.apply(Command::Batch(cmds));

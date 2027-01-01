@@ -163,6 +163,8 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             ui_style::apply_theme(&cc.egui_ctx);
+            // Ctrl+Plus is for the drawing; while a field was in use it enlarged the whole window.
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let mut app = App::default();
             // (CURVEXA_SHOT_CLIP: the clipboard tried out too.)
             app.clip.on = std::env::var_os("CURVEXA_SHOT").is_none() || std::env::var_os("CURVEXA_SHOT_CLIP").is_some();
@@ -195,8 +197,8 @@ pub const TOOLS: [(Tool, &str, &str); 72] = [
     (Tool::Pick, "Pick", "Pick tool: select, move, scale (Space)"),
     (Tool::Shape, "Shape", "Shape tool: edit the nodes of curves, round rectangle corners, cut pies and arcs from ellipses, turn polygons into stars (F10)"),
     (Tool::Freehand, "Freehand", "Freehand tool (F5)"),
-    (Tool::Zoom, "Zoom", "Zoom tool: click to zoom in, Shift+click to zoom out, drag a box to zoom to it"),
-    (Tool::Pan, "Pan", "Pan tool: drag to move the view"),
+    (Tool::Zoom, "Zoom", "Zoom tool: click to zoom in, Shift+click to zoom out, drag a box to zoom to it (Z)"),
+    (Tool::Pan, "Pan", "Pan tool: drag to move the view (H)"),
     (Tool::Crop, "Crop", "Crop tool: drag a box; the selection (or everything on the layer) is cut to it"),
     (Tool::Knife, "Knife", "Knife tool: drag a line across shapes to cut them in two (Ctrl: 15° steps)"),
     (Tool::Line2, "2-Point Line", "2-Point Line: drag a straight line (Ctrl: 15° steps)"),
@@ -204,16 +206,16 @@ pub const TOOLS: [(Tool, &str, &str); 72] = [
     (Tool::Polyline, "Polyline", "Polyline tool: click points for straight segments; Enter or double-click finishes"),
     (Tool::BSpline, "B-Spline", "B-Spline tool: click control points of a smooth curve; Enter or double-click finishes, click the first to close"),
     (Tool::DropShadow, "Drop Shadow", "Drop Shadow tool: drag from an object to where its shadow falls"),
-    (Tool::ContourTool, "Contour", "Contour tool: drag outward or inward from an object for contour steps"),
+    (Tool::ContourTool, "Contour", "Contour tool (Ctrl+F9): drag outward or inward from an object for contour steps"),
     (Tool::BlendTool, "Blend", "Blend tool: drag from one object onto another"),
     (Tool::DistortTool, "Distort", "Distort tool: push and pull, zipper or twister (property bar); drag sideways for the amount"),
-    (Tool::EnvelopeTool, "Envelope", "Envelope tool: press an object, then drag its envelope nodes"),
+    (Tool::EnvelopeTool, "Envelope", "Envelope tool (Ctrl+F7): press an object, then drag its envelope nodes"),
     (Tool::ExtrudeTool, "Extrude", "Extrude tool: drag from an object to where its depth runs"),
     (Tool::Transparency, "Transparency", "Transparency tool: drag across an object, opaque to clear (Ctrl: radial)"),
-    (Tool::InteractiveFill, "Interactive Fill", "Interactive Fill tool: drag across an object for a fountain fill (Ctrl: radial)"),
-    (Tool::MeshFill, "Mesh Fill", "Mesh Fill tool: press an object for a mesh fill, then drag its nodes; click a palette colour to colour a picked node"),
+    (Tool::InteractiveFill, "Interactive Fill", "Interactive Fill tool (G): drag across an object for a fountain fill (Ctrl: radial)"),
+    (Tool::MeshFill, "Mesh Fill", "Mesh Fill tool (M): press an object for a mesh fill, then drag its nodes; click a palette colour to colour a picked node"),
     (Tool::Pressure, "Pressure", "Pressure brush: the stroke's width follows pen pressure (with a mouse, slower is wider)"),
-    (Tool::SmartDraw, "Smart Drawing", "Smart Drawing: sketch roughly; lines, triangles, rectangles and ellipses come out clean"),
+    (Tool::SmartDraw, "Smart Drawing", "Smart Drawing (Shift+S): sketch roughly; lines, triangles, rectangles and ellipses come out clean"),
     (Tool::Bezier, "Bézier", "Bézier tool: click for corners, drag for curves; Enter to finish, click first node to close"),
     (Tool::Rect, "Rectangle", "Rectangle tool (F6); Ctrl for square"),
     (Tool::Ellipse, "Ellipse", "Ellipse tool (F7); Ctrl for circle"),
@@ -225,14 +227,14 @@ pub const TOOLS: [(Tool, &str, &str); 72] = [
     (Tool::Rect3, "3-pt Rect", "3-Point Rectangle: drag one side, then click to set the height"),
     (Tool::Ellipse3, "3-pt Ellipse", "3-Point Ellipse: drag one axis, then click to set the width"),
     (Tool::Curve3, "3-pt Curve", "3-Point Curve: drag from start to end, then click where it should bend through"),
-    (Tool::Spiral, "Spiral", "Spiral tool: drag a box; turns and expansion on the property bar"),
-    (Tool::GraphPaper, "Graph Paper", "Graph Paper tool: drag a box filled with a grid of rectangles"),
+    (Tool::Spiral, "Spiral", "Spiral tool (A): drag a box; turns and expansion on the property bar"),
+    (Tool::GraphPaper, "Graph Paper", "Graph Paper tool (D): drag a box filled with a grid of rectangles"),
     (Tool::VirtualDelete, "Virtual Delete", "Virtual Segment Delete: click a stretch of line between where it crosses others to remove it"),
-    (Tool::Eraser, "Eraser", "Eraser: drag across the selected objects (or anything on the layer) to cut them away"),
+    (Tool::Eraser, "Eraser", "Eraser (X): drag across the selected objects (or anything on the layer) to cut them away"),
     (Tool::ShapeBrush, "Brushes", "Shape-edit brushes: Smooth, Smear, Twirl, Attract, Repel, Smudge, Roughen; pick one on the property bar"),
     (Tool::Lasso, "Lasso Pick", "Freehand Pick: draw round objects to select them"),
     (Tool::FreeTransform, "Free Transform", "Free rotate, mirror, scale or skew about the point you press"),
-    (Tool::LiveSketch, "LiveSketch", "Sketch freely: strokes are smoothed and join the last one when they start or end near it"),
+    (Tool::LiveSketch, "LiveSketch", "LiveSketch tool (S): strokes are smoothed and join the last one when they start or end near it"),
     (Tool::PerfectShape, "Shapes", "Perfect shapes: basic shapes, arrows, flowchart, banners and callouts (pick on the property bar)"),
     (Tool::Table, "Table", "Table tool: drag a box for a 3 × 3 table; edit rows, columns and cells in the Table window"),
     (Tool::ComplexStar, "Complex Star", "Complex star: points joined across, like a pentagram"),
@@ -247,7 +249,7 @@ pub const TOOLS: [(Tool, &str, &str); 72] = [
     (Tool::Repel, "Repel", "Repel tool: pushes the nodes under the brush away from its centre"),
     (Tool::Smudge, "Smudge", "Smudge tool: drag across an outline to draw it out with a firm edge"),
     (Tool::Roughen, "Roughen", "Roughen tool: drag along an outline to make it jagged"),
-    (Tool::ArtMedia, "Artistic Media", "Artistic Media tool: draw a stroke that becomes a tapering brush stroke (brushes, sprayer and calligraphy: Effects > Artistic Media)"),
+    (Tool::ArtMedia, "Artistic Media", "Artistic Media tool (I): draw a stroke that becomes a tapering brush stroke (brushes, sprayer and calligraphy: Effects > Artistic Media)"),
     (Tool::BasicShapes, "Basic Shapes", "Basic Shapes tool: triangles, hearts, crosses and more; pick one on the property bar and drag a box"),
     (Tool::ArrowShapes, "Arrow Shapes", "Arrow Shapes tool: pick an arrow on the property bar and drag a box"),
     (Tool::FlowchartShapes, "Flowchart Shapes", "Flowchart Shapes tool: pick a flowchart symbol on the property bar and drag a box"),
@@ -289,6 +291,12 @@ pub struct App {
     /// palette clicks recolour it instead of replacing the fill.
     pub fill_stop: Option<(curvexa_core::ShapeId, usize)>,
     pub drag: Drag,
+    /// The right button was pressed during this drag: the original stays and a copy is made.
+    pub leave_original: bool,
+    /// That press was kept from the toolkit, and so must be its release.
+    right_kept: bool,
+    /// A field had the keys when this frame began: Esc left it, and is not for the selection too.
+    in_field: bool,
     pub pen: Vec<(kurbo::Point, kurbo::Point)>,
     pub cursor: Option<kurbo::Point>,
     /// Rotate/skew handles instead of scale handles (click a selected object to switch).
@@ -404,6 +412,9 @@ impl Default for App {
             texture_key: None,
             fill_stop: None,
             drag: Drag::None,
+            leave_original: false,
+            right_kept: false,
+            in_field: false,
             pen: vec![],
             cursor: None,
             rotate_mode: false,
@@ -938,28 +949,35 @@ impl App {
         self.apply(Command::Batch(cmds));
     }
 
-    /// Spaces centres evenly between the outermost two objects.
-    fn distribute(&mut self, horizontal: bool) {
+    /// Spaces the selected objects evenly between the outermost two: their left or top edges
+    /// (`at` 0), centres (0.5) or right or bottom edges (1), or the gaps between them (None).
+    fn distribute(&mut self, horizontal: bool, at: Option<f64>) {
         let doc = &self.engine.doc;
-        let mut items: Vec<(ShapeId, f64)> = self
+        let mut items: Vec<(ShapeId, f64, f64)> = self
             .sel
             .iter()
             .filter_map(|&id| doc.find(id))
-            .map(|s| (s.id, if horizontal { s.bbox().center().x } else { s.bbox().center().y }))
+            .map(|s| (s.id, s.bbox()))
+            .map(|(id, b)| if horizontal { (id, b.x0, b.x1) } else { (id, b.y0, b.y1) })
             .collect();
-        if items.len() < 3 {
+        let n = items.len();
+        if n < 3 {
             self.status = "Select at least three objects to distribute".into();
             return;
         }
-        items.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let (first, last) = (items[0].1, items[items.len() - 1].1);
-        let step = (last - first) / (items.len() - 1) as f64;
-        let cmds = items
+        let mark = |i: &(ShapeId, f64, f64)| i.1 + (i.2 - i.1) * at.unwrap_or(0.5);
+        items.sort_by(|a, b| mark(a).total_cmp(&mark(b)));
+        let (first, last) = (items[0], items[n - 1]);
+        let step = (mark(&last) - mark(&first)) / (n - 1) as f64;
+        let gap = (last.1 - first.2 - items[1..n - 1].iter().map(|i| i.2 - i.1).sum::<f64>()) / (n - 1) as f64;
+        let mut next = first.2 + gap;
+        let cmds = items[1..n - 1]
             .iter()
             .enumerate()
-            .map(|(i, &(id, c))| {
-                let d = first + step * i as f64 - c;
-                Command::Transform { id, by: Affine::translate(if horizontal { (d, 0.0) } else { (0.0, d) }) }
+            .map(|(k, i)| {
+                let d = if at.is_some() { mark(&first) + step * (k + 1) as f64 - mark(i) } else { next - i.1 };
+                next += i.2 - i.1 + gap;
+                Command::Transform { id: i.0, by: Affine::translate(if horizontal { (d, 0.0) } else { (0.0, d) }) }
             })
             .collect();
         self.apply(Command::Batch(cmds));
@@ -1576,7 +1594,7 @@ impl App {
     fn break_apart(&mut self) {
         let mut cmds = vec![];
         for &id in &self.sel {
-            let (Some(s), Some((page, layer))) = (self.engine.doc.find(id), self.locate(id)) else { continue };
+            let Some(s) = self.engine.doc.find(id) else { continue };
             let path = s.to_path();
             let mut parts: Vec<kurbo::BezPath> = vec![];
             for el in path.iter() {
@@ -1588,12 +1606,8 @@ impl App {
             if parts.len() < 2 || !matches!(s.geometry, Geometry::Path(_) | Geometry::Text { .. }) {
                 continue;
             }
-            cmds.push(Command::DeleteShape { id });
-            for part in parts {
-                let mut n = s.clone();
-                (n.geometry, n.transform) = (Geometry::Path(part), Affine::IDENTITY);
-                cmds.push(Command::AddShape { page, layer, shape: n });
-            }
+            let piece = |part| curvexa_core::Shape { id: 0, geometry: Geometry::Path(part), transform: Affine::IDENTITY, ..s.clone() };
+            cmds.push(Command::Replace { ids: vec![id], with: parts.into_iter().map(piece).collect() });
         }
         let ids = self.apply(Command::Batch(cmds));
         if !ids.is_empty() {
@@ -1861,18 +1875,91 @@ impl App {
         }
     }
 
+    /// The selected objects again, moved by `by`. During a drag: as they have been dragged.
+    fn copies(&self, by: Affine) -> Command {
+        let one = |&id: &ShapeId| {
+            let (page, layer) = self.locate(id)?;
+            let mut shape = self.engine.doc.find(id)?.clone();
+            shape.transform = by * shape.transform;
+            Some(Command::AddShape { page, layer, shape })
+        };
+        Command::Batch(self.sel.iter().filter_map(one).collect())
+    }
+
     fn duplicate(&mut self) {
-        let cmds = self
-            .sel
-            .iter()
-            .filter_map(|&id| {
-                let (page, layer) = self.locate(id)?;
-                let mut shape = self.engine.doc.find(id)?.clone();
-                shape.transform = Affine::translate((self.duplicate_offset, self.duplicate_offset)) * shape.transform;
-                Some(Command::AddShape { page, layer, shape })
-            })
-            .collect();
-        self.sel = self.apply(Command::Batch(cmds));
+        self.sel = self.apply(self.copies(Affine::translate((self.duplicate_offset, self.duplicate_offset))));
+    }
+
+    /// Leaves a copy of the selection where it is; a drag goes on from there.
+    fn drop_copy(&mut self) {
+        let (copies, dragging) = (self.copies(Affine::IDENTITY), self.engine.previewing());
+        self.engine.cancel();
+        let ids = self.apply(copies);
+        if !dragging && !ids.is_empty() {
+            self.sel = ids;
+        }
+    }
+
+    /// The end of a drag with the right button pressed in it: the original back, a copy here.
+    pub fn end_as_copy(&mut self) {
+        let copies = self.copies(Affine::IDENTITY);
+        self.engine.cancel();
+        let ids = self.apply(copies);
+        if !ids.is_empty() {
+            self.sel = ids;
+        }
+    }
+
+    /// Whether an open list, menu or dialog, or a field, has the keys.
+    pub fn keys_taken(&self, ctx: &egui::Context) -> bool {
+        self.in_field || ctx.egui_wants_keyboard_input() || self.fill_dialog_open() || self.export.open || self.welcome.asking() || egui::Popup::is_any_open(ctx)
+    }
+
+    /// What the toolkit would take before the canvas sees it: Tab, which would go to some button
+    /// and leave every shortcut dead, and the right button during a drag, which would end it.
+    fn canvas_events(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        self.in_field = ctx.egui_wants_keyboard_input();
+        let dragging = !matches!(self.drag, Drag::None) && ctx.input(|i| i.pointer.primary_down());
+        let free = !dragging && !self.keys_taken(ctx);
+        events.retain_mut(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: true, .. } if dragging => {
+                self.right_kept = true;
+                if self.drag.moves() {
+                    self.leave_original = !self.leave_original;
+                    self.status = if self.leave_original { "The original stays: let go to make a copy here".into() } else { String::new() };
+                }
+                false
+            }
+            egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: false, .. } => !std::mem::take(&mut self.right_kept),
+            egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if free && !modifiers.command && !modifiers.alt => {
+                if self.text_edit.is_none() {
+                    // (With nothing to select it goes through the menus and fields.)
+                    return !self.select_next(modifiers.shift);
+                }
+                *e = egui::Event::Text(if modifiers.shift { "" } else { "\t" }.into());
+                true
+            }
+            egui::Event::Key { key: key @ Key::Enter, pressed: true, modifiers, .. } if free && modifiers.command && self.text_edit.is_none() => {
+                (*key, *modifiers) = (Key::Tab, Modifiers::NONE);
+                true
+            }
+            _ => true,
+        });
+    }
+
+    /// Tab: the object under the one selected (`up`: over it), round and round; false if there is none.
+    fn select_next(&mut self, up: bool) -> bool {
+        let all = self.engine.doc.pages[self.page].inside(kurbo::Rect::new(-1e9, -1e9, 1e9, 1e9));
+        let Some(last) = all.len().checked_sub(1) else { return false };
+        let now = self.sel.first().and_then(|id| all.iter().position(|a| a == id));
+        let to = match (now, up) {
+            (None, true) => 0,
+            (None, false) => last,
+            (Some(i), true) => if i == last { 0 } else { i + 1 },
+            (Some(i), false) => i.checked_sub(1).unwrap_or(last),
+        };
+        (self.sel, self.rotate_mode) = (vec![all[to]], false);
+        true
     }
 
     fn to_curves(&mut self) {
@@ -1903,15 +1990,29 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // An open list, menu or dialog has the keys: Escape shuts it and leaves the selection alone.
-        if ctx.egui_wants_keyboard_input() || self.fill_dialog_open() || self.export.open || self.welcome.asking() || egui::Popup::is_any_open(ctx) {
+        if self.keys_taken(ctx) {
             return;
         }
         self.clip_keys(ctx);
         let cmd = Modifiers::COMMAND;
         let pressed = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
         self.run_keymap(ctx);
-        // CorelDRAW's single-key align shortcuts, only with a selection.
+        // CorelDRAW's single-key align shortcuts, and with Shift to distribute, only with a selection.
         if !self.sel.is_empty() {
+            for (key, across, at) in [
+                (Key::L, true, Some(0.0)),
+                (Key::E, true, Some(0.5)),
+                (Key::R, true, Some(1.0)),
+                (Key::P, true, None),
+                (Key::T, false, Some(0.0)),
+                (Key::C, false, Some(0.5)),
+                (Key::B, false, Some(1.0)),
+                (Key::A, false, None),
+            ] {
+                if pressed(Modifiers::SHIFT, key) {
+                    self.distribute(across, at);
+                }
+            }
             for (key, how) in [
                 (Key::L, Align::Left),
                 (Key::R, Align::Right),
@@ -1937,9 +2038,17 @@ impl App {
                 self.sel = self.engine.doc.pages[self.page].inside(kurbo::Rect::new(-1e9, -1e9, 1e9, 1e9));
             }
         }
-        // Space: to the Pick tool, and back to the tool before (CorelDRAW's habit).
-        if self.text_edit.is_none() && pressed(Modifiers::NONE, Key::Space) {
-            if self.tool == Tool::Pick {
+        // The number pad's plus leaves a copy in place (held down: one only).
+        let plus = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Plus, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none());
+        if self.text_edit.is_none() && !self.sel.is_empty() && ctx.input(|i| i.events.iter().any(plus)) && (self.drag.moves() || matches!(self.drag, Drag::None)) {
+            self.drop_copy();
+        }
+        // Space: to the Pick tool, and back to the tool before (CorelDRAW's habit); in a drag, a copy.
+        // With Ctrl also while typing.
+        if pressed(cmd, Key::Space) || self.text_edit.is_none() && pressed(Modifiers::NONE, Key::Space) {
+            if self.drag.moves() {
+                self.drop_copy();
+            } else if self.tool == Tool::Pick {
                 if let Some(t) = self.prev_tool.take() {
                     self.set_tool(t);
                 }
@@ -1977,6 +2086,9 @@ impl App {
             }
         }
         for (key, dx, dy) in [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)] {
+            if pressed(Modifiers::ALT, key) {
+                self.pan -= egui::vec2(dx as f32, dy as f32) * 60.0;
+            }
             let nudge = self.nudge;
             for (m, step) in [(cmd, nudge / 10.0), (Modifiers::SHIFT, nudge * 10.0), (Modifiers::NONE, nudge)] {
                 if pressed(m, key) && !self.sel.is_empty() {
@@ -2190,7 +2302,7 @@ impl App {
                     ui.weak("Drag a vanishing point with the Pick tool.");
                 });
                 ui.checkbox(&mut self.snap_guides, "Snap to guides and page");
-                ui.checkbox(&mut self.snap_objects, "Snap to objects");
+                ui.checkbox(&mut self.snap_objects, "Snap to objects    Alt+Z");
                 ui.separator();
                 self.view_menu_more(ui);
                 ui.separator();
@@ -2345,11 +2457,22 @@ impl App {
                     }
                     ui.checkbox(&mut self.edit.align_page, "Align to Page Edges").on_hover_text("Left, right, top, bottom and centres line up with the page, not the last selected object");
                     ui.separator();
-                    if ui.button("Distribute Horizontally").clicked() {
-                        self.distribute(true);
-                    }
-                    if ui.button("Distribute Vertically").clicked() {
-                        self.distribute(false);
+                    for (i, (label, tip)) in [
+                        ("Distribute Left     Shift+L", "Left edges the same distance apart, between the outermost two objects"),
+                        ("Distribute Centres Across     Shift+E", "Centres the same distance apart from left to right"),
+                        ("Distribute Right     Shift+R", "Right edges the same distance apart"),
+                        ("Distribute Gaps Across     Shift+P", "The gaps between the objects made equal from left to right"),
+                        ("Distribute Top     Shift+T", "Top edges the same distance apart"),
+                        ("Distribute Centres Down     Shift+C", "Centres the same distance apart from top to bottom"),
+                        ("Distribute Bottom     Shift+B", "Bottom edges the same distance apart"),
+                        ("Distribute Gaps Down     Shift+A", "The gaps between the objects made equal from top to bottom"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if ui.button(label).on_hover_text(tip).clicked() {
+                            self.distribute(i < 4, [Some(0.0), Some(0.5), Some(1.0), None][i % 4]);
+                        }
                     }
                 });
                 ui.separator();
@@ -2375,7 +2498,7 @@ impl App {
                     self.apply(Command::Batch(cmds));
                 }
                 self.object_menu_more(ui);
-                if ui.button("Transformations...").on_hover_text("Move, rotate, scale, size or skew by numbers, on the objects or on copies").clicked() {
+                if ui.button("Transformations...    Alt+F7").on_hover_text("Move, rotate, scale, size or skew by numbers, on the objects or on copies").clicked() {
                     self.shapes.tf = Some(shapes_ui::TfTab::Position);
                 }
                 if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Clear Transformations")).on_hover_text("Undo every rotation, scaling, mirroring and skew of the object; it stays where it is").clicked() {
@@ -3444,10 +3567,8 @@ impl App {
                 if tab.double_clicked() {
                     self.edit.rename = Some((i, self.engine.doc.pages[i].name.clone()));
                 }
-                if tab.clicked() && self.page != i {
-                    self.page = i;
-                    self.layer = 0;
-                    self.sel.clear();
+                if tab.clicked() {
+                    self.go_to_page(i);
                 }
             }
             // The Document palette: every colour the drawing uses, as CorelDRAW keeps at the bottom.
@@ -3682,7 +3803,13 @@ impl App {
             2 => raw.events.push(press(a, false)),
             3 if drag => raw.events.push(egui::Event::PointerMoved(b)),
             3 if double => raw.events.push(press(a, true)),
-            4 if drag => raw.events.push(press(b, false)),
+            4 if drag => {
+                // ",R": the right button pressed and let go in the middle of the drag.
+                if item.ends_with(",R") {
+                    raw.events.extend([true, false].map(|pressed| egui::Event::PointerButton { pos: b, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() }));
+                }
+                raw.events.push(press(b, false))
+            }
             4 if double => raw.events.push(press(a, false)),
             _ => {}
         }
@@ -3695,6 +3822,7 @@ impl eframe::App for App {
         if cfg!(windows) {
             clip::key_events(&mut raw.events, self.clip.on);
         }
+        self.canvas_events(ctx, &mut raw.events);
     }
 
     /// What must happen even while the window is minimised, when nothing is drawn and `ui` is
@@ -3942,6 +4070,88 @@ mod tests {
         assert_eq!(app.engine.doc.inks.len(), 2);
     }
 
+    /// Shows one frame with these events, as the window does.
+    fn frame(app: &mut App, ctx: &egui::Context, mut events: Vec<egui::Event>) {
+        app.canvas_events(ctx, &mut events);
+        let mut out = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+            let ctx = ui.ctx().clone();
+            app.text_keys(&ctx);
+            app.shortcuts(&ctx);
+            let _ = ui.button("the first thing Tab would go to");
+        });
+        out.textures_delta.clear();
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]
+    }
+
+    #[test]
+    fn tab_goes_through_the_objects_and_types_in_text() {
+        let (mut app, ctx) = (App::default(), egui::Context::default());
+        // Nothing to select: Tab is the toolkit's, for using the program by keys alone.
+        frame(&mut app, &ctx, press(Key::Tab, Modifiers::NONE));
+        assert!(ctx.egui_wants_keyboard_input());
+        frame(&mut app, &ctx, press(Key::Escape, Modifiers::NONE));
+        let ids = [rect_at(&mut app, 0.0, 0.0, 10.0), rect_at(&mut app, 20.0, 0.0, 10.0), rect_at(&mut app, 40.0, 0.0, 10.0)];
+        app.sel.clear();
+        for want in [2, 1, 0, 2] {
+            frame(&mut app, &ctx, press(Key::Tab, Modifiers::NONE));
+            assert_eq!(app.sel, [ids[want]]);
+        }
+        frame(&mut app, &ctx, press(Key::Tab, Modifiers::SHIFT));
+        assert_eq!(app.sel, [ids[0]]);
+        // The keys still work after it.
+        frame(&mut app, &ctx, press(Key::Delete, Modifiers::NONE));
+        assert!(app.engine.doc.find(ids[0]).is_none());
+        // Ctrl+Enter takes the keyboard to the controls all the same, and Esc back: with what was selected.
+        app.sel = vec![ids[1]];
+        frame(&mut app, &ctx, press(Key::Enter, Modifiers::COMMAND));
+        assert!(ctx.egui_wants_keyboard_input());
+        frame(&mut app, &ctx, press(Key::Escape, Modifiers::NONE));
+        assert!(!ctx.egui_wants_keyboard_input() && app.sel == [ids[1]]);
+        frame(&mut app, &ctx, press(Key::Escape, Modifiers::NONE));
+        assert!(app.sel.is_empty());
+        // While typing it is a tab, in its place among the letters.
+        app.tool = Tool::Text;
+        app.text_click(kurbo::Point::new(100.0, 100.0));
+        let words = |t: &str| vec![egui::Event::Text(t.into())];
+        frame(&mut app, &ctx, [words("Fe"), press(Key::Tab, Modifiers::NONE), words("Ni")].concat());
+        frame(&mut app, &ctx, words("!"));
+        assert!(matches!(&app.engine.doc.find(app.sel[0]).unwrap().geometry, Geometry::Text { text, .. } if text == "Fe\tNi!"));
+    }
+
+    #[test]
+    fn copies_left_while_dragging() {
+        let (mut app, ctx) = (App::default(), egui::Context::default());
+        let id = rect_at(&mut app, 0.0, 0.0, 10.0);
+        let at = |app: &App| { let mut v: Vec<f64> = app.engine.doc.shapes().map(|s| s.bbox().x0).collect(); v.sort_by(f64::total_cmp); v };
+        // The plus of the number pad: a copy in place, selected.
+        app.sel = vec![id];
+        frame(&mut app, &ctx, press(Key::Plus, Modifiers::NONE));
+        assert!(at(&app) == [0.0, 0.0] && app.sel.len() == 1 && app.sel[0] != id);
+        app.engine.undo();
+        app.sel = vec![id];
+        // Space in the middle of a move leaves one there, and the move goes on.
+        let button = |button, pressed| egui::Event::PointerButton { pos: egui::pos2(5.0, 5.0), button, pressed, modifiers: Modifiers::NONE };
+        let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        frame(&mut app, &ctx, vec![button(left, true)]);
+        app.drag = Drag::Move(kurbo::Point::ZERO);
+        let drag = |app: &mut App, x: f64| { let cmd = app.each(|id| Command::Transform { id, by: Affine::translate((x, 0.0)) }); app.preview(cmd) };
+        drag(&mut app, 30.0);
+        frame(&mut app, &ctx, press(Key::Space, Modifiers::NONE));
+        assert_eq!((app.tool, at(&app)), (Tool::Pick, vec![0.0, 30.0]));
+        drag(&mut app, 60.0);
+        assert_eq!(at(&app), [30.0, 60.0]);
+        // The right button pressed in it: the original stays. The toolkit never hears of it.
+        frame(&mut app, &ctx, vec![button(right, true), button(right, false)]);
+        assert!(app.leave_original && !ctx.input(|i| i.pointer.secondary_down() || i.pointer.any_released()));
+        app.end_drag(kurbo::Point::new(60.0, 0.0), false, false, false);
+        assert_eq!(at(&app), [0.0, 30.0, 60.0]);
+        assert!(!app.leave_original && app.sel != [id] && app.engine.doc.find(id).unwrap().bbox().x0 == 0.0);
+        assert!(app.engine.undo() && at(&app) == [0.0, 30.0]);
+    }
+
     fn rect_at(app: &mut App, x: f64, y: f64, w: f64) -> ShapeId {
         let mut s = Shape::new(Geometry::Rect { w, h: w, radius: 0.0 }, Affine::translate((x, y)));
         s.fill = Fill::Solid(Color::BLACK);
@@ -3963,8 +4173,16 @@ mod tests {
         app.engine.undo();
 
         // Distribute: middle centre goes halfway between the outer two.
-        app.distribute(true);
+        app.distribute(true, Some(0.5));
         assert_eq!(bbox(&app, b).center().x, (20.0 + 210.0) / 2.0);
+        app.engine.undo();
+        // Left edges; then equal gaps between objects of different widths.
+        app.distribute(true, Some(0.0));
+        assert_eq!(bbox(&app, b).x0, (bbox(&app, a).x0 + bbox(&app, c).x0) / 2.0);
+        app.engine.undo();
+        app.distribute(true, None);
+        let [l, m, r] = [a, b, c].map(|i| bbox(&app, i));
+        assert!(((m.x0 - l.x1) - (r.x0 - m.x1)).abs() < 1e-9);
         app.engine.undo();
 
         // Weld a and b (they do not touch): one object with two subpaths, b's style.

@@ -16,8 +16,8 @@ enum Item {
 }
 
 /// Windows the palette can open (name; how they are opened is in `open_window`).
-const WINDOWS: [&str; 17] = [
-    "Options", "Page Sorter", "Thesaurus", "Calendar Wizard", "Colour Chart Creator", "File Converter", "Project Timer", "Page Number Settings", "Encode Text", "Undo History", "Find and Replace", "Fonts Used", "QuickCorrect", "Paragraph Formatting", "Capture Screen", "Spell Check", "Check for Updates",
+const WINDOWS: [&str; 15] = [
+    "Options", "Page Sorter", "Thesaurus", "Calendar Wizard", "Colour Chart Creator", "File Converter", "Project Timer", "Page Number Settings", "Encode Text", "Undo History", "Find and Replace", "Fonts Used", "QuickCorrect", "Capture Screen", "Check for Updates",
 ];
 
 #[derive(Default)]
@@ -76,9 +76,7 @@ impl App {
             "Find and Replace" => self.open_find(),
             "Fonts Used" => self.text_tools.fonts_window = true,
             "QuickCorrect" => self.text_tools.quick_window = true,
-            "Paragraph Formatting" => self.text_tools.para_window = true,
             "Capture Screen" => self.start_capture(ctx),
-            "Spell Check" => self.start_spell_check(),
             "Check for Updates" => self.check_for_updates(),
             _ => {}
         }

@@ -1507,6 +1507,9 @@ pub enum Command {
     /// `id` in the shape is ignored; the engine assigns one.
     AddShape { page: usize, layer: usize, shape: Shape },
     DeleteShape { id: ShapeId },
+    /// `with` takes the place of the objects `ids`, where the topmost of them lies; one that carries
+    /// the id of an object it replaces keeps it.
+    Replace { ids: Vec<ShapeId>, with: Vec<Shape> },
     /// Pre-multiplied onto the shape's current transform.
     Transform { id: ShapeId, by: Affine },
     SetGeometry { id: ShapeId, geometry: Geometry },
@@ -1672,6 +1675,7 @@ impl Command {
             }
             Command::AddShape { .. } => "Add object".into(),
             Command::DeleteShape { .. } => "Delete".into(),
+            Command::Replace { .. } => "Change objects".into(),
             Command::SetGeometry { .. } => "Edit shape".into(),
             Command::SetStroke { .. } => "Set outline".into(),
             other => name(other),
@@ -1946,6 +1950,34 @@ impl Engine {
                 for l in doc.pages.iter_mut().flat_map(|p| &mut p.layers).chain(doc.master.iter_mut()) {
                     l.shapes.retain(|s| s.id != id);
                 }
+            }
+            Command::Replace { ids: gone, with } => {
+                for &id in &gone {
+                    doc.find_mut(id)?;
+                }
+                let mut at = None;
+                for (li, l) in doc.pages.iter_mut().flat_map(|p| &mut p.layers).chain(doc.master.iter_mut()).enumerate() {
+                    let Some(top) = l.shapes.iter().rposition(|s| gone.contains(&s.id)) else { continue };
+                    if l.locked {
+                        return Err(format!("layer {:?} is locked", l.name));
+                    }
+                    at = Some((li, l.shapes[..top].iter().filter(|s| !gone.contains(&s.id)).count()));
+                    l.shapes.retain(|s| !gone.contains(&s.id));
+                }
+                let (li, i) = at.ok_or("nothing to replace")?;
+                let (mut next, mut new) = (doc.next_id, vec![]);
+                for mut s in with {
+                    if !gone.contains(&s.id) || ids.contains(&s.id) {
+                        s.id = next;
+                        next += 1;
+                        give_ids(&mut s, &mut next);
+                    }
+                    ids.push(s.id);
+                    new.push(s);
+                }
+                doc.next_id = next;
+                let l = doc.pages.iter_mut().flat_map(|p| &mut p.layers).chain(doc.master.iter_mut()).nth(li).unwrap();
+                l.shapes.splice(i..i, new);
             }
             Command::Transform { id, by } => {
                 let loose = doc.loose_clips.contains(&id);
@@ -2694,6 +2726,11 @@ fn retarget(cmd: &Command, ids: &[ShapeId]) -> Option<Command> {
     };
     let v = serde_json::to_value(one).ok()?;
     let (variant, fields) = v.as_object()?.iter().next()?;
+    // What was made of one object, or a step of several kinds (joined, cut apart), is not for another.
+    let kind = std::mem::discriminant(one);
+    if matches!(one, Command::SetShape { .. } | Command::SetGeometry { .. }) || matches!(cmd, Command::Batch(v) if v.iter().any(|c| std::mem::discriminant(c) != kind)) {
+        return None;
+    }
     if !fields.get("id").is_some_and(|f| f.is_u64()) || ids.is_empty() {
         return None;
     }
@@ -2902,6 +2939,16 @@ pub(crate) mod tests {
         let r = |x: f64| Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radius: 0.0 }, Affine::translate((x, 100.0)));
         let f = e.apply(Command::AddShape { page: 0, layer: 0, shape: r(0.0) }).unwrap()[0];
         let k = e.apply(Command::AddShape { page: 0, layer: 0, shape: r(30.0) }).unwrap()[0];
+        // Replaced in place: new ids but for the one that keeps its own, and a locked layer stays as it is.
+        let old = e.doc.find(k).unwrap().clone();
+        let made = e.apply(Command::Replace { ids: vec![k], with: vec![Shape { id: 0, ..old.clone() }, old.clone(), old.clone()] }).unwrap();
+        assert!(made[1] == k && made[0] != k && made[2] != k && made[0] != made[2]);
+        let at = |e: &Engine, id| e.doc.pages[0].layers[0].shapes.iter().position(|s| s.id == id).unwrap();
+        assert!(at(&e, made[0]) + 1 == at(&e, k) && at(&e, k) + 1 == at(&e, made[2]));
+        e.apply(Command::SetLayer { page: 0, layer: 0, visible: true, locked: true }).unwrap();
+        assert!(e.apply(Command::Replace { ids: vec![k], with: vec![] }).is_err() && e.doc.find(k).is_some());
+        e.undo();
+        e.undo();
         e.apply(Command::PlaceInside { frame: f, contents: vec![] }).unwrap();
         e.apply(Command::Transform { id: f, by: Affine::translate((5.0, 0.0)) }).unwrap();
         e.apply(Command::PlaceInside { frame: f, contents: vec![k] }).unwrap();

@@ -1370,11 +1370,17 @@ pub fn style_at(spans: &[TextSpan], at: usize) -> TextSpan {
 /// Replaces characters `range` with `s`, which takes the style at the range start.
 pub fn replace(spans: &[TextSpan], range: std::ops::Range<usize>, s: &str) -> Vec<TextSpan> {
     let style = style_at(spans, range.start);
+    replace_runs(spans, range, &[TextSpan { text: s.into(), ..style }])
+}
+
+/// Replaces characters `range` with styled runs. A font, size or colour they leave open is that
+/// of the text there.
+pub fn replace_runs(spans: &[TextSpan], range: std::ops::Range<usize>, new: &[TextSpan]) -> Vec<TextSpan> {
+    let here = style_at(spans, range.start);
     let mut v = spans.to_vec();
     let a = split_at(&mut v, range.start);
     let b = split_at(&mut v, range.end.max(range.start));
-    v.drain(a..b);
-    v.insert(a, TextSpan { text: s.into(), ..style });
+    v.splice(a..b, new.iter().map(|s| TextSpan { font: s.font.clone().or(here.font.clone()), size: s.size.or(here.size), color: s.color.or(here.color), ..s.clone() }));
     merge(v)
 }
 

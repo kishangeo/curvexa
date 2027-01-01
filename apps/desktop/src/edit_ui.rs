@@ -180,7 +180,7 @@ impl App {
             self.edit.copy_from = Some(Props::ALL);
             self.status = "Click the object to copy properties from (Esc cancels)".into();
         }
-        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Step and Repeat...")).on_hover_text("Several copies of the selection, each a set distance from the one before").clicked() {
+        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new(&*crate::ui_style::keys("Step and Repeat...  Ctrl+Shift+D"))).on_hover_text("Several copies of the selection, each a set distance from the one before").clicked() {
             self.edit.step.get_or_insert((3, 10.0, 0.0));
         }
         ui.separator();
@@ -228,12 +228,12 @@ impl App {
             self.outline_to_object();
         }
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Join Curves")).on_hover_text("Open curves whose ends lie within the gap become one; a chain whose ends meet is closed").clicked() {
+            if ui.add_enabled(!self.sel.is_empty(), egui::Button::new(&*crate::ui_style::keys("Join Curves  Ctrl+Shift+J"))).on_hover_text("Open curves whose ends lie within the gap become one; a chain whose ends meet is closed").clicked() {
                 self.join_curves();
             }
             ui.add(DragValue::new(&mut self.edit.join_mm).range(0.0..=50.0).speed(0.1).prefix("gap ").suffix(" mm"));
         });
-        if ui.button("Object Styles and Colour Styles...").clicked() {
+        if ui.button(&*crate::ui_style::keys("Object Styles and Colour Styles...  Ctrl+F5")).clicked() {
             self.edit.styles = true;
         }
     }
@@ -242,17 +242,17 @@ impl App {
         let doc = &self.engine.doc;
         let mut cmds = vec![];
         for &id in &self.sel {
-            let (Some(s), Some((page, layer))) = (doc.find(id), self.locate(id)) else { continue };
+            let Some(s) = doc.find(id) else { continue };
             let Some(line) = edit::outline_to_object(s) else { continue };
-            cmds.push(Command::AddShape { page, layer, shape: line });
             // The object keeps its fill without the outline; with no fill it is not needed.
-            cmds.push(if s.fill == Fill::None { Command::DeleteShape { id } } else { Command::SetStroke { id, stroke: None } });
+            cmds.push(Command::Replace { ids: vec![id], with: if s.fill == Fill::None { vec![line] } else { vec![Shape { stroke: None, ..s.clone() }, line] } });
         }
         if cmds.is_empty() {
             self.status = "the selection has no outlines".into();
             return;
         }
-        let ids = self.apply(Command::Batch(cmds));
+        // The new objects, not those that only lost their outline.
+        let ids: Vec<ShapeId> = self.apply(Command::Batch(cmds)).into_iter().filter(|id| !self.sel.contains(id)).collect();
         if !ids.is_empty() {
             self.sel = ids;
         }
@@ -328,7 +328,7 @@ impl App {
         if ui.add_enabled(!texts.is_empty(), egui::Button::new("Remove Optional Hyphens")).clicked() {
             self.map_runs(&texts, |s| s.replace('\u{AD}', ""));
         }
-        if ui.button("Spell Check...").clicked() {
+        if ui.button(&*crate::ui_style::keys("Spell Check...  Ctrl+F12")).clicked() {
             self.start_spell_check();
         }
         ui.separator();

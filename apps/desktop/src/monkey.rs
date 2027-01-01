@@ -127,6 +127,7 @@ struct Monkey {
 impl Monkey {
     fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
         events.insert(0, Event::ModifiersChanged(modifiers));
+        self.app.canvas_events(&self.ctx, &mut events);
         self.time += 0.06;
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), time: Some(self.time), events, focused: true, ..Default::default() };
         let (app, mut frame, t) = (&mut self.app, eframe::Frame::_new_kittest(), std::time::Instant::now());
@@ -236,7 +237,7 @@ impl Monkey {
                 self.frame(vec![], Modifiers::NONE);
             }
             79..=88 => {
-                let keys = [Key::A, Key::B, Key::C, Key::D, Key::E, Key::G, Key::I, Key::J, Key::K, Key::L, Key::N, Key::O, Key::P, Key::Q, Key::R, Key::S, Key::T, Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z, Key::Num0, Key::Num1, Key::Num9, Key::Delete, Key::Backspace, Key::Enter, Key::Tab, Key::Escape, Key::Space, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
+                let keys = [Key::A, Key::B, Key::C, Key::D, Key::E, Key::G, Key::I, Key::J, Key::K, Key::L, Key::N, Key::O, Key::P, Key::Q, Key::R, Key::S, Key::T, Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z, Key::Num0, Key::Num1, Key::Num9, Key::Delete, Key::Backspace, Key::Enter, Key::Tab, Key::Escape, Key::Space, Key::Plus, Key::Minus, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
                 let (key, m) = (keys[random(keys.len())], if random(2) == 0 { Modifiers::CTRL | Modifiers::COMMAND } else { m });
                 note(format!("key {m:?} {key:?}"));
                 for pressed in [true, false] {

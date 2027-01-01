@@ -19,6 +19,8 @@ pub struct TextEdit {
     pub anchor: usize,
     /// True once this session has made an undo step; later edits join it.
     typed: bool,
+    /// The style picked (Ctrl+B, Ctrl+I, Ctrl+U) for what is typed next.
+    next: Option<TextSpan>,
 }
 
 impl TextEdit {
@@ -153,7 +155,7 @@ impl App {
         };
         let top = self.engine.doc.find_deep(id).map_or(id, |f| f.2);
         (self.sel, self.rotate_mode) = (vec![top], false);
-        self.text_edit = Some(TextEdit { id, top, caret, anchor, typed: fresh });
+        self.text_edit = Some(TextEdit { id, top, caret, anchor, typed: fresh, next: None });
         self.status = "Typing into text. Esc or a click outside finishes; select characters to style them".into();
     }
 
@@ -212,10 +214,14 @@ impl App {
 
     /// Replaces characters `r` with `s` and puts the caret after it.
     fn replace_chars(&mut self, r: Range<usize>, s: &str) {
-        let Some(ed) = &self.text_edit else { return };
-        let Some(l) = self.text_layout(ed.id) else { return };
-        let runs = text::replace(&l.runs, r.clone(), s);
-        let at = r.start + s.chars().count();
+        let Some(l) = self.text_edit.as_ref().and_then(|ed| self.text_layout(ed.id)) else { return };
+        self.replace_runs(r.clone(), &[TextSpan { text: s.into(), ..text::style_at(&l.runs, r.start) }]);
+    }
+
+    fn replace_runs(&mut self, r: Range<usize>, new: &[TextSpan]) {
+        let Some(l) = self.text_edit.as_ref().and_then(|ed| self.text_layout(ed.id)) else { return };
+        let runs = text::replace_runs(&l.runs, r.clone(), new);
+        let at = r.start + text::char_count(new);
         let ed = self.text_edit.as_mut().unwrap();
         (ed.caret, ed.anchor) = (at, at);
         self.set_runs(runs);
@@ -268,6 +274,49 @@ impl App {
         true
     }
 
+    /// Bold (Ctrl+B), italic (I) or underline (U) on or off: for the characters picked, or with
+    /// none picked for what is typed next.
+    fn toggle_style(&mut self, key: Key) {
+        fn mark(s: &mut TextSpan, key: Key) -> &mut bool {
+            match key {
+                Key::B => &mut s.bold,
+                Key::I => &mut s.italic,
+                _ => &mut s.underline,
+            }
+        }
+        if let Some(mut runs) = self.selected_runs() {
+            let on = !runs.iter_mut().all(|s| *mark(s, key));
+            self.restyle_selection(|s| *mark(s, key) = on);
+        } else if let Some(l) = self.text_edit.as_ref().and_then(|ed| self.text_layout(ed.id)) {
+            let ed = self.text_edit.as_mut().unwrap();
+            let caret = ed.caret;
+            let on = mark(ed.next.get_or_insert_with(|| text::style_at(&l.runs, caret)), key);
+            *on = !*on;
+        }
+    }
+
+    /// Aligns the paragraphs picked, or the whole text.
+    fn align_text(&mut self, to: text::Align) {
+        if self.align_picked(to) {
+            return;
+        }
+        let Some(ed) = &self.text_edit else { return };
+        let id = ed.id;
+        let Some(s) = self.engine.doc.find_deep(id).map(|f| f.0.clone()) else { return };
+        let mut geometry = s.geometry;
+        let Geometry::Text { align, wrap, spans, .. } = &mut geometry else { return };
+        if to == text::Align::Justify && wrap.is_none() {
+            self.status = "Only paragraph text can be justified (Text > Convert Text makes it)".into();
+            return;
+        }
+        // Text hangs from its alignment's edge: the frame stays where it is.
+        let by = wrap.map_or(0.0, |w| to.origin(w) - align.origin(w));
+        *align = to;
+        spans.iter_mut().for_each(|s| s.align = None);
+        let by = s.transform * Affine::translate((by, 0.0)) * s.transform.inverse();
+        self.apply(Command::Batch(vec![Command::Transform { id, by }, Command::SetGeometry { id, geometry }]));
+    }
+
     /// The alignment of the paragraph the caret is in, if it has its own.
     pub fn paragraph_align(&self) -> Option<text::Align> {
         let ed = self.text_edit.as_ref()?;
@@ -307,14 +356,21 @@ impl App {
     /// Typing, caret keys, clipboard. Takes the keyboard events it uses so the
     /// single-key shortcuts (Delete, tool keys, align keys) don't fire.
     pub fn text_keys(&mut self, ctx: &egui::Context) {
-        if self.text_edit.is_none() || ctx.egui_wants_keyboard_input() {
+        if self.text_edit.is_none() || self.in_field || ctx.egui_wants_keyboard_input() {
             return;
         }
+        let mac = cfg!(target_os = "macos");
         let mine = |e: &Event| match e {
             Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
-            Event::Key { key, modifiers, .. } => {
-                !modifiers.command || matches!(key, Key::A | Key::C | Key::X | Key::V | Key::ArrowLeft | Key::ArrowRight | Key::Backspace | Key::Delete)
-            }
+            Event::Key { key, modifiers: m, .. } => match key {
+                Key::Minus if m.alt => !mac,
+                // Undoing, moving the view, windows and tools. (On a Mac the Option key types signs.)
+                _ if m.alt && !mac => false,
+                Key::A | Key::C | Key::X | Key::V | Key::B | Key::I | Key::U | Key::L | Key::E | Key::R | Key::J => !(m.command && m.shift),
+                Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Backspace | Key::Delete | Key::Home | Key::End | Key::PageUp | Key::PageDown => true,
+                Key::Space | Key::M | Key::N if m.command => m.shift,
+                _ => !m.command && !(key.name().len() > 1 && key.name().starts_with('F')),
+            },
             _ => false,
         };
         let events: Vec<Event> = ctx.input_mut(|i| {
@@ -323,22 +379,37 @@ impl App {
             mine
         });
         // Undo/redo act on the whole edit, so finish it first.
-        if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::Z | Key::Y, pressed: true, modifiers, .. } if modifiers.command))) {
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers: m, .. } if matches!(key, Key::Z | Key::Y) && m.command || *key == Key::Backspace && m.alt))) {
             return self.end_text_edit();
         }
+        // The sign that came as text with a key already dealt with.
+        let mut came = "";
         for e in events {
             let Some(ed) = &self.text_edit else { return };
             let Some(l) = self.text_layout(ed.id) else { return };
             let (r, caret, n) = (ed.range(), ed.caret, l.carets.len() - 1);
             match e {
+                Event::Text(s) if s.is_empty() || s == came => came = "",
                 Event::Text(s) => {
-                    self.replace_chars(r, &s);
+                    match self.text_edit.as_mut().and_then(|ed| ed.next.take()) {
+                        Some(style) => self.replace_runs(r, &[TextSpan { text: s.clone(), ..style }]),
+                        None => self.replace_chars(r, &s),
+                    }
                     self.quick_correct_after(&s);
                 }
-                Event::Paste(s) if !s.is_empty() => self.replace_chars(r, &s.replace("\r\n", "\n")),
+                Event::Paste(s) if !s.is_empty() => {
+                    let mut runs = self.clip.styled(&s.replace("\r\n", "\n"));
+                    let k = l.transform.determinant().abs().sqrt().max(1e-9);
+                    runs.iter_mut().for_each(|s| (s.size, s.shift) = (s.size.map(|v| v / k), s.shift / k));
+                    self.replace_runs(r, &runs);
+                }
                 Event::Copy | Event::Cut => {
-                    if let Some(sel) = self.selected_runs() {
-                        ctx.copy_text(text::plain(&sel));
+                    if let Some(mut sel) = self.selected_runs() {
+                        let k = l.transform.determinant().abs().sqrt().max(1e-9);
+                        sel.iter_mut().for_each(|s| (s.size, s.shift) = (s.size.map(|v| v * k), s.shift * k));
+                        let Some(Geometry::Text { font, size, .. }) = self.engine.doc.find_deep(ed.id).map(|f| &f.0.geometry) else { return };
+                        let (font, size) = (font.clone(), size * k);
+                        self.clip.copy_words(ctx, sel, &font, size);
                         if matches!(e, Event::Cut) {
                             self.replace_chars(r, "");
                         }
@@ -346,7 +417,20 @@ impl App {
                 }
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     let chars: Vec<char> = text::plain(&l.runs).chars().collect();
-                    let word = modifiers.command;
+                    let word = modifiers.command || mac && modifiers.alt;
+                    let sign = match key {
+                        Key::Minus if modifiers.alt && modifiers.shift => ("\u{2014}", "_"),
+                        Key::Minus if modifiers.alt => ("\u{2013}", "-"),
+                        Key::Space if word => ("\u{A0}", ""),
+                        Key::M if word => ("\u{2003}", ""),
+                        Key::N if word => ("\u{2002}", ""),
+                        _ => ("", ""),
+                    };
+                    if !sign.0.is_empty() {
+                        came = sign.1;
+                        self.replace_chars(r, sign.0);
+                        continue;
+                    }
                     let to = match key {
                         Key::Escape => return self.end_text_edit(),
                         Key::Backspace => {
@@ -372,6 +456,26 @@ impl App {
                             (ed.anchor, ed.caret) = (0, n);
                             continue;
                         }
+                        Key::B | Key::I | Key::U if modifiers.command => {
+                            self.toggle_style(key);
+                            continue;
+                        }
+                        Key::L | Key::E | Key::R | Key::J if modifiers.command => {
+                            self.align_text(match key {
+                                Key::L => text::Align::Left,
+                                Key::E => text::Align::Center,
+                                Key::R => text::Align::Right,
+                                _ => text::Align::Justify,
+                            });
+                            continue;
+                        }
+                        Key::PageUp => 0,
+                        Key::PageDown => n,
+                        Key::Home if word => 0,
+                        Key::End if word => n,
+                        // To the start of the paragraph, or of the one before; of the next one.
+                        Key::ArrowUp if word => chars[..caret.saturating_sub(1)].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1),
+                        Key::ArrowDown if word => chars[caret..].iter().position(|c| *c == '\n').map_or(n, |i| caret + i + 1),
                         Key::ArrowLeft if word => word_left(&chars, caret),
                         Key::ArrowRight if word => word_right(&chars, caret),
                         Key::ArrowLeft if !modifiers.shift && !r.is_empty() => r.start,
@@ -395,7 +499,7 @@ impl App {
                         _ => continue,
                     };
                     let ed = self.text_edit.as_mut().unwrap();
-                    ed.caret = to;
+                    (ed.caret, ed.next) = (to, None);
                     if !modifiers.shift {
                         ed.anchor = to;
                     }
@@ -427,7 +531,7 @@ impl App {
                 return false;
             }
             let ed = self.text_edit.as_mut().unwrap();
-            ed.caret = l.index_at(q);
+            (ed.caret, ed.next) = (l.index_at(q), None);
             if !shift {
                 ed.anchor = ed.caret;
             }
@@ -575,6 +679,56 @@ mod tests {
         assert_eq!(the_text(&app).0, "taenite and ");
         type_keys(&mut app, vec![key(Key::ArrowLeft, ctrl), key(Key::ArrowLeft, ctrl | egui::Modifiers::SHIFT)]);
         assert_eq!(app.text_edit.as_ref().unwrap().range(), 0..8);
+    }
+
+    #[test]
+    fn styles_places_and_signs_by_key() {
+        let (none, ctrl, shift, alt) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND, egui::Modifiers::SHIFT, egui::Modifiers::ALT);
+        let mut app = App::default();
+        app.tool = crate::canvas::Tool::Text;
+        app.text_click(Point::new(100.0, 100.0));
+        let words = |t: &str| Event::Text(t.into());
+        // Italics for what is typed next, then off again.
+        type_keys(&mut app, vec![key(Key::I, ctrl), words("fO2"), key(Key::I, ctrl), words(" of melt"), key(Key::Enter, none), words("two")]);
+        let (t, spans) = the_text(&app);
+        assert_eq!((t.as_str(), spans[0].text.as_str(), spans[0].italic, spans[1].italic), ("fO2 of melt\ntwo", "fO2", true, false));
+        // The start and the end of the whole text, and of paragraphs.
+        let caret = |app: &App| app.text_edit.as_ref().unwrap().caret;
+        for (k, want) in [(Key::Home, 0), (Key::ArrowDown, 12), (Key::End, 15), (Key::ArrowUp, 12), (Key::ArrowUp, 0)] {
+            type_keys(&mut app, vec![key(k, ctrl)]);
+            assert_eq!(caret(&app), want, "{k:?}");
+        }
+        // Bold for what is picked; its paragraph centred, then the whole text.
+        type_keys(&mut app, vec![key(Key::ArrowRight, shift), key(Key::B, ctrl), key(Key::E, ctrl)]);
+        let s = &the_text(&app).1[0];
+        assert_eq!((s.text.as_str(), s.bold, s.italic, s.align), ("f", true, true, Some(text::Align::Center)));
+        assert!(!the_text(&app).1[1].bold);
+        type_keys(&mut app, vec![key(Key::A, ctrl), key(Key::R, ctrl)]);
+        assert!(matches!(&app.engine.doc.find(app.sel[0]).unwrap().geometry, Geometry::Text { spans, align: text::Align::Right, .. } if spans.iter().all(|s| s.align.is_none())));
+        // Alt+- is an en dash (and not a hyphen as well), Ctrl+Shift+Space a space that does not break.
+        if cfg!(not(target_os = "macos")) {
+            type_keys(&mut app, vec![key(Key::End, ctrl), key(Key::Minus, alt), words("-"), words("-"), key(Key::Space, ctrl | shift), words("x")]);
+            assert!(the_text(&app).0.ends_with("two\u{2013}-\u{A0}x"), "{:?}", the_text(&app).0);
+        }
+    }
+
+    #[test]
+    fn copied_words_keep_their_style() {
+        let ctrl = egui::Modifiers::COMMAND;
+        let mut app = App::default();
+        app.tool = crate::canvas::Tool::Text;
+        app.text_click(Point::new(100.0, 100.0));
+        type_keys(&mut app, vec![Event::Text("SiO2".into()), key(Key::ArrowLeft, egui::Modifiers::SHIFT)]);
+        app.restyle_selection(|s| (s.script, s.size) = (text::Script::Sub, Some(30.0)));
+        type_keys(&mut app, vec![key(Key::A, ctrl), Event::Copy]);
+        app.end_text_edit();
+        app.text_click(Point::new(300.0, 300.0));
+        type_keys(&mut app, vec![Event::Text("pure ".into()), Event::Paste("SiO2".into())]);
+        let (t, spans) = the_text(&app);
+        assert_eq!((t.as_str(), spans.last().map(|s| (s.text.as_str(), s.script, s.size))), ("pure SiO2", Some(("2", text::Script::Sub, Some(30.0)))));
+        // Other words that came to the clipboard since are plain.
+        type_keys(&mut app, vec![Event::Paste(" glass".into())]);
+        assert_eq!(the_text(&app).0, "pure SiO2 glass");
     }
 
     #[test]

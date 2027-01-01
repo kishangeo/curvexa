@@ -111,9 +111,18 @@ pub(crate) fn rasterise(shapes: Vec<Shape>, view: Affine, w: u32, h: u32, white:
     if white {
         pm.fill(tiny_skia::Color::WHITE);
     }
-    let page = Page { width: 0.0, height: 0.0, layers: vec![Layer { name: String::new(), visible: true, locked: false, shapes }], guides: vec![], name: String::new() };
-    curvexa_render::draw_page(&mut pm, &page, view);
+    curvexa_render::draw_page(&mut pm, &page_of(shapes), view);
     Some(pm)
+}
+
+/// The pixels that hold `n`; 125.0000001 is 125, not an empty row more.
+pub(crate) fn whole(n: f64) -> u32 {
+    (n - 1e-6).ceil() as u32
+}
+
+/// A page of nothing but `shapes`.
+pub(crate) fn page_of(shapes: Vec<Shape>) -> Page {
+    Page { width: 0.0, height: 0.0, layers: vec![Layer { name: String::new(), visible: true, locked: false, shapes }], guides: vec![], name: String::new() }
 }
 
 fn texture(ctx: &egui::Context, name: &str, pm: &tiny_skia::Pixmap) -> egui::TextureHandle {
@@ -136,6 +145,15 @@ fn small(b: &Bitmap, max: u32) -> Bitmap {
 }
 
 impl App {
+    /// The Adjust window at one of its kinds (see `ADJUSTS`), for the selected picture.
+    pub fn open_adjust(&mut self, kind: usize) {
+        if self.selected_images().is_empty() {
+            self.status = "Select a bitmap first".into();
+        } else {
+            self.bitmap_dialogs.adjust = Some(AdjustDialog { kind, a: adjust_defaults(kind), before: None, shown: None });
+        }
+    }
+
     fn selected_images(&self) -> Vec<Shape> {
         self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).filter(|s| matches!(s.geometry, Geometry::Image { .. })).cloned().collect()
     }
@@ -184,8 +202,7 @@ impl App {
         let place = kurbo::Rect::from_points(pts[0], pts[2]).union_pt(pts[1]).union_pt(pts[3]);
         let mut s = Shape::new(Geometry::Image { w: out.w as f64 * k, h: out.h as f64 * k, png: out.png().into() }, kurbo::Affine::translate(place.origin().to_vec2()));
         s.stroke = None;
-        let (page, layer) = self.locate(img.id).unwrap_or((self.page, self.layer));
-        let made = self.apply(Command::Batch(vec![Command::DeleteShape { id: guide.id }, Command::DeleteShape { id: img.id }, Command::AddShape { page, layer, shape: s }]));
+        let made = self.apply(Command::Batch(vec![Command::DeleteShape { id: guide.id }, Command::Replace { ids: vec![img.id], with: vec![s] }]));
         self.sel = made;
         Ok(())
     }
@@ -236,15 +253,17 @@ impl App {
         }
     }
 
-    /// The selection drawn into one bitmap at `dpi`, replacing it.
+    /// The selection drawn into one bitmap at `dpi`, replacing it: all that is seen of it, so with
+    /// its outlines and shadows.
     fn convert_to_bitmap(&mut self, dpi: f64) {
-        let Some(bb) = self.engine.doc.bbox_of(&self.sel) else { return };
         let shapes: Vec<Shape> = self.engine.doc.pages[self.page].layers.iter().flat_map(|l| &l.shapes).filter(|s| self.sel.contains(&s.id)).cloned().collect();
+        let ids: Vec<ShapeId> = shapes.iter().map(|s| s.id).collect();
+        let Some(bb) = curvexa_render::seen(&page_of(shapes.clone())) else { return };
         // One picture of known scale among them: what comes out keeps it.
         let known: Vec<f64> = shapes.iter().flat_map(scalebar::marked).filter(|m| !m.bar).map(|m| m.per_um).collect();
         let micron = known.first().map(|k| 1.0 / k).filter(|_| known.iter().all(|k| (k / known[0] - 1.0).abs() < 1e-6));
         let k = dpi / 72.0;
-        let (w, h) = ((bb.width() * k).ceil() as u32, (bb.height() * k).ceil() as u32);
+        let (w, h) = (whole(bb.width() * k), whole(bb.height() * k));
         if w as u64 * h as u64 > 400_000_000 {
             self.status = "Too large for a bitmap at this resolution".into();
             return;
@@ -255,9 +274,11 @@ impl App {
         let mut s = Shape::new(Geometry::Image { w: pw, h: ph, png: png.into() }, Affine::translate(bb.origin().to_vec2()));
         s.stroke = None;
         s.micron = micron;
-        let mut cmds: Vec<Command> = self.sel.iter().map(|&id| Command::DeleteShape { id }).collect();
-        cmds.push(Command::AddShape { page: self.page, layer: self.layer, shape: s });
-        self.sel = self.apply(Command::Batch(cmds));
+        let made = self.apply(Command::Replace { ids, with: vec![s] });
+        if made.is_empty() {
+            return; // The status says why.
+        }
+        self.sel = made;
         self.status = format!("Converted to a {w} × {h} px bitmap ({dpi:.0} dpi)");
     }
 
@@ -313,10 +334,7 @@ impl App {
         }
         let mut cmds = vec![];
         for (id, g) in traces {
-            if !keep {
-                cmds.push(Command::DeleteShape { id });
-            }
-            cmds.push(Command::AddShape { page: self.page, layer: self.layer, shape: g });
+            cmds.push(if keep { Command::AddShape { page: self.page, layer: self.layer, shape: g } } else { Command::Replace { ids: vec![id], with: vec![g] } });
         }
         self.sel = self.apply(Command::Batch(cmds));
     }
@@ -445,7 +463,7 @@ impl App {
                 self.bitmap_dialogs.duotone = Some((curvexa_core::Color::cmyk(1.0, 0.6, 0.0, 0.4), curvexa_core::Color::cmyk(0.0, 0.2, 0.5, 0.0)));
             }
             if ui.button("Adjust...").clicked() {
-                self.bitmap_dialogs.adjust = Some(AdjustDialog { kind: 0, a: adjust_defaults(0), before: None, shown: None });
+                self.open_adjust(0);
             }
             if ui.button("Auto Adjust").on_hover_text("Stretches the tones so the darkest parts are black and the lightest white").clicked() {
                 self.each_bitmap(bitmap::auto_adjust);
@@ -1220,6 +1238,54 @@ mod tests {
         let s = app.engine.doc.find(app.sel[0]).unwrap();
         let Geometry::Image { w, h, .. } = s.geometry else { panic!() };
         assert!((w - 60.0).abs() < 1.0 && (h - 63.2).abs() < 1.0, "{w} x {h}");
+    }
+
+    #[test]
+    fn what_takes_an_objects_place_lies_where_it_lay() {
+        let order = |app: &App| app.engine.doc.pages[0].layers[0].shapes.iter().map(|s| s.id).collect::<Vec<_>>();
+        let steps = |app: &App| app.engine.history().0.len();
+        let square = |x: f64, size: f64| Shape { fill: curvexa_core::Fill::Solid(curvexa_core::Color::BLACK), ..Shape::new(Geometry::Rect { w: size, h: size, radius: 0.0 }, Affine::translate((x, x))) };
+        let start = || {
+            let mut app = App::default();
+            let mut ids = vec![];
+            for (x, size) in [(0.0, 100.0), (20.0, 40.0), (30.0, 40.0)] {
+                ids.extend(app.apply(Command::AddShape { page: 0, layer: 0, shape: square(x, size) }));
+            }
+            (app, ids)
+        };
+        // Into a bitmap: under what lay over it, and with its thick outline whole.
+        let (mut app, ids) = start();
+        app.apply(Command::SetStroke { id: ids[1], stroke: Some(curvexa_core::Stroke::solid(curvexa_core::Color::BLACK, 10.0)) });
+        app.sel = vec![ids[1]];
+        let n = steps(&app);
+        app.convert_to_bitmap(72.0);
+        assert_eq!((order(&app), steps(&app)), (vec![ids[0], app.sel[0], ids[2]], n + 1));
+        let b = app.engine.doc.find(app.sel[0]).unwrap().bbox();
+        assert!((b.x0 - 15.0).abs() < 0.1 && (b.width() - 50.0).abs() < 1.1, "{b:?}");
+        // Repeat must not take the next object away.
+        app.sel = vec![ids[2]];
+        app.repeat();
+        assert!(app.status.contains("cannot be repeated"), "{}", app.status);
+        assert!(app.engine.doc.find(ids[2]).is_some() && steps(&app) == n + 1);
+        // Broken apart or its outline made an object: all of it stays under the top one.
+        let (mut app, ids) = start();
+        app.sel = vec![ids[1]];
+        app.outline_to_object();
+        let o = order(&app);
+        assert!(o.len() == 4 && o[..2] == ids[..2] && o[2] == app.sel[0] && o[3] == ids[2], "{o:?}");
+        app.break_apart();
+        let o = order(&app);
+        assert!(o.len() == 5 && o[2..4] == app.sel[..] && o[4] == ids[2], "{o:?}");
+        // Cropped with a picture in the middle: one step, the order as it was, the picture in a frame.
+        let (mut app, ids) = start();
+        let png: std::sync::Arc<[u8]> = Bitmap { w: 4, h: 4, rgba: vec![9; 64] }.png().into();
+        app.apply(Command::SetGeometry { id: ids[1], geometry: Geometry::Image { w: 40.0, h: 40.0, png } });
+        let n = steps(&app);
+        app.crop_to(kurbo::Rect::new(10.0, 10.0, 50.0, 50.0));
+        let o = order(&app);
+        assert!(o.len() == 3 && o[0] == ids[0] && o[2] == ids[2] && steps(&app) == n + 1, "{o:?}");
+        assert!(matches!(&app.engine.doc.find(o[1]).unwrap().geometry, Geometry::Clip { contents, .. } if contents[0].id == ids[1]));
+        assert_eq!(app.engine.doc.bbox_of(&o).unwrap(), kurbo::Rect::new(10.0, 10.0, 50.0, 50.0));
     }
 
     #[test]

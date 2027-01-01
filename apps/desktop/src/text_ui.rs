@@ -106,20 +106,50 @@ impl App {
         }).collect()
     }
 
+    /// Changes the geometry of the selected texts where `f` gives a new one.
+    fn each_text(&mut self, f: impl Fn(&Geometry) -> Option<Geometry>) {
+        let doc = &self.engine.doc;
+        let cmds: Vec<_> = self.sel.iter().filter_map(|&id| Some(Command::SetGeometry { id, geometry: f(&doc.find(id)?.geometry)? })).collect();
+        if cmds.is_empty() {
+            self.status = "Select text objects first".into();
+        } else {
+            self.apply(Command::Batch(cmds));
+        }
+    }
+
+    /// Artistic text to paragraph text and back.
+    pub fn convert_text(&mut self) {
+        self.each_text(curvexa_core::edit::convert_text);
+    }
+
+    /// Bullets for the selected texts; off when all have a list.
+    pub fn toggle_bullets(&mut self) {
+        let on = self.selected_texts().iter().any(|t| t.1.list.is_none());
+        self.each_text(|g| {
+            let mut g = g.clone();
+            let Geometry::Text { para, size, .. } = &mut g else { return None };
+            para.list = on.then(|| List { indent: 1.5 * *size, ..Default::default() });
+            Some(g)
+        });
+    }
+
+    pub fn insert_character_window(&mut self) {
+        self.text_tools.glyphs = Some((self.font.clone(), String::new(), 0, HashMap::new()));
+    }
+
     pub fn text_menu_more(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Paragraph Formatting...").on_hover_text("Line, paragraph, character and word spacing, bullets and numbers, indents, OpenType features").clicked() {
+        if ui.button(&*crate::ui_style::keys("Paragraph Formatting...  Ctrl+T")).on_hover_text("Line, paragraph, character and word spacing, bullets and numbers, indents, OpenType features").clicked() {
             self.text_tools.para_window = true;
         }
-        if ui.button("Insert Character...").on_hover_text("Every character the font has").clicked() {
-            self.text_tools.glyphs = Some((self.font.clone(), String::new(), 0, HashMap::new()));
+        if ui.button(&*crate::ui_style::keys("Insert Character...  Ctrl+F11")).on_hover_text("Every character the font has").clicked() {
+            self.insert_character_window();
         }
         if ui.button("QuickCorrect...").clicked() {
             self.text_tools.quick_window = true;
         }
         let texts: Vec<(curvexa_core::ShapeId, curvexa_core::Geometry)> = self.sel.iter().filter_map(|&id| self.engine.doc.find(id)).filter(|s| matches!(s.geometry, curvexa_core::Geometry::Text { .. })).map(|s| (s.id, s.geometry.clone())).collect();
-        if ui.add_enabled(!texts.is_empty(), egui::Button::new("Convert Text (artistic ⇄ paragraph)")).on_hover_text("Artistic text to paragraph text (in a frame as wide as the text), or paragraph text to artistic text").clicked() {
-            let cmds = texts.iter().filter_map(|(id, g)| Some(curvexa_core::Command::SetGeometry { id: *id, geometry: curvexa_core::edit::convert_text(g)? })).collect();
-            self.apply(curvexa_core::Command::Batch(cmds));
+        if ui.add_enabled(!texts.is_empty(), egui::Button::new(&*crate::ui_style::keys("Convert Text (artistic ⇄ paragraph)  Ctrl+F8"))).on_hover_text("Artistic text to paragraph text (in a frame as wide as the text), or paragraph text to artistic text").clicked() {
+            self.convert_text();
         }
         if ui.add_enabled(!texts.is_empty(), egui::Button::new("Fit Text to Frame")).on_hover_text("Paragraph text sized to fill its frame's height (set the height in Paragraph Formatting)").clicked() {
             let cmds: Vec<curvexa_core::Command> = texts.iter().filter_map(|(id, g)| Some(curvexa_core::Command::SetGeometry { id: *id, geometry: curvexa_core::edit::fit_text_to_frame(g)? })).collect();

@@ -251,10 +251,51 @@ pub fn rtf(src: &str) -> Result<Vec<TextSpan>, String> {
     Ok(trimmed(out))
 }
 
+/// Styled text as an RTF document, for word processors: `size` in points, for `font` and wherever
+/// a run has none of its own.
+pub fn to_rtf(runs: &[TextSpan], font: &str, size: f64) -> String {
+    let mut fonts = vec![font];
+    let mut body = String::new();
+    for s in runs {
+        let f = s.font.as_deref().unwrap_or(font);
+        let at = fonts.iter().position(|g| *g == f).unwrap_or_else(|| {
+            fonts.push(f);
+            fonts.len() - 1
+        });
+        body += &format!("{{\\f{at}\\fs{}", (s.size.unwrap_or(size) * 2.0).round().max(1.0));
+        let on = [(s.bold, "\\b"), (s.italic, "\\i"), (s.underline, "\\ul"), (s.strike, "\\strike"), (s.script == Script::Super, "\\super"), (s.script == Script::Sub, "\\sub")];
+        on.iter().filter(|o| o.0).for_each(|o| body += o.1);
+        body.push(' ');
+        for c in s.text.chars() {
+            match c {
+                '\n' => body += "\\par ",
+                '\t' => body += "\\tab ",
+                '\\' | '{' | '}' => body.extend(['\\', c]),
+                ' '..='~' => body.push(c),
+                _ => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| body += &format!("\\u{}?", *u as i16)),
+            }
+        }
+        body.push('}');
+    }
+    let fonts: String = fonts.iter().enumerate().map(|(i, f)| format!("{{\\f{i} {};}}", f.replace(['\\', '{', '}', ';'], ""))).collect();
+    format!("{{\\rtf1\\ansi\\uc1{{\\fonttbl{fonts}}}{body}}}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use curvexa_core::text;
+
+    #[test]
+    fn rtf_written_reads_back() {
+        let run = |t: &str, bold, script| TextSpan { text: t.into(), bold, script, ..Default::default() };
+        let runs = [run("Mg", true, Script::Normal), run("2", false, Script::Sub), run("SiO{\\}\t\u{2013} \u{03B2}\nend", false, Script::Normal), run("2+", false, Script::Super)];
+        let mut own = runs.to_vec();
+        own[1].font = Some("Arial".into());
+        let s = to_rtf(&own, "Times New Roman", 12.0);
+        assert!(s.contains("{\\f1 Arial;}") && s.contains("\\fs24"), "{s}");
+        assert_eq!(rtf(&s).unwrap(), runs);
+    }
 
     #[test]
     fn plain_text_encodings() {
